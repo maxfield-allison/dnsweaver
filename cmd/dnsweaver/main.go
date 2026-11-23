@@ -533,18 +533,17 @@ func run() error {
 		)
 	}
 
-	// Initialize file watcher for sources with file discovery (#22)
+	// Initialize the discovery poller for sources with file discovery (#22)
+	// or Traefik API discovery. The poll interval is the shortest configured
+	// interval among enabled discovery settings.
 	var fileWatcher *source.FileWatcher
-	if cfg.HasFileDiscovery() {
-		// The watcher is shared by all sources, so it polls at the shortest
-		// configured interval (DNSWEAVER_SOURCE_<NAME>_POLL_INTERVAL /
-		// file_discovery.poll_interval).
+	if cfg.HasDiscovery() {
 		watcherOpts := []source.FileWatcherOption{source.WithWatcherLogger(logger)}
-		pollInterval := cfg.FileDiscoveryPollInterval()
+		pollInterval := cfg.DiscoveryPollInterval()
 		if pollInterval > 0 {
 			watcherOpts = append(watcherOpts, source.WithPollInterval(pollInterval))
 		}
-		logger.Info("file discovery enabled, starting file watcher",
+		logger.Info("discovery enabled, starting discovery poller",
 			slog.Duration("poll_interval", pollInterval),
 		)
 		fileWatcher = source.NewFileWatcher(sourceRegistry,

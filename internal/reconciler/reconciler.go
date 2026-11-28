@@ -293,14 +293,23 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	complete := extracted.Complete && compiled.RoutingComplete
 	// A destination that could not be read cannot establish a safe route move.
 	// Preserve the old route until every provider snapshot is available.
+	providersAvailable := true
 	for _, instance := range r.providers.All() {
-		complete = complete && cache.providerAvailable(instance.Name())
+		providersAvailable = providersAvailable && cache.providerAvailable(instance.Name())
 	}
+	complete = complete && providersAvailable
+	// Incomplete only because a source is deliberately waiting: expected, so
+	// it is reported at INFO instead of WARN.
+	pendingOnly := !complete && extracted.PendingOnly && compiled.RoutingComplete && providersAvailable
 	allowRemovals := r.config.CleanupOrphans && complete
 	if allowRemovals {
 		allowRemovals = r.memberRemovalsAllowed(compiled, cache, previous)
 	} else if r.config.CleanupOrphans && !complete {
-		r.logger.Warn("desired-state snapshot is partial; suppressing member removals")
+		if pendingOnly {
+			r.logger.Info("desired-state snapshot is waiting for a source to settle; suppressing member removals")
+		} else {
+			r.logger.Warn("desired-state snapshot is partial; suppressing member removals")
+		}
 	}
 	failedDestinations := make(map[string]bool)
 	// A rejected destination publishes nothing, so its hostname's old route on

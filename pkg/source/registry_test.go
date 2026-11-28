@@ -1,10 +1,13 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/workload"
@@ -558,5 +561,57 @@ func TestRegistry_ExtractAll_EnabledWorkload(t *testing.T) {
 	}
 	if hostnames[0].Name != "app.example.com" {
 		t.Errorf("hostname = %q, want %q", hostnames[0].Name, "app.example.com")
+	}
+}
+
+func TestRegistry_DiscoverAllWithState_Pending(t *testing.T) {
+	ok := func() *mockSource {
+		return &mockSource{name: "ok", supportsDiscovery: true, discoverHostnames: []Hostname{{Name: "ok.example.com", Source: "ok"}}}
+	}
+	pending := func() *mockSource {
+		return &mockSource{name: "waiting", supportsDiscovery: true,
+			discoverErr: fmt.Errorf("%w: upstream still starting", ErrDiscoveryPending)}
+	}
+	broken := func() *mockSource {
+		return &mockSource{name: "broken", supportsDiscovery: true, discoverErr: errors.New("connection refused")}
+	}
+
+	tests := []struct {
+		name            string
+		sources         []*mockSource
+		wantComplete    bool
+		wantPendingOnly bool
+		wantHostnames   int
+		wantLog         string // level=... msg=... fragment expected in the log
+		forbidLog       string
+	}{
+		{name: "all succeed", sources: []*mockSource{ok()}, wantComplete: true, wantHostnames: 1},
+		{name: "only pending", sources: []*mockSource{ok(), pending()}, wantPendingOnly: true, wantHostnames: 1,
+			wantLog: `level=INFO msg="source discovery pending"`, forbidLog: "level=WARN"},
+		{name: "pending and a real failure", sources: []*mockSource{pending(), broken()},
+			wantLog: `level=WARN msg="source file discovery failed"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			r := NewRegistry(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+			for _, s := range tt.sources {
+				if err := r.Register(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hostnames, complete, pendingOnly := r.DiscoverAllWithState(context.Background())
+			if complete != tt.wantComplete || pendingOnly != tt.wantPendingOnly || len(hostnames) != tt.wantHostnames {
+				t.Fatalf("got complete=%v pendingOnly=%v hostnames=%d, want %v %v %d",
+					complete, pendingOnly, len(hostnames), tt.wantComplete, tt.wantPendingOnly, tt.wantHostnames)
+			}
+			out := buf.String()
+			if tt.wantLog != "" && !strings.Contains(out, tt.wantLog) {
+				t.Fatalf("log does not contain %q:\n%s", tt.wantLog, out)
+			}
+			if tt.forbidLog != "" && strings.Contains(out, tt.forbidLog) {
+				t.Fatalf("log unexpectedly contains %q:\n%s", tt.forbidLog, out)
+			}
+		})
 	}
 }

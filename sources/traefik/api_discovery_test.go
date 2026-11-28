@@ -3,6 +3,7 @@ package traefik
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -537,6 +538,9 @@ func TestAPIDiscovery_Errors(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("Discover error = %v, want containing %q", err, tt.wantErr)
 			}
+			if errors.Is(err, source.ErrDiscoveryPending) {
+				t.Fatalf("a real API failure must not be reported as pending: %v", err)
+			}
 			if hs != nil {
 				t.Fatalf("expected no partial hostnames on error, got %v", hs)
 			}
@@ -625,8 +629,12 @@ func TestAPIDiscovery_StartupSettle(t *testing.T) {
 		api, src, now := setup(t, APIDiscoveryConfig{})
 		api.setStart(t0.Add(-5 * time.Second))
 		set(api, []apiRouter{file}) // docker provider not loaded yet
-		if hs, err := src.Discover(context.Background()); err == nil || hs != nil || !strings.Contains(err.Error(), "waiting") {
+		hs, err := src.Discover(context.Background())
+		if err == nil || hs != nil || !strings.Contains(err.Error(), "waiting") {
 			t.Fatalf("expected settle error and no hostnames, got %v, %v", hs, err)
+		}
+		if !errors.Is(err, source.ErrDiscoveryPending) {
+			t.Fatalf("settle error must wrap source.ErrDiscoveryPending, got %v", err)
 		}
 		*now = t0.Add(30 * time.Second)
 		set(api, append(docker("a", "b"), file))
@@ -634,7 +642,7 @@ func TestAPIDiscovery_StartupSettle(t *testing.T) {
 			t.Fatal("still within settle window, expected error")
 		}
 		*now = t0.Add(56 * time.Second) // traefik has now run for 61s
-		hs, err := src.Discover(context.Background())
+		hs, err = src.Discover(context.Background())
 		if err != nil {
 			t.Fatalf("Discover after settle: %v", err)
 		}

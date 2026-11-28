@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
+	"github.com/maxfield-allison/dnsweaver/pkg/source"
 )
 
 // DefaultAPIExcludeProviders lists the Traefik providers whose routers are
@@ -364,8 +365,8 @@ func (c *apiClient) stabilize(current []apiRouter, start time.Time, startKnown b
 
 	if c.accepted == nil {
 		if settling {
-			return nil, fmt.Errorf("traefik started %s ago; waiting until it has run for %s before trusting its router list",
-				now.Sub(start).Round(time.Second), c.settle)
+			return nil, fmt.Errorf("%w: traefik started %s ago; waiting until it has run for %s before trusting its router list",
+				source.ErrDiscoveryPending, now.Sub(start).Round(time.Second), c.settle)
 		}
 		c.accept(current, start, startKnown)
 		return current, nil

@@ -47,7 +47,7 @@ linters:
         - io.ReadAll
         - (io.ReadCloser).Close
         - (*encoding/json.Encoder).Encode
-        - (*github.com/docker/docker/client.Client).Close
+        - (*github.com/moby/moby/client.Client).Close
         - (*io.SectionReader).Seek
     errorlint:
       errorf: true

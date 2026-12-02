@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 // TestModeConstants verifies mode constants are correctly defined.
@@ -219,7 +219,7 @@ func TestIsTerminalModeErr(t *testing.T) {
 // mode error). Used to exercise connectWithRetry deterministically.
 func newDeadClient(t *testing.T, connectTimeout time.Duration) *Client {
 	t.Helper()
-	dc, err := client.NewClientWithOpts(client.WithHost("tcp://127.0.0.1:1"))
+	dc, err := client.New(client.WithHost("tcp://127.0.0.1:1"))
 	if err != nil {
 		t.Fatalf("building docker client: %v", err)
 	}

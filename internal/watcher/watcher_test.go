@@ -3,11 +3,13 @@ package watcher
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/events"
+	"github.com/moby/moby/api/types/events"
+	"github.com/moby/moby/client"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -375,6 +377,16 @@ func TestWatcher_Stop_CancelsPendingDebounce(t *testing.T) {
 // Event Filtering Tests (#68)
 // ============================================================================
 
+// filterValues returns the values of one filter term in sorted order.
+func filterValues(f client.Filters, term string) []string {
+	values := make([]string, 0, len(f[term]))
+	for v := range f[term] {
+		values = append(values, v)
+	}
+	sort.Strings(values)
+	return values
+}
+
 // TestWatcher_BuildEventFilters_SwarmMode verifies correct filters for Swarm.
 func TestWatcher_BuildEventFilters_SwarmMode(t *testing.T) {
 	w := New(nil, func() {})
@@ -382,13 +394,13 @@ func TestWatcher_BuildEventFilters_SwarmMode(t *testing.T) {
 	filters := w.buildEventFilters(true) // isSwarm = true
 
 	// Should filter for service events
-	typeFilters := filters.Get("type")
+	typeFilters := filterValues(filters, "type")
 	if len(typeFilters) != 1 || typeFilters[0] != "service" {
 		t.Errorf("expected type filter 'service', got %v", typeFilters)
 	}
 
 	// Should include create, update, remove actions
-	eventFilters := filters.Get("event")
+	eventFilters := filterValues(filters, "event")
 	expectedEvents := map[string]bool{"create": true, "update": true, "remove": true}
 	if len(eventFilters) != 3 {
 		t.Errorf("expected 3 event filters, got %d: %v", len(eventFilters), eventFilters)
@@ -407,13 +419,13 @@ func TestWatcher_BuildEventFilters_StandaloneMode(t *testing.T) {
 	filters := w.buildEventFilters(false) // isSwarm = false
 
 	// Should filter for container events
-	typeFilters := filters.Get("type")
+	typeFilters := filterValues(filters, "type")
 	if len(typeFilters) != 1 || typeFilters[0] != "container" {
 		t.Errorf("expected type filter 'container', got %v", typeFilters)
 	}
 
 	// Every state transition that can change the discovery result must wake reconciliation.
-	eventFilters := filters.Get("event")
+	eventFilters := filterValues(filters, "event")
 	expectedEvents := map[string]bool{"create": true, "start": true, "restart": true, "pause": true, "unpause": true, "stop": true, "die": true, "destroy": true}
 	if len(eventFilters) != len(expectedEvents) {
 		t.Errorf("expected %d event filters, got %d: %v", len(expectedEvents), len(eventFilters), eventFilters)

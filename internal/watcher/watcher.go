@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
+	"github.com/moby/moby/api/types/events"
+	"github.com/moby/moby/client"
 
 	"github.com/maxfield-allison/dnsweaver/internal/docker"
 	"github.com/maxfield-allison/dnsweaver/internal/metrics"
@@ -189,7 +189,7 @@ func (w *Watcher) watch(ctx context.Context) error {
 		slog.Any("filters", filterArgs),
 	)
 
-	eventsChan, errChan := rawClient.Events(ctx, events.ListOptions{
+	stream := rawClient.Events(ctx, client.EventsListOptions{
 		Filters: filterArgs,
 	})
 
@@ -198,17 +198,17 @@ func (w *Watcher) watch(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 
-		case err := <-errChan:
+		case err := <-stream.Err:
 			return err
 
-		case event := <-eventsChan:
+		case event := <-stream.Messages:
 			w.handleEvent(event)
 		}
 	}
 }
 
-func (w *Watcher) buildEventFilters(isSwarm bool) filters.Args {
-	filterArgs := filters.NewArgs()
+func (w *Watcher) buildEventFilters(isSwarm bool) client.Filters {
+	filterArgs := make(client.Filters)
 
 	if isSwarm {
 		// Swarm mode: watch service events

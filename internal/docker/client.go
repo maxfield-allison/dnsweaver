@@ -30,9 +30,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/swarm"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/swarm"
+	"github.com/moby/moby/client"
 )
 
 // Mode represents the Docker operation mode.
@@ -106,15 +105,16 @@ func NewClient(ctx context.Context, opts ...Option) (*Client, error) {
 
 	// Build Docker client options
 	var dockerOpts []client.Opt
+	// API version negotiation is on by default in the moby client; a fixed
+	// DOCKER_API_VERSION from FromEnv still disables it.
 	dockerOpts = append(dockerOpts, client.FromEnv)
-	dockerOpts = append(dockerOpts, client.WithAPIVersionNegotiation())
 
 	if c.host != "" {
 		dockerOpts = append(dockerOpts, client.WithHost(c.host))
 	}
 
 	// Create Docker client
-	dockerClient, err := client.NewClientWithOpts(dockerOpts...)
+	dockerClient, err := client.New(dockerOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
@@ -208,17 +208,18 @@ func (c *Client) initializeMode(ctx context.Context) error {
 	// Standalone needs nothing from /info, which a locked-down socket proxy
 	// (e.g. docker-socket-proxy with INFO=0) refuses: a ping proves the daemon is there.
 	if c.mode == ModeStandalone {
-		if _, err := c.docker.Ping(ctx); err != nil {
+		if _, err := c.docker.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 			return fmt.Errorf("pinging docker: %w", err)
 		}
 		c.detectedMode = ModeStandalone
 		return nil
 	}
 
-	info, err := c.docker.Info(ctx)
+	infoResult, err := c.docker.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return fmt.Errorf("getting docker info: %w", err)
 	}
+	info := infoResult.Info
 
 	isSwarmActive := info.Swarm.LocalNodeState == swarm.LocalNodeStateActive
 	isManager := info.Swarm.ControlAvailable
@@ -277,7 +278,7 @@ func (c *Client) Close() error {
 
 // Ping verifies connectivity to the Docker daemon.
 func (c *Client) Ping(ctx context.Context) error {
-	_, err := c.docker.Ping(ctx)
+	_, err := c.docker.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true})
 	if err != nil {
 		return fmt.Errorf("pinging docker: %w", err)
 	}
@@ -311,13 +312,13 @@ func (c *Client) ListServices(ctx context.Context) ([]Service, error) {
 		return nil, ErrNotSwarmMode
 	}
 
-	services, err := c.docker.ServiceList(ctx, swarm.ServiceListOptions{})
+	services, err := c.docker.ServiceList(ctx, client.ServiceListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing services: %w", err)
 	}
 
-	result := make([]Service, 0, len(services))
-	for _, svc := range services {
+	result := make([]Service, 0, len(services.Items))
+	for _, svc := range services.Items {
 		result = append(result, Service{
 			ID:     svc.ID,
 			Name:   svc.Spec.Name,
@@ -344,15 +345,15 @@ func (c *Client) ListContainers(ctx context.Context) ([]Container, error) {
 
 	// Docker's running set includes paused and restarting containers. A status
 	// allow-list would narrow that set and miss new states in removal-only mode.
-	listOpts := container.ListOptions{All: !c.cleanupOnStop}
+	listOpts := client.ContainerListOptions{All: !c.cleanupOnStop}
 
 	containers, err := c.docker.ContainerList(ctx, listOpts)
 	if err != nil {
 		return nil, fmt.Errorf("listing containers: %w", err)
 	}
 
-	result := make([]Container, 0, len(containers))
-	for _, ctr := range containers {
+	result := make([]Container, 0, len(containers.Items))
+	for _, ctr := range containers.Items {
 		name := normalizeContainerName(ctr.Names)
 
 		result = append(result, Container{
@@ -389,12 +390,12 @@ func (c *Client) GetServiceLabels(ctx context.Context, serviceID string) (map[st
 		return nil, ErrNotSwarmMode
 	}
 
-	svc, _, err := c.docker.ServiceInspectWithRaw(ctx, serviceID, swarm.ServiceInspectOptions{})
+	svc, err := c.docker.ServiceInspect(ctx, serviceID, client.ServiceInspectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("inspecting service %s: %w", serviceID, err)
 	}
 
-	return svc.Spec.Labels, nil
+	return svc.Service.Spec.Labels, nil
 }
 
 // GetContainerLabels returns the labels for a specific container by ID.
@@ -403,12 +404,12 @@ func (c *Client) GetContainerLabels(ctx context.Context, containerID string) (ma
 		return nil, ErrNotStandaloneMode
 	}
 
-	ctr, err := c.docker.ContainerInspect(ctx, containerID)
+	ctr, err := c.docker.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("inspecting container %s: %w", containerID, err)
 	}
 
-	return ctr.Config.Labels, nil
+	return ctr.Container.Config.Labels, nil
 }
 
 // ListWorkloads returns all workloads (services in Swarm mode, containers in standalone).

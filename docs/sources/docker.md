@@ -20,6 +20,10 @@ Configure which sources to use:
 - DNSWEAVER_SOURCES=traefik,dnsweaver
 ```
 
+## Docker Engine Version
+
+dnsweaver needs Docker Engine 19.03 or newer (Engine API 1.40). It negotiates the API version with the daemon when it connects.
+
 ## Docker Modes
 
 ### Standalone Docker

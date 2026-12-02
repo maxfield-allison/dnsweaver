@@ -1,0 +1,1 @@
+Replace `github.com/docker/docker` with `github.com/moby/moby/client` and `github.com/moby/moby/api`. Remove the five Docker govulncheck exceptions. Docker Engine 19.03 (API 1.40) or newer is now required.

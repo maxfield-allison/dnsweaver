@@ -2,10 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -132,103 +129,17 @@ func TestExceptionDecisionMatrix(t *testing.T) {
 	}
 }
 
-func TestApprovedPolicyIsExactAndCurrent(t *testing.T) {
-	dockerPackages := []string{
-		"github.com/docker/docker/api",
-		"github.com/docker/docker/api/types",
-		"github.com/docker/docker/api/types/blkiodev",
-		"github.com/docker/docker/api/types/build",
-		"github.com/docker/docker/api/types/checkpoint",
-		"github.com/docker/docker/api/types/common",
-		"github.com/docker/docker/api/types/container",
-		"github.com/docker/docker/api/types/events",
-		"github.com/docker/docker/api/types/filters",
-		"github.com/docker/docker/api/types/image",
-		"github.com/docker/docker/api/types/mount",
-		"github.com/docker/docker/api/types/network",
-		"github.com/docker/docker/api/types/registry",
-		"github.com/docker/docker/api/types/storage",
-		"github.com/docker/docker/api/types/strslice",
-		"github.com/docker/docker/api/types/swarm",
-		"github.com/docker/docker/api/types/swarm/runtime",
-		"github.com/docker/docker/api/types/system",
-		"github.com/docker/docker/api/types/time",
-		"github.com/docker/docker/api/types/versions",
-		"github.com/docker/docker/api/types/volume",
-		"github.com/docker/docker/client",
-	}
-	dockerSymbolTriggers := []string{
-		"advisory or Go vulnerability database symbol metadata changes",
-		"dnsweaver imports Docker daemon, plugin, authorization, or server code",
-		"dnsweaver Docker access becomes mutating",
-		"a supported fixed release on the current Docker module path becomes available",
-		"a stable github.com/moby/moby/v2 client module becomes available",
-	}
-	dockerModuleTriggers := []string{
-		"dnsweaver imports a Docker daemon package",
-		"dnsweaver adds a Docker copy or archive operation",
-		"advisory or Go vulnerability database scope changes",
-		"a supported fixed release on the current Docker module path becomes available",
-		"a stable github.com/moby/moby/v2 client module becomes available",
-	}
-	const dockerSymbolRationale = "Advisory metadata describes Docker daemon plugin and authorization behavior; the inspected dnsweaver paths use the Docker client and do not import daemon, plugin, or server code. Acceptance is limited to this exact scanner scope and retains the residual metadata ambiguity."
-	const dockerModuleRationale = "The scanner reports only module reachability. The affected unexported Docker daemon archive and copy functions are not imported or called by dnsweaver."
-	type scope struct {
-		module       string
-		version      string
-		reachability string
-		packages     []string
-		rationale    string
-		triggers     []string
-	}
-	expected := map[string]scope{
-		"GO-2026-4883": {"github.com/docker/docker", "v28.5.2+incompatible", "symbol", dockerPackages, dockerSymbolRationale, dockerSymbolTriggers},
-		"GO-2026-4887": {"github.com/docker/docker", "v28.5.2+incompatible", "symbol", dockerPackages, dockerSymbolRationale, dockerSymbolTriggers},
-		"GO-2026-5617": {"github.com/docker/docker", "v28.5.2+incompatible", "module", nil, dockerModuleRationale, dockerModuleTriggers},
-		"GO-2026-5668": {"github.com/docker/docker", "v28.5.2+incompatible", "module", nil, dockerModuleRationale, dockerModuleTriggers},
-		"GO-2026-5746": {"github.com/docker/docker", "v28.5.2+incompatible", "module", nil, dockerModuleRationale, dockerModuleTriggers},
-	}
-
-	reviewPath := filepath.Join("..", "..", "security", "govulncheck-exception-review.md")
-	review, err := os.ReadFile(reviewPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reviewDigest := sha256.Sum256(review)
-	evidenceRevision := hex.EncodeToString(reviewDigest[:])
-	const decisionReference = "security/govulncheck-exception-review.md#maintainer-decision"
-
+func TestApprovedPolicyHasNoActiveExceptions(t *testing.T) {
+	// The five Docker scopes were retired when the github.com/docker/docker
+	// module was replaced (security/govulncheck-exception-review.md). A new
+	// exception needs its own reviewed entry and a test that pins its exact scope.
 	policyPath := filepath.Join("..", "..", "security", "govulncheck-exceptions.json")
 	policy, err := readPolicy(policyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(policy.Exceptions) != len(expected) {
-		t.Fatalf("approved exceptions = %d, want %d", len(policy.Exceptions), len(expected))
-	}
-	asOf := time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC)
-	for _, item := range policy.Exceptions {
-		want, ok := expected[item.ID]
-		if !ok {
-			t.Fatalf("unexpected approved exception %q", item.ID)
-		}
-		if item.Module != want.module || item.ModuleVersion != want.version || item.Reachability != want.reachability || !equalStrings(item.Packages, want.packages) {
-			t.Fatalf("scope for %s = %s@%s %s %v, want %s@%s %s %v", item.ID, item.Module, item.ModuleVersion, item.Reachability, item.Packages, want.module, want.version, want.reachability, want.packages)
-		}
-		if item.Status != "accepted" || item.Owner != "Max Allison" || item.Rationale != want.rationale || item.EvidenceRevision != evidenceRevision || item.DecisionReference != decisionReference || item.DecisionDate != "2026-10-15" || item.ReviewDate != "2026-12-01" || item.ExpiresAt != "2026-12-16" {
-			t.Fatalf("authority metadata for %s changed: %+v", item.ID, item)
-		}
-		if !equalStrings(item.ReviewTriggers, want.triggers) {
-			t.Fatalf("review triggers for %s = %v, want %v", item.ID, item.ReviewTriggers, want.triggers)
-		}
-		finding := normalizedFinding{ID: item.ID, Module: item.Module, ModuleVersion: item.ModuleVersion, Reachability: item.Reachability, Packages: item.Packages}
-		if got, _ := decide(finding, policy, asOf); got != statusPass {
-			t.Fatalf("exact approved scope for %s = %q, want pass", item.ID, got)
-		}
-		finding.ModuleVersion += ".changed"
-		if got, _ := decide(finding, policy, asOf); got != statusFail {
-			t.Fatalf("changed scope for %s = %q, want fail", item.ID, got)
-		}
+	if len(policy.Exceptions) != 0 {
+		t.Fatalf("approved exceptions = %d, want 0", len(policy.Exceptions))
 	}
 }
 

@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
-## [3.5.0] - 2026-12-02
+## [3.5.1] - 2026-12-02
 
 ### Changed
 
 - Docker Engine 19.03 (API 1.40) or newer is now required. dnsweaver now uses `github.com/moby/moby/client` and `github.com/moby/moby/api` in place of `github.com/docker/docker`, which removes the five accepted Docker govulncheck exceptions.
+- Refresh the locked Alpine package inventories for current repository updates, including OpenSSL 3.5.10. Release builds still verify the complete installed package sets.
 
 ### Fixed
 
@@ -21,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extract hostnames from Traefik rules that contain whitespace inside `Host()`, such as ``Host( `app.example.com` )``, which Traefik accepts and commonly produces from `defaultRule` templates. `HostRegexp` and `HostSNI` matchers are still ignored.
 - Honour `DNSWEAVER_SOURCE_<NAME>_POLL_INTERVAL` / `file_discovery.poll_interval`. The file watcher was always created with its 60s default, so configured intervals were parsed but had no effect; it now polls at the shortest interval among sources with file discovery enabled.
 
+## [3.5.0] - 2026-12-02
+
+No release artifacts were published for this tag. Its changes are included in 3.5.1.
 
 ## [3.4.0] - 2026-11-17
 

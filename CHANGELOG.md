@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [3.5.0] - 2026-12-02
+
+### Changed
+
+- Docker Engine 19.03 (API 1.40) or newer is now required. dnsweaver now uses `github.com/moby/moby/client` and `github.com/moby/moby/api` in place of `github.com/docker/docker`, which removes the five accepted Docker govulncheck exceptions.
+
+### Fixed
+
+- Apply TTL changes to existing Technitium A, AAAA and CNAME records. Changing a provider instance's TTL (`DNSWEAVER_{NAME}_TTL` / `providers[].ttl`) only affected newly created records, because the reconciler's update check delegates to the provider comparer, which only looked at companion HTTPS state. The Technitium comparer now reports TTL drift, and the existing native update rewrites the record in place.
+- Extract hostnames from Traefik rules that contain whitespace inside `Host()`, such as ``Host( `app.example.com` )``, which Traefik accepts and commonly produces from `defaultRule` templates. `HostRegexp` and `HostSNI` matchers are still ignored.
+- Honour `DNSWEAVER_SOURCE_<NAME>_POLL_INTERVAL` / `file_discovery.poll_interval`. The file watcher was always created with its 60s default, so configured intervals were parsed but had no effect; it now polls at the shortest interval among sources with file discovery enabled.
+
+
 ## [3.4.0] - 2026-11-17
 
 ### Added

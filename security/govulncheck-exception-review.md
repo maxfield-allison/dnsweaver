@@ -2,6 +2,14 @@
 
 This record explains the dependency exceptions enforced by [`govulncheck-exceptions.json`](govulncheck-exceptions.json). It is evidence for a bounded decision, not a claim that the affected dependencies are free of vulnerabilities.
 
+## 2026-12-02 Docker govulncheck exceptions removed
+
+The Docker client migrated from `github.com/docker/docker@v28.5.2+incompatible` to `github.com/moby/moby/client@v0.6.3` and `github.com/moby/moby/api@v1.57.0`. The old module is out of `go.mod` and the build list. The symbol-level scan on 2026-12-02 (Go 1.26.11, govulncheck v1.8.0, vulnerability database last modified 2026-11-24) reported no findings.
+
+The migration removed all five exceptions (GO-2026-4883, GO-2026-4887, GO-2026-5617, GO-2026-5668, GO-2026-5746). `govulncheck-exceptions.json` now contains no exceptions. The 2026-12-01 review date and 2026-12-16 expiry no longer apply. The sections below record the retired exceptions.
+
+The three matching Trivy entries in `.trivyignore` (CVE-2026-34040, CVE-2026-41567 and CVE-2026-42306) were removed. With an empty ignore file, Trivy 0.71.0 found no LOW, MEDIUM, HIGH or CRITICAL vulnerabilities in `go.mod` or the published v3.5.1 image.
+
 ## 2026-11-17 technical revalidation
 
 The current release keeps `github.com/docker/docker@v28.5.2+incompatible` and its Docker API behavior. A fresh symbol-level scan with Go 1.26.11 and govulncheck v1.8.0 reported the same five Docker scopes listed below, with no change in module, version, package set or reachability. The initial scan failed because the 2026-11-16 review was due. The module, version, package and reachability fields of all five findings were compared with the existing accepted policy and matched exactly. This is a technical revalidation of those scopes; it does not create a new acceptance or advance its original date.

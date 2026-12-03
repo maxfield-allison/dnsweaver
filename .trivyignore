@@ -1,23 +1,8 @@
-# Trivy CVE Ignore List for dnsweaver
-# https://aquasecurity.github.io/trivy/latest/docs/configuration/filtering/#by-finding-ids
+# Trivy CVE ignore list for dnsweaver
+# https://trivy.dev/latest/docs/configuration/filtering/#by-finding-ids
 #
-# These package-level matches are retained under the reviewed Docker-client
-# exception policy in security/govulncheck-exception-review.md. Trivy cannot
-# establish call-graph reachability; advisory metadata and scanner scope must
-# be reviewed together. Do not claim that every scanner reports them as
-# unreachable. The separate govulncheck gate enforces exact finding scope,
-# review on 2026-10-16 and expiry on 2026-12-16.
-# Revisit immediately if client usage, advisory scope or supported fixes change.
-
-# CVE-2026-34040: Docker Engine AuthZ plugin bypass (oversized request bodies).
-CVE-2026-34040
-
-# CVE-2026-41567: Moby/Docker Engine arbitrary code execution via a malicious
-# container image and compressed layers. Daemon-side; unreachable from a
-# read-only SDK client. No fix in the v28.x github.com/docker/docker module.
-CVE-2026-41567
-
-# CVE-2026-42306: Moby host file overwrite via a race condition in container
-# archive handling. Daemon-side; unreachable from a read-only SDK client. No fix
-# in the v28.x github.com/docker/docker module.
-CVE-2026-42306
+# No findings are ignored. CI filesystem scans and release image scans use
+# this file, so keep it present even when it has no entries.
+#
+# To add an entry, give the CVE ID on its own line with a comment that explains
+# why it does not apply, the review date and what would end the exception.

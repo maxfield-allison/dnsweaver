@@ -150,6 +150,13 @@ multi-arch container images (GHCR and Docker Hub) and publishes the GitHub
 Release with notes drawn from the changelog. Versioning follows
 [Semantic Versioning](https://semver.org/).
 
+In the changelog fragment in `changes/`, credit anyone outside the project who
+submitted the pull request or opened the issue that led to the change. Say what
+they contributed, for example
+`Thanks to [@handle](https://github.com/handle) for the report.` Follow the
+credit with the relevant issue or pull request link, or both when applicable.
+The maintainer adds any missing credit at merge.
+
 ## Questions?
 
 Open an issue on GitHub or start a discussion. Thanks for contributing!

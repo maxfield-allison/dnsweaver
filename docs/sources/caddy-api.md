@@ -63,6 +63,11 @@ The `:2019` origin keeps `caddy reload` working inside the Caddy container.
 
 ## Caveats
 
+- **One Caddy instance.** `DNSWEAVER_CADDY_API_URL` takes a single admin URL.
+- **HTTP(S) URLs only.** Unix sockets and client certificates for remote
+  admin aren't supported yet.
+- **No live watch.** Changes are picked up on the next reconcile, within
+  `DNSWEAVER_RECONCILE_INTERVAL` (default `60s`).
 - **Unreachable API is not an empty config.** If the admin API errors, the
   reconcile is marked incomplete and no records are deleted.
 - **Changing `admin` needs a restart.** `caddy reload` checks the *running*

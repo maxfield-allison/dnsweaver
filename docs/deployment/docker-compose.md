@@ -41,6 +41,7 @@ services:
     restart: unless-stopped
     environment:
       - CONTAINERS=1
+      - INFO=1  # dnsweaver reads /info at startup to detect Swarm mode
       - SERVICES=1
       - TASKS=1
       - NETWORKS=1

@@ -9,18 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
-## [3.5.0] - 2026-12-02
+## [3.5.1] - 2026-12-02
 
 ### Changed
 
 - Docker Engine 19.03 (API 1.40) or newer is now required. dnsweaver now uses `github.com/moby/moby/client` and `github.com/moby/moby/api` in place of `github.com/docker/docker`, which removes the five accepted Docker govulncheck exceptions.
+- Refresh the locked Alpine package inventories for current repository updates, including OpenSSL 3.5.10. Release builds still verify the complete installed package sets.
 
 ### Fixed
 
-- Apply TTL changes to existing Technitium A, AAAA and CNAME records. Changing a provider instance's TTL (`DNSWEAVER_{NAME}_TTL` / `providers[].ttl`) only affected newly created records, because the reconciler's update check delegates to the provider comparer, which only looked at companion HTTPS state. The Technitium comparer now reports TTL drift, and the existing native update rewrites the record in place.
-- Extract hostnames from Traefik rules that contain whitespace inside `Host()`, such as ``Host( `app.example.com` )``, which Traefik accepts and commonly produces from `defaultRule` templates. `HostRegexp` and `HostSNI` matchers are still ignored.
-- Honour `DNSWEAVER_SOURCE_<NAME>_POLL_INTERVAL` / `file_discovery.poll_interval`. The file watcher was always created with its 60s default, so configured intervals were parsed but had no effect; it now polls at the shortest interval among sources with file discovery enabled.
+- Apply TTL changes to existing Technitium A, AAAA and CNAME records. Changing a provider instance's TTL (`DNSWEAVER_{NAME}_TTL` / `providers[].ttl`) only affected newly created records, because the reconciler's update check delegates to the provider comparer, which only looked at companion HTTPS state. The Technitium comparer now reports TTL drift, and the existing native update rewrites the record in place. Thanks to [@PabloCamp0s](https://github.com/PabloCamp0s) for reporting and fixing the bug. ([#279](https://github.com/maxfield-allison/dnsweaver/issues/279), [#280](https://github.com/maxfield-allison/dnsweaver/pull/280))
+- Extract hostnames from Traefik rules that contain whitespace inside `Host()`, such as ``Host( `app.example.com` )``, which Traefik accepts and commonly produces from `defaultRule` templates. `HostRegexp` and `HostSNI` matchers are still ignored. Thanks to [@PabloCamp0s](https://github.com/PabloCamp0s) for the fix. ([#281](https://github.com/maxfield-allison/dnsweaver/pull/281))
+- Honour `DNSWEAVER_SOURCE_<NAME>_POLL_INTERVAL` / `file_discovery.poll_interval`. The file watcher was always created with its 60s default, so configured intervals were parsed but had no effect; it now polls at the shortest interval among sources with file discovery enabled. Thanks to [@PabloCamp0s](https://github.com/PabloCamp0s) for the fix. ([#282](https://github.com/maxfield-allison/dnsweaver/pull/282))
 
+## [3.5.0] - 2026-12-02
+
+No release artifacts were published for this tag. Its changes are included in 3.5.1.
 
 ## [3.4.0] - 2026-11-17
 
@@ -30,8 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Apply environment overrides consistently when using a YAML configuration file, including Proxmox, Incus, logging, timeouts, provider routing and source discovery settings. Providers inherit the effective default TTL, and invalid provider overrides fail validation. Pass documented dnsmasq SSH/file settings and Pi-hole API version settings through the provider factory.
-- Recognize Proxmox's disabled guest-agent response so VMs without an agent no longer prevent discovery of other guests. Guest-agent errors now report the correct node and VM ID.
+- Apply environment overrides consistently when using a YAML configuration file, including Proxmox, Incus, logging, timeouts, provider routing and source discovery settings. Providers inherit the effective default TTL, and invalid provider overrides fail validation. Pass documented dnsmasq SSH/file settings and Pi-hole API version settings through the provider factory. Thanks to [@kifediniru393](https://github.com/kifediniru393) for the report. ([#274](https://github.com/maxfield-allison/dnsweaver/issues/274))
+- Recognize Proxmox's disabled guest-agent response so VMs without an agent no longer prevent discovery of other guests. Guest-agent errors now report the correct node and VM ID. Thanks to [@kifediniru393](https://github.com/kifediniru393) for the report. ([#273](https://github.com/maxfield-allison/dnsweaver/issues/273))
 - Reject incomplete OPNsense search responses and unsuccessful pfSense response envelopes instead of treating them as empty DNS inventories.
 
 ### Security
@@ -43,8 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Caddy snippet and named-route labels no longer produce invalid hostname warnings. Site hostnames declared alongside them are still discovered.
-- Technitium companion HTTPS records now follow ALPN and TTL configuration changes even when the parent address is unchanged, and missing companions are repaired. A single enabled priority-1 HTTPS record with target `.` and only a nonempty ALPN parameter is managed with its owned parent, including an existing manual record with that shape. Customized or ambiguous HTTPS records are preserved. Cleanup uses the companion's observed ALPN rather than the current setting.
+- Caddy snippet and named-route labels no longer produce invalid hostname warnings. Site hostnames declared alongside them are still discovered. Thanks to [@TheSander562](https://github.com/TheSander562) for the report. ([#264](https://github.com/maxfield-allison/dnsweaver/issues/264))
+- Technitium companion HTTPS records now follow ALPN and TTL configuration changes even when the parent address is unchanged, and missing companions are repaired. A single enabled priority-1 HTTPS record with target `.` and only a nonempty ALPN parameter is managed with its owned parent, including an existing manual record with that shape. Customized or ambiguous HTTPS records are preserved. Cleanup uses the companion's observed ALPN rather than the current setting. Thanks to [@TheSander562](https://github.com/TheSander562) for the report. ([#265](https://github.com/maxfield-allison/dnsweaver/issues/265))
 
 ### Security
 
@@ -55,15 +59,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Declare MX and NS records with native labels. `priority` sets the MX preference, a name can carry several MX records, including one exchanger at several preferences, and the Cloudflare provider supports both types. Existing MX and NS records are only taken over through explicit adoption or an exact member ownership marker. ([#248](https://github.com/maxfield-allison/dnsweaver/issues/248))
+- Declare MX and NS records with native labels. `priority` sets the MX preference, a name can carry several MX records, including one exchanger at several preferences, and the Cloudflare provider supports both types. Existing MX and NS records are only taken over through explicit adoption or an exact member ownership marker. Thanks to [@eldios](https://github.com/eldios) for requesting and contributing support for these record types. ([#248](https://github.com/maxfield-allison/dnsweaver/issues/248))
 
 ### Fixed
 
-- Stop rewriting Cloudflare data TXT records on every cycle. Decode DNS decimal escapes and preserve empty, quoted and Unicode payloads. Keep exact-member ownership through legacy/compact migration, reversal and restart, including markers written by earlier releases. Other providers keep storing and matching declared TXT values verbatim. ([#250](https://github.com/maxfield-allison/dnsweaver/issues/250))
-- Accept Cloudflare account API tokens in the provider connectivity check, which now reads the configured zone instead of calling the user token verify endpoint. Tokens need no permission beyond DNS Read or DNS Write on the zone. ([#252](https://github.com/maxfield-allison/dnsweaver/issues/252))
-- Accept underscored labels such as `_dmarc` and `_domainkey` in record hostnames without SRV hints. ([#254](https://github.com/maxfield-allison/dnsweaver/issues/254))
-- Keep DNS records for Docker containers through pauses and restart loops, and honor removal-only cleanup for every container state. Reconcile on additional lifecycle events. Preserve existing records when Proxmox guest lookup, Kubernetes discovery/cache initialization, or Traefik file discovery is incomplete instead of treating unavailable data as removal. ([#256](https://github.com/maxfield-allison/dnsweaver/issues/256))
-- Honour `DOCKER_HOST` (including `tcp://` and TLS via `DOCKER_CERT_PATH` / `DOCKER_TLS_VERIFY`): `DNSWEAVER_DOCKER_HOST` wins, then an explicit YAML `docker.host`, then `DOCKER_HOST`, then the default socket. An explicit YAML default socket is preserved. Previously the default socket was always passed explicitly and overrode `DOCKER_HOST`. In `standalone` mode dnsweaver now pings the daemon at startup instead of calling `/info`, so a locked-down docker-socket-proxy (`INFO=0`) works.
+- Stop rewriting Cloudflare data TXT records on every cycle. Decode DNS decimal escapes and preserve empty, quoted and Unicode payloads. Keep exact-member ownership through legacy/compact migration, reversal and restart, including markers written by earlier releases. Other providers keep storing and matching declared TXT values verbatim. Thanks to [@eldios](https://github.com/eldios) for reporting the bug and contributing the TXT decoding fix. ([#250](https://github.com/maxfield-allison/dnsweaver/issues/250))
+- Accept Cloudflare account API tokens in the provider connectivity check, which now reads the configured zone instead of calling the user token verify endpoint. Tokens need no permission beyond DNS Read or DNS Write on the zone. Thanks to [@eldios](https://github.com/eldios) for reporting and fixing the bug. ([#252](https://github.com/maxfield-allison/dnsweaver/issues/252))
+- Accept underscored labels such as `_dmarc` and `_domainkey` in record hostnames without SRV hints. Thanks to [@eldios](https://github.com/eldios) for reporting and fixing the bug. ([#254](https://github.com/maxfield-allison/dnsweaver/issues/254))
+- Keep DNS records for Docker containers through pauses and restart loops, and honor removal-only cleanup for every container state. Reconcile on additional lifecycle events. Preserve existing records when Proxmox guest lookup, Kubernetes discovery/cache initialization, or Traefik file discovery is incomplete instead of treating unavailable data as removal. Thanks to [@julian-piehl](https://github.com/julian-piehl) for the crash-loop report. ([#256](https://github.com/maxfield-allison/dnsweaver/issues/256))
+- Honour `DOCKER_HOST` (including `tcp://` and TLS via `DOCKER_CERT_PATH` / `DOCKER_TLS_VERIFY`): `DNSWEAVER_DOCKER_HOST` wins, then an explicit YAML `docker.host`, then `DOCKER_HOST`, then the default socket. An explicit YAML default socket is preserved. Previously the default socket was always passed explicitly and overrode `DOCKER_HOST`. In `standalone` mode dnsweaver now pings the daemon at startup instead of calling `/info`, so a locked-down docker-socket-proxy (`INFO=0`) works. Thanks to [@davidcoulson](https://github.com/davidcoulson) for the Docker connection fixes. ([#258](https://github.com/maxfield-allison/dnsweaver/pull/258))
 
 ### Changed
 
@@ -93,8 +97,8 @@ No release artifacts were published for this tag. Its changes are included in 3.
 
 ### Fixed
 
-- Stop listing a CNAME repeatedly when an RFC2136 server returns it in answers to multiple record-type queries. Managed orphan cleanup can remove the record again, and CNAME target records are not duplicated into the managed listing. ([#228](https://github.com/maxfield-allison/dnsweaver/issues/228))
-- Honor Docker's `user: UID:GID` setting and preserve supplementary groups supplied through `group_add`. Default startup still drops to 1000:1000 and configures Docker socket access automatically. With an explicit non-root user, supply the socket's group through `group_add` and ensure mounted files have the required permissions. ([#230](https://github.com/maxfield-allison/dnsweaver/issues/230))
+- Stop listing a CNAME repeatedly when an RFC2136 server returns it in answers to multiple record-type queries. Managed orphan cleanup can remove the record again, and CNAME target records are not duplicated into the managed listing. Thanks to [@francoganga](https://github.com/francoganga) for reporting and fixing the bug. ([#228](https://github.com/maxfield-allison/dnsweaver/issues/228))
+- Honor Docker's `user: UID:GID` setting and preserve supplementary groups supplied through `group_add`. Default startup still drops to 1000:1000 and configures Docker socket access automatically. With an explicit non-root user, supply the socket's group through `group_add` and ensure mounted files have the required permissions. Thanks to [@jeabapLANG](https://github.com/jeabapLANG) for requesting configurable user and group IDs. ([#230](https://github.com/maxfield-allison/dnsweaver/issues/230))
 
 ### Security
 
@@ -135,11 +139,11 @@ No release artifacts were published for this tag. Its changes are included in 3.
 
 ### Added
 
-- **UniFi Network provider.** A new `unifi` provider type manages DNS records on UniFi OS consoles (Dream Machine, Cloud Gateway, Cloud Key) and UniFi OS Server through the official Integration API, using only an API key. Supports A, AAAA, CNAME, TXT and SRV records with standard TXT ownership tracking and native in-place updates. Only user-defined DNS policies are managed, so console-derived entries are never touched. Requires UniFi Network 10.6 or later, and clients receive answers only through a UniFi gateway; the legacy standalone Network Application does not expose the Integration API and is not supported. See [docs/providers/unifi.md](docs/providers/unifi.md). ([#200](https://github.com/maxfield-allison/dnsweaver/issues/200))
+- **UniFi Network provider.** A new `unifi` provider type manages DNS records on UniFi OS consoles (Dream Machine, Cloud Gateway, Cloud Key) and UniFi OS Server through the official Integration API, using only an API key. Supports A, AAAA, CNAME, TXT and SRV records with standard TXT ownership tracking and native in-place updates. Only user-defined DNS policies are managed, so console-derived entries are never touched. Requires UniFi Network 10.6 or later, and clients receive answers only through a UniFi gateway; the legacy standalone Network Application does not expose the Integration API and is not supported. See [docs/providers/unifi.md](docs/providers/unifi.md). Thanks to [@dennispg](https://github.com/dennispg) for requesting and contributing the provider. ([#200](https://github.com/maxfield-allison/dnsweaver/issues/200))
 
 ### Fixed
 
-- Caddy hostname extraction now ignores indexed directive labels such as `caddy_0.reverse_proxy` and `caddy_0.tls`. Only site labels declare hostnames, so upstream addresses and directive arguments no longer become DNS records. ([#211](https://github.com/maxfield-allison/dnsweaver/issues/211))
+- Caddy hostname extraction now ignores indexed directive labels such as `caddy_0.reverse_proxy` and `caddy_0.tls`. Only site labels declare hostnames, so upstream addresses and directive arguments no longer become DNS records. Thanks to [@craig-b](https://github.com/craig-b) for the report. ([#211](https://github.com/maxfield-allison/dnsweaver/issues/211))
 - Release SBOMs omit staging repository tags, and qualification checks the original image config by digest for known staging metadata. Runtime packages refresh for every release build. Public evidence retains image digests, package versions and license information.
 
 ### Security
@@ -173,7 +177,7 @@ This major release changes the management listener to loopback by default. Befor
 
 ### Added
 
-- **Workloads can select provider instances across all hostname sources.** `dnsweaver.instances` and the Kubernetes annotation `dnsweaver.dev/instances` narrow routing within the operator's configured scope. Named-record provider overrides take precedence. Route changes retire exact owned members live and after restart on TXT-capable providers; malformed selections, incomplete discovery and failed destinations preserve previous routes. ([GitHub #183](https://github.com/maxfield-allison/dnsweaver/issues/183))
+- **Workloads can select provider instances across all hostname sources.** `dnsweaver.instances` and the Kubernetes annotation `dnsweaver.dev/instances` narrow routing within the operator's configured scope. Named-record provider overrides take precedence. Route changes retire exact owned members live and after restart on TXT-capable providers; malformed selections, incomplete discovery and failed destinations preserve previous routes. Thanks to [@jhorn70](https://github.com/jhorn70) for the request. ([GitHub #183](https://github.com/maxfield-allison/dnsweaver/issues/183))
 
 - **Provider-scoped record sets preserve every distinct A and AAAA member.** Claims are deduplicated only after provider routing and target resolution, so repeated claims for one target create one record while distinct Proxmox, Incus, or named-record targets remain separate members. Ownership markers, replacement, orphan cleanup, provider-route changes, restart recovery, and the deletion circuit breaker now operate on exact members without removing unrelated siblings. Built-in providers either delete an exact member or retain their documented safe limitation. ([GitHub #177](https://github.com/maxfield-allison/dnsweaver/issues/177))
 - **Existing-record adoption can now be scoped to a provider, workload, or named record.** `DNSWEAVER_{NAME}_ADOPT_EXISTING` overrides the global policy for one provider. `dnsweaver.adopt` and `dnsweaver.dev/adopt` apply to every hostname found on a workload, including hostnames discovered through Traefik, while `dnsweaver.records.<name>.adopt` can narrow one named record. Workloads may always disable adoption. Enabling it from a workload requires `DNSWEAVER_{NAME}_ADOPT_EXISTING_ALLOW_OVERRIDES=true` on each provider that permits the takeover, so one label cannot grant itself access to every DNS backend. ([GitHub #178](https://github.com/maxfield-allison/dnsweaver/issues/178))
@@ -240,6 +244,8 @@ below.
   `logging.format` in configuration files unreachable. The compiled defaults
   remain `false`, `info`, and `json`, while values set by the operator still
   take precedence.
+  Thanks to [@revgr](https://github.com/revgr) for the dry-run configuration
+  fix.
   ([GitHub #184](https://github.com/maxfield-allison/dnsweaver/pull/184))
 - **Container health checks now follow the configured server port.** The
   official image no longer forces `DNSWEAVER_HEALTH_PORT=8080`, so
@@ -297,6 +303,7 @@ below.
   found. A target change now also carries the per-record metadata, so updating
   a record that had `proxied=false` no longer re-proxies it. Providers other
   than Cloudflare are unaffected.
+  Thanks to [@xd003](https://github.com/xd003) for the report.
   ([GitHub #170](https://github.com/maxfield-allison/dnsweaver/issues/170))
 - **DHCP-configured LXC containers were skipped entirely.** IP resolution read
   the container's `net0` config and gave up when it found `ip=dhcp`, because a
@@ -329,6 +336,7 @@ below.
   than every interval, and names the setting that would let dnsweaver resolve
   it. Dry-run reports what would be replaced; a failed delete marks the action
   failed and nothing is created on top of the leftover record.
+  Thanks to [@xd003](https://github.com/xd003) for the report.
   ([GitHub #171](https://github.com/maxfield-allison/dnsweaver/issues/171))
 
 ### Added
@@ -377,6 +385,7 @@ below.
   creates itself was seen as a conflict on the next pass, so target changes
   stopped being applied after the first successful create, and deleting one
   record never restored it.
+  Thanks to [@Entr04y](https://github.com/Entr04y) for the report.
   ([GitHub #165](https://github.com/maxfield-allison/dnsweaver/issues/165))
 - **Technitium no longer attempts a companion HTTPS record for CNAME instances.**
   A CNAME is exclusive, so Technitium rejected the companion and dnsweaver
@@ -384,11 +393,15 @@ below.
   records only; hostnames fronted by a CNAME inherit the HTTPS record of the
   name they point at. Companions written by earlier releases are still deleted
   when their CNAME is removed.
+  Thanks to [@Entr04y](https://github.com/Entr04y) for reporting the CNAME and
+  HTTPS conflict.
   ([GitHub #165](https://github.com/maxfield-allison/dnsweaver/issues/165))
 - **Self-referential CNAMEs are skipped instead of retried.** When the configured
   target is itself a discovered hostname — a reverse proxy with a router rule of
   its own — dnsweaver tried to create a CNAME pointing at its own name once per
   interval. It is now skipped with a single warning naming the hostname.
+  Thanks to [@Entr04y](https://github.com/Entr04y) for reporting the
+  self-referential CNAME.
   ([GitHub #165](https://github.com/maxfield-allison/dnsweaver/issues/165))
 
 ## [2.7.2] - 2026-08-07
@@ -404,6 +417,8 @@ below.
   only ever error), with a louder warning noting the override. CNAME targets are
   left untouched, since their routability can't be determined without a runtime
   lookup. This makes the `proxied` label unnecessary for internal records.
+  Thanks to [@xd003](https://github.com/xd003) for requesting automatic proxy
+  handling for non-routable targets.
   ([GitHub #161](https://github.com/maxfield-allison/dnsweaver/issues/161))
 
 ### Fixed
@@ -420,6 +435,7 @@ below.
   regardless of source ordering, and instance-selection metadata from the losing
   candidate is preserved. Same-workload multi-source declarations are no longer
   counted or warned as cross-workload duplicates.
+  Thanks to [@xd003](https://github.com/xd003) for the report.
   ([GitHub #159](https://github.com/maxfield-allison/dnsweaver/issues/159))
 
 ## [2.7.1] - 2026-07-28
@@ -434,7 +450,10 @@ below.
   dynamically, no static IP) never started. The target mode now flows through to
   provider validation, which treats `TARGET` as an optional fallback whenever a
   mode is set. A static fallback, when provided, is still checked against the
-  record type. ([GitHub #130](https://github.com/maxfield-allison/dnsweaver/issues/130))
+  record type.
+  Thanks to [@xd003](https://github.com/xd003) for requesting dynamic targets
+  without a static IP.
+  ([GitHub #130](https://github.com/maxfield-allison/dnsweaver/issues/130))
 
 ## [2.7.0] - 2026-07-28
 
@@ -444,6 +463,9 @@ below.
   tags from `DNSWEAVER_PROXMOX_INTERFACE_TAG_PREFIX` override the allow-list,
   and if no allowed or tagged interface resolves, dnsweaver falls back to the
   first non-loopback IPv4 address rather than skipping the VM.
+  Thanks to [@agreenbhm](https://github.com/agreenbhm) for the interface
+  selection improvements.
+  ([#149](https://github.com/maxfield-allison/dnsweaver/pull/149))
 - **Misspelled environment-prefix detection.** On startup dnsweaver scans the
   environment for variables whose prefix closely resembles `DNSWEAVER_` but is
   misspelled (for example `DNSWEVAER_CLOUDFLARE_TARGET_MODE`, with the `V` and
@@ -508,6 +530,7 @@ below.
   `DNSWEAVER_{NAME}_TARGET_REFRESH_INTERVAL` (default 5m), triggering a reconcile
   when the value changes. `DNSWEAVER_{NAME}_TARGET` becomes an optional fallback
   when a mode is set. Both modes work in-container with no extra mounts.
+  Thanks to [@xd003](https://github.com/xd003) for the request.
   ([GitHub #130](https://github.com/maxfield-allison/dnsweaver/issues/130))
 - **incus-compose label support** for the Incus source. [incus-compose](https://github.com/lxc/incus-compose)
   stores Compose `labels:` entries as `user.label.<key>` instance config keys.
@@ -517,6 +540,7 @@ below.
   extra configuration. The Incus source's own hostname override also honors the
   de-prefixed `dnsweaver.hostname` label. The raw `user.label.*` key is always
   retained, and a stripped alias never overwrites an existing label.
+  Thanks to [@jochumdev](https://github.com/jochumdev) for the request.
   ([GitHub #131](https://github.com/maxfield-allison/dnsweaver/issues/131))
 - **Event-driven Incus source** for near-instant DNS updates. A new watcher
   subscribes to the Incus event stream (`/1.0/events`, lifecycle events) and
@@ -544,6 +568,8 @@ below.
   optional `DNSWEAVER_PROXMOX_HOSTNAME_TAG_PREFIX` value to derive hostnames from
   tags using `<prefix>+<hostname>` syntax. Explicit FQDN overrides are accepted
   directly, and plain hostnames are combined with `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` when present.
+  Thanks to [@agreenbhm](https://github.com/agreenbhm) for the hostname
+  override tags.
   ([GitHub #144](https://github.com/maxfield-allison/dnsweaver/pull/144))
 
 ## [2.5.0] - 2026-07-09
@@ -559,6 +585,8 @@ below.
   A/AAAA in v1; dual-stack names merge into a single Unbound override (the DNS
   Forwarder's one-IP-per-override limit is surfaced as a clear error). REST-only
   transport keeps `config.xml`, HA (CARP/XMLRPC) sync, and backups consistent.
+  Thanks to [@zeroware](https://github.com/zeroware) for requesting
+  Unbound support.
   ([GitHub #114](https://github.com/maxfield-allison/dnsweaver/issues/114))
 
 ## [2.4.0] - 2026-07-08
@@ -577,6 +605,8 @@ socket proxies, and a Go toolchain security bump.
   in explicitly — the process still drops to `uid 1000` via `su-exec`, only a
   supplementary group is added, so the application never runs as root. A loud
   startup warning is emitted for the GID-0 case.
+  Thanks to [@boomam](https://github.com/boomam) for the Docker socket
+  permission report.
   ([GitHub #79](https://github.com/maxfield-allison/dnsweaver/issues/79))
 - **Bounded Docker startup connection retry** (`DNSWEAVER_DOCKER_CONNECT_TIMEOUT`,
   default `30s`). dnsweaver now retries the initial Docker connection with capped
@@ -587,7 +617,9 @@ socket proxies, and a Go toolchain security bump.
   logs `waiting for docker endpoint to become available` at INFO until connected.
   Set `DNSWEAVER_DOCKER_CONNECT_TIMEOUT=0` for strict fail-fast. Deterministic
   misconfiguration (Swarm forced but node is not a manager) still fails
-  immediately. ([GitHub #125](https://github.com/maxfield-allison/dnsweaver/issues/125))
+  immediately.
+  Thanks to [@Entr04y](https://github.com/Entr04y) for the report.
+  ([GitHub #125](https://github.com/maxfield-allison/dnsweaver/issues/125))
 
 ### Changed
 - Deprecation notices for the legacy TLS aliases (`INSECURE_SKIP_VERIFY`,
@@ -607,6 +639,8 @@ socket proxies, and a Go toolchain security bump.
   ([`docs/examples/docker-compose.socket-proxy.example.yml`](docs/examples/docker-compose.socket-proxy.example.yml))
   and a Synology-specific section covering the root-owned socket case. Documented
   socket permissions, the non-root privilege drop, and `DNSWEAVER_DOCKER_GID`.
+  Thanks to [@boomam](https://github.com/boomam) for the Docker socket
+  permission report.
   ([GitHub #79](https://github.com/maxfield-allison/dnsweaver/issues/79))
 - Documented the Cloudflare per-host **`proxied` override** in the native Label
   Reference (`dnsweaver.proxied` and `dnsweaver.records.<name>.proxied`, plus
@@ -633,6 +667,7 @@ running dnsweaver without Docker or Kubernetes.
   source (`DNSWEAVER_INCUS_URL`/`DNSWEAVER_INCUS_SOCKET_PATH`), or a
   file-discovery source (e.g. `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS`). Startup
   fails with an actionable error if `none` is set without any such source.
+  Thanks to [@Tanis74](https://github.com/Tanis74) for the request.
   ([GitHub #116](https://github.com/maxfield-allison/dnsweaver/issues/116))
 - **OPNsense provider** with pluggable engine backend for **Unbound** and
   **Dnsmasq** (OPNsense 24.7+), driven by the OPNsense REST API
@@ -647,6 +682,8 @@ running dnsweaver without Docker or Kubernetes.
   `DNSWEAVER_{NAME}_RECONFIGURE_MODE` (`per_write` default, or `never`).
   Supports A/AAAA in v1; see
   [docs/providers/opnsense.md](docs/providers/opnsense.md).
+  Thanks to [@zeroware](https://github.com/zeroware) for requesting
+  Unbound support.
 
 ## [2.2.1] - 2026-07-03
 
@@ -662,6 +699,7 @@ idempotency fix. No new features and no breaking changes.
   started as root. The error message now reports the uid/gid the process
   actually runs as and points at the fix, so operators no longer burn time
   thinking "but I AM root."
+  Thanks to [@jeabapLANG](https://github.com/jeabapLANG) for the report.
   ([#90](https://github.com/maxfield-allison/dnsweaver/issues/90),
   [#98](https://github.com/maxfield-allison/dnsweaver/pull/98))
 - **Go toolchain pinned to 1.26.4** (from 1.25.11). `k8s.io/{apimachinery,
@@ -707,6 +745,7 @@ idempotency fix. No new features and no breaking changes.
   reference (chown / group-readable / Docker secrets recipes), linked from the
   README TLS section and every provider's mTLS example (Technitium, AdGuard,
   Cloudflare, Pi-hole, Webhook) plus the Proxmox source.
+  Thanks to [@jeabapLANG](https://github.com/jeabapLANG) for the report.
   ([#90](https://github.com/maxfield-allison/dnsweaver/issues/90))
 - **Discoverability & SEO pass:** added a "Why dnsweaver?" positioning section
   and a Star History chart to the README, published a Docker Hub overview
@@ -752,6 +791,8 @@ idempotency fix. No new features and no breaking changes.
   override) > an instance name that is already an FQDN > `<name>.<domain>`.
   Instances with no resolvable IP are skipped as a liveness gate. The source is
   auto-registered when an Incus endpoint is configured.
+  Thanks to [@silopolis](https://github.com/silopolis) for the request.
+  ([#95](https://github.com/maxfield-allison/dnsweaver/issues/95))
 
 ### Fixed
 - **Documentation:** the landing-page "Supported Providers" table and the
@@ -778,6 +819,8 @@ idempotency fix. No new features and no breaking changes.
   is refreshed after every change so updates propagate without manual steps. The
   provider supports native in-place updates and shares the unified TLS
   configuration surface (`DNSWEAVER_{NAME}_TLS_*`).
+  Thanks to [@webalexeu](https://github.com/webalexeu) for the provider.
+  ([#93](https://github.com/maxfield-allison/dnsweaver/pull/93))
 - **PowerDNS provider via the native Authoritative HTTP API** (`TYPE=powerdns`).
   Manages A/AAAA/CNAME/SRV/TXT records in a pre-existing zone using the PowerDNS
   `/api/v1` REST API with `X-API-Key` authentication, including native in-place
@@ -785,6 +828,8 @@ idempotency fix. No new features and no breaking changes.
   [RFC 2136](https://maxfield-allison.github.io/dnsweaver/providers/rfc2136/)
   path (which drives PowerDNS over DNS UPDATE/TSIG). New per-instance variable
   `DNSWEAVER_{NAME}_SERVER_ID` (default `localhost`).
+  Thanks to [@seitzbg](https://github.com/seitzbg) for the provider.
+  ([#94](https://github.com/maxfield-allison/dnsweaver/pull/94))
 
 ## [2.0.0] - 2026-06-21
 
@@ -823,6 +868,7 @@ release workflow.
   now uses the shared `pkg/sshutil` package: SFTP writes the managed config file
   on the remote host and SSH exec runs `RELOAD_COMMAND` there. No shared volumes
   or local mounts are required.
+  Thanks to [@FaBMak](https://github.com/FaBMak) for the report.
 - **SSH host key verification via `known_hosts`** (GitLab #153). Two new
   per-instance variables for the dnsmasq provider:
   - `DNSWEAVER_{NAME}_SSH_KNOWN_HOSTS_FILE` — path to an OpenSSH `known_hosts`
@@ -850,7 +896,8 @@ release workflow.
 
 ### Fixed
 - dnsmasq reload commands configured for SSH mode now execute on the remote host
-  via SSH exec rather than inside the dnsweaver container
+  via SSH exec rather than inside the dnsweaver container.
+  Thanks to [@FaBMak](https://github.com/FaBMak) for the report.
   ([GitHub #91](https://github.com/maxfield-allison/dnsweaver/issues/91)).
 
 ### Security
@@ -879,6 +926,9 @@ release workflow.
   - `DNSWEAVER_{NAME}_TLS_MIN_VERSION` — `1.2` (default) or `1.3`.
   - `DNSWEAVER_{NAME}_TLS_SKIP_VERIFY` — canonical name for the legacy
     `INSECURE_SKIP_VERIFY` flag.
+
+  Thanks to [@jeabapLANG](https://github.com/jeabapLANG) for requesting
+  mutual TLS support.
 - TLS minimum version pinned explicitly to **TLS 1.2** by default. See
   `SECURITY.md`.
 
@@ -1020,7 +1070,10 @@ release workflow.
   entrypoint instead of being treated as wildcard. Required for users with
   `asDefault` flagged in Traefik so unlabeled routers don't silently
   over-publish records to all dnsweaver instances. Unset preserves prior
-  wildcard behavior. Closes #180. Refs upstream
+  wildcard behavior.
+  Thanks to [@Dampfwalze](https://github.com/Dampfwalze) for first requesting
+  per-entrypoint routing. Closes #180.
+  Refs upstream
   https://github.com/maxfield-allison/dnsweaver/issues/82.
 
 ## [1.4.1] - 2026-04-27
@@ -1032,7 +1085,9 @@ release workflow.
   the Technitium provider always saw the default (`AUTO_HTTPS_RECORDS=true`)
   regardless of what the user set. Setting
   `DNSWEAVER_{INSTANCE}_AUTO_HTTPS_RECORDS=false` now correctly disables
-  companion HTTPS record creation. Fixes
+  companion HTTPS record creation.
+  Thanks to [@DJKatastrof](https://github.com/DJKatastrof) for the report.
+  Fixes
   [#83](https://github.com/maxfield-allison/dnsweaver/issues/83).
 
 ## [1.4.0] - 2026-04-27
@@ -1043,7 +1098,9 @@ release workflow.
   preserves today's behavior (A record per VM IP). New `instance` mode emits
   the hostname only and defers `RECORD_TYPE` and `TARGET` to the matching
   provider instance — enabling, for example, CNAMEs from every Proxmox
-  workload to a reverse proxy. Closes #81.
+  workload to a reverse proxy.
+  Thanks to [@DJKatastrof](https://github.com/DJKatastrof) for the report. Closes #81.
+  ([#81](https://github.com/maxfield-allison/dnsweaver/issues/81))
 - **Traefik per-entrypoint routing**: Routers bound to multiple Traefik
   entrypoints now produce one extraction per `(host, entrypoint)` pair,
   and provider instances can opt in to entrypoint-scoped matching via
@@ -1051,7 +1108,9 @@ release workflow.
   `Metadata` (currently `traefik.entrypoint`); instances filter on it
   with AND-of-OR semantics, treating missing keys as wildcards so
   pre-1.4 configs are unchanged. Enables split LAN/VPN DNS targets from
-  a single Traefik router. Closes #178. Refs upstream
+  a single Traefik router.
+  Thanks to [@Dampfwalze](https://github.com/Dampfwalze) for the request. Closes #178.
+  Refs upstream
   https://github.com/maxfield-allison/dnsweaver/issues/82.
 
 ### Fixed
@@ -1060,7 +1119,9 @@ release workflow.
   configured `DNSWEAVER_{INSTANCE}_TARGET` and forcing `RECORD_TYPE=A`. Users
   who wanted to point Proxmox-discovered hostnames at a reverse proxy could
   not do so. Now opt-in via `DNSWEAVER_PROXMOX_TARGET_MODE=instance` (see
-  Added). Default behavior is unchanged. Closes #81.
+  Added). Default behavior is unchanged.
+  Thanks to [@DJKatastrof](https://github.com/DJKatastrof) for the report. Closes #81.
+  ([#81](https://github.com/maxfield-allison/dnsweaver/issues/81))
 
 ## [1.3.0] - 2026-04-23
 
@@ -1088,6 +1149,8 @@ release workflow.
   filtered out at the source (loopback, link-local, multicast, broadcast,
   unspecified, documentation, benchmarking, IPv6 ULA non-fc00::/7 edges,
   etc.).
+  Thanks to [@jaykumar2001](https://github.com/jaykumar2001) for the report.
+  ([#80](https://github.com/maxfield-allison/dnsweaver/issues/80))
 - **Proxmox: allow CGNAT range (100.64.0.0/10) for Tailscale IPs**.
   The non-routable filter was too aggressive: it dropped 100.64.0.0/10
   addresses, which Tailscale uses for its mesh (`100.x.y.z`). CGNAT is
@@ -1138,7 +1201,9 @@ release workflow.
   then drops privileges via `su-exec` before exec'ing the binary. The standard
   compose example now works without `group_add`. K8s-only deployments and
   socket-proxy setups skip the logic entirely (no socket mounted = no-op).
+  Thanks to [@boomam](https://github.com/boomam) for the report.
   Closes maxfield-allison/dnsweaver#79.
+  ([#79](https://github.com/maxfield-allison/dnsweaver/issues/79))
 
 ### Changed
 - **Runtime image now includes `su-exec`** (~20KB) for the entrypoint privilege
@@ -1196,7 +1261,9 @@ release workflow.
 - **AdGuard Home provider**: New DNS provider supporting AdGuard Home's DNS Rewrite
   API. Supports A, AAAA, and CNAME records with full CRUD lifecycle, native
   in-place updates via `PUT /control/rewrite/update`, and Basic Auth. Requires
-  AdGuard Home v0.107+ ([#77](https://github.com/maxfield-allison/dnsweaver/issues/77))
+  AdGuard Home v0.107+.
+  Thanks to [@jhorn70](https://github.com/jhorn70) for the request.
+  ([#77](https://github.com/maxfield-allison/dnsweaver/issues/77))
 - **Target-based ownership inference**: Managed-mode orphan cleanup now works for
   providers that cannot store TXT ownership records (AdGuard Home, Pi-hole file mode,
   dnsmasq). When a record's type and target match the provider instance's configured
@@ -1355,6 +1422,7 @@ release workflow.
 - **Source Registry**: `dnsweaver.enabled=false` (Docker) and `dnsweaver.dev/enabled=false`
   (K8s) now opt out of ALL sources at the registry level, not just the dnsweaver native
   source. Previously the traefik source still extracted hostnames from disabled workloads.
+  Thanks to [@elocontol](https://github.com/elocontol) for the report.
   Fixes [#75](https://github.com/maxfield-allison/dnsweaver/issues/75),
   [#152](https://github.com/maxfield-allison/dnsweaver/-/issues/152).
 - **Helm Chart**: Bumped appVersion to 0.9.3

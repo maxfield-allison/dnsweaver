@@ -57,7 +57,7 @@ dnsweaver follows these security practices:
 ## Dependency Management
 
 - Direct dependencies are kept current and reviewed regularly
-- Known CVEs in dependencies are tracked in `.trivyignore` with documented justification and review dates
+- A Trivy finding that does not apply is listed in `.trivyignore` with its justification and review date; the list is currently empty
 - `govulncheck` findings that cannot yet be fixed on a supported dependency path are tracked separately in `security/govulncheck-exceptions.json`; a changed scope, due review, or expired decision fails the dependency gate
 - The project uses `go mod` with `-mod=readonly` to prevent unintended dependency changes
 

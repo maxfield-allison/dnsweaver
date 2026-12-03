@@ -8,7 +8,7 @@ The Docker client migrated from `github.com/docker/docker@v28.5.2+incompatible` 
 
 The migration removed all five exceptions (GO-2026-4883, GO-2026-4887, GO-2026-5617, GO-2026-5668, GO-2026-5746). `govulncheck-exceptions.json` now contains no exceptions. The 2026-12-01 review date and 2026-12-16 expiry no longer apply. The sections below record the retired exceptions.
 
-The three matching Trivy entries in `.trivyignore` (CVE-2026-34040, CVE-2026-41567 and CVE-2026-42306) were removed at the same time. Trivy 0.71.0 reported no findings at any severity for the source tree or the published v3.5.1 image with an empty ignore file.
+The three matching Trivy entries in `.trivyignore` (CVE-2026-34040, CVE-2026-41567 and CVE-2026-42306) were removed. With an empty ignore file, Trivy 0.71.0 found no LOW, MEDIUM, HIGH or CRITICAL vulnerabilities in `go.mod` or the published v3.5.1 image.
 
 ## 2026-11-17 technical revalidation
 

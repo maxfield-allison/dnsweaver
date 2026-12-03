@@ -1,8 +1,8 @@
 # Trivy CVE ignore list for dnsweaver
 # https://trivy.dev/latest/docs/configuration/filtering/#by-finding-ids
 #
-# No findings are ignored. CI and release qualification pass this file to every
-# Trivy scan, so keep it present even when it has no entries.
+# No findings are ignored. CI filesystem scans and release image scans use
+# this file, so keep it present even when it has no entries.
 #
 # To add an entry, give the CVE ID on its own line with a comment that explains
 # why it does not apply, the review date and what would end the exception.

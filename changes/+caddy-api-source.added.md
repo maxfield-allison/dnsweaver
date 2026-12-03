@@ -1,1 +1,1 @@
-New `caddy-api` source discovers hostnames from a running Caddy server via its admin API (`DNSWEAVER_CADDY_API_URL`), covering Caddyfile and JSON configurations.
+New `caddy-api` source discovers hostnames from a running Caddy server via its admin API (`DNSWEAVER_CADDY_API_URL`), covering Caddyfile and JSON configurations. Thanks to [@mattaltus](https://github.com/mattaltus) for contributing the source. ([#283](https://github.com/maxfield-allison/dnsweaver/pull/283))

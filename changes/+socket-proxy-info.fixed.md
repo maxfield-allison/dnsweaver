@@ -1,1 +1,0 @@
-The Swarm and Docker Compose deployment guides now enable `INFO=1` on the Docker socket proxy. dnsweaver reads `/info` at startup, so a proxy configured from the old examples returned 403 and dnsweaver exited after its connect timeout. If you copied those examples, add `INFO=1` to the proxy environment.

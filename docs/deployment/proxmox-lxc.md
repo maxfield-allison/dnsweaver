@@ -49,7 +49,7 @@ useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin 
 install -d -o root -g dnsweaver -m 0750 /etc/dnsweaver
 ```
 
-Save the Proxmox token secret and UniFi key in the files named below. Set ownership to `root:dnsweaver` and mode `0640` so the service can read them. The Proxmox source verifies the API certificate by default. If the Proxmox API certificate uses a private CA, place the CA certificate at the path shown in the example and uncomment that line. The API hostnames must match the certificates. If UniFi uses a private CA, provide it with `DNSWEAVER_UNIFI_TLS_CA_FILE` as well.
+Save the Proxmox token secret and UniFi key in the files named below. Set ownership to `root:dnsweaver` and mode `0640` so the service can read them. The Proxmox source now verifies the API certificate by default. On v3.6.0, set `DNSWEAVER_PROXMOX_VERIFY_TLS=true` to enable verification with the system trust store. If the Proxmox API certificate uses a private CA, place the CA certificate at the path shown in the example and uncomment that line. The API hostnames must match the certificates. If UniFi uses a private CA, provide it with `DNSWEAVER_UNIFI_TLS_CA_FILE` as well.
 
 Save this as `/etc/dnsweaver/dnsweaver.env`. Replace the API addresses, token ID and test suffix. Tag the test guest `dns-test` and leave dry run enabled for the first start. The tag filter matches a prefix.
 

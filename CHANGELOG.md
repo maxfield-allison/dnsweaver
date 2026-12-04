@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [3.6.0] - 2026-12-04
+
+### Added
+
+- New `caddy-api` source discovers hostnames from a running Caddy server via its admin API (`DNSWEAVER_CADDY_API_URL`), covering Caddyfile and JSON configurations. Thanks to [@mattaltus](https://github.com/mattaltus) for contributing the source. ([#283](https://github.com/maxfield-allison/dnsweaver/pull/283))
+- Publish standalone Linux amd64 and arm64 archives from the same tested binaries as the container images. The release checksums cover both archives. Add a systemd deployment guide for Proxmox VE LXC.
+
+### Fixed
+
+- The Swarm and Docker Compose deployment guides now enable `INFO=1` on the Docker socket proxy. In the default `auto` mode, dnsweaver reads `/info` at startup, so a proxy configured from the old examples returned 403 and dnsweaver exited after its connect timeout. If you copied those examples, add `INFO=1` to the proxy environment.
+
+
 ## [3.5.1] - 2026-12-02
 
 ### Changed

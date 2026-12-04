@@ -46,7 +46,7 @@ sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nol
 sudo install -d -o root -g dnsweaver -m 0750 /etc/dnsweaver
 ```
 
-Save the Proxmox token secret and UniFi key in the files named below. Set ownership to `root:dnsweaver` and mode `0640` so the service can read them. Place your Proxmox CA certificate at the indicated path if the API certificate uses a private CA. The API hostnames must match the certificates. If UniFi uses a private CA, provide it with `DNSWEAVER_UNIFI_TLS_CA_FILE` as well.
+Save the Proxmox token secret and UniFi key in the files named below. Set ownership to `root:dnsweaver` and mode `0640` so the service can read them. If the Proxmox API certificate uses a private CA, place the CA certificate at the path shown in the example and uncomment that line. The API hostnames must match the certificates. If UniFi uses a private CA, provide it with `DNSWEAVER_UNIFI_TLS_CA_FILE` as well.
 
 Save this as `/etc/dnsweaver/dnsweaver.env`. Replace the API addresses, token ID and test suffix. Tag the test guest `dns-test` and leave dry run enabled for the first start. The tag filter matches a prefix.
 
@@ -57,7 +57,8 @@ DNSWEAVER_DRY_RUN=true
 DNSWEAVER_PROXMOX_URL=https://pve.example.test:8006
 DNSWEAVER_PROXMOX_TOKEN_ID=dnsweaver@pve!dnsweaver
 DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE=/etc/dnsweaver/proxmox-token
-DNSWEAVER_PROXMOX_TLS_CA_FILE=/etc/dnsweaver/proxmox-ca.pem
+# Uncomment if your Proxmox API uses a private CA.
+# DNSWEAVER_PROXMOX_TLS_CA_FILE=/etc/dnsweaver/proxmox-ca.pem
 DNSWEAVER_PROXMOX_TAG_FILTER=dns-test
 DNSWEAVER_PROXMOX_DOMAIN_SUFFIX=lab.example.test
 
@@ -98,10 +99,12 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
+Follow the journal through the first reconciliation. Press Ctrl-C to leave the journal, then run the health check.
+
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl start dnsweaver
-sudo journalctl -u dnsweaver -b --no-pager
+sudo journalctl -fu dnsweaver
 dnsweaver --healthcheck
 ```
 

@@ -412,7 +412,7 @@ still works but emits a deprecation warning and will be removed in a future majo
 ### No records created
 
 1. Verify `DNSWEAVER_PROXMOX_URL` is reachable from dnsweaver
-2. Confirm the token has `VM.Audit`, `VM.Monitor`, and `Pool.Audit` via:
+2. Check the token's effective privileges against the [requirements for your PVE version](#pve-api-token):
    `pveum user token permissions dnsweaver@pve dnsweaver --path /`
 3. Check that VMs are in the `running` state (or adjust `DNSWEAVER_PROXMOX_STATE_FILTER`)
 4. Confirm `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` is set if VM names are not already FQDNs
@@ -420,10 +420,4 @@ still works but emits a deprecation warning and will be removed in a future majo
 
 ### Only LXC records appear, no VMs
 
-This is the classic symptom of a missing `VM.Monitor` privilege. LXC IPs are
-read directly from the PVE config (covered by `VM.Audit`), but VM IPs require
-the guest agent endpoint which is gated by `VM.Monitor`. Add it to the role:
-
-```bash
-pveum role modify DNSWeaver -privs "VM.Audit,VM.Monitor,Pool.Audit"
-```
+If the guest-agent request returns 403, check the token's role. Reading VM addresses requires `VM.GuestAgent.Audit` on PVE 9 or `VM.Monitor` on PVE 8. See [PVE API Token](#pve-api-token) for the role and verification command.

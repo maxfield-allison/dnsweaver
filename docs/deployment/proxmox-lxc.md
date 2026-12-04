@@ -1,0 +1,123 @@
+---
+title: Proxmox VE LXC
+description: Install dnsweaver as a standalone systemd service in an unprivileged Debian LXC on Proxmox VE
+---
+
+# Proxmox VE LXC
+
+Run dnsweaver as a systemd service in an unprivileged Debian LXC. The service connects to the Proxmox API to discover guests and to your DNS provider to reconcile records. It needs neither a Docker socket nor access to the host filesystem.
+
+## Install the release binary
+
+In the LXC, choose a [dnsweaver release](https://github.com/maxfield-allison/dnsweaver/releases) that lists Linux archives and set `tag` to its version. Archives exist for `amd64` and `arm64`. Download the archive for this container's architecture and the release's `SHA256SUMS`:
+
+```bash
+sudo apt-get install -y curl ca-certificates
+tag=vX.Y.Z
+arch=$(dpkg --print-architecture)
+asset="dnsweaver-${tag}-linux-${arch}.tar.gz"
+base="https://github.com/maxfield-allison/dnsweaver/releases/download/${tag}"
+curl -fLO "${base}/${asset}" -O "${base}/SHA256SUMS"
+```
+
+Verify the archive before extracting it:
+
+```bash
+awk -v asset="$asset" '$2 == asset { print; matches++ } END { if (matches != 1) exit 1 }' \
+  SHA256SUMS > "$asset.sha256" && sha256sum --check "$asset.sha256"
+```
+
+After the checksum reports `OK`, extract and install the executable:
+
+```bash
+tar -xzf "$asset" dnsweaver
+sudo install -m 0755 dnsweaver /usr/local/bin/dnsweaver
+dnsweaver --version
+```
+
+## Configure discovery and DNS
+
+Create a [Proxmox API token](../sources/proxmox.md#pve-api-token) and an API key for a [supported DNS provider](../providers/index.md). Start with one test guest and a DNS suffix used only for testing. The example uses [UniFi Network](../providers/unifi.md), which requires its local Integration API.
+
+Create a dedicated service user and keep the configuration outside the binary's install directory:
+
+```bash
+sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin dnsweaver
+sudo install -d -o root -g dnsweaver -m 0750 /etc/dnsweaver
+```
+
+Save the Proxmox token secret and UniFi key in the files named below. Set ownership to `root:dnsweaver` and mode `0640` so the service can read them. If the Proxmox API certificate uses a private CA, place the CA certificate at the path shown in the example and uncomment that line. The API hostnames must match the certificates. If UniFi uses a private CA, provide it with `DNSWEAVER_UNIFI_TLS_CA_FILE` as well.
+
+Save this as `/etc/dnsweaver/dnsweaver.env`. Replace the API addresses, token ID and test suffix. Tag the test guest `dns-test` and leave dry run enabled for the first start. The tag filter matches a prefix.
+
+```ini
+DNSWEAVER_PLATFORM=none
+DNSWEAVER_SOURCES=proxmox
+DNSWEAVER_DRY_RUN=true
+DNSWEAVER_PROXMOX_URL=https://pve.example.test:8006
+DNSWEAVER_PROXMOX_TOKEN_ID=dnsweaver@pve!dnsweaver
+DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE=/etc/dnsweaver/proxmox-token
+# Uncomment if your Proxmox API uses a private CA.
+# DNSWEAVER_PROXMOX_TLS_CA_FILE=/etc/dnsweaver/proxmox-ca.pem
+DNSWEAVER_PROXMOX_TAG_FILTER=dns-test
+DNSWEAVER_PROXMOX_DOMAIN_SUFFIX=lab.example.test
+
+DNSWEAVER_INSTANCES=unifi
+DNSWEAVER_UNIFI_TYPE=unifi
+DNSWEAVER_UNIFI_URL=https://unifi.example.test
+DNSWEAVER_UNIFI_API_KEY_FILE=/etc/dnsweaver/unifi-api-key
+DNSWEAVER_UNIFI_SITE=default
+DNSWEAVER_UNIFI_RECORD_TYPE=A
+DNSWEAVER_UNIFI_TARGET=192.0.2.1
+DNSWEAVER_UNIFI_DOMAINS=*.lab.example.test
+DNSWEAVER_UNIFI_MODE=additive
+```
+
+UniFi requires a configured target even when the Proxmox source supplies the guest IP. `192.0.2.1` is only for the dry-run example. Choose a valid value for your instance before allowing writes, and verify the test guest resolves to its own address.
+
+## Validate and start
+
+Save this unit as `/etc/systemd/system/dnsweaver.service`:
+
+```ini
+[Unit]
+Description=dnsweaver DNS reconciliation
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=dnsweaver
+Group=dnsweaver
+EnvironmentFile=/etc/dnsweaver/dnsweaver.env
+ExecStartPre=/usr/local/bin/dnsweaver --validate
+ExecStart=/usr/local/bin/dnsweaver
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Follow the journal through the first reconciliation. Press Ctrl-C to leave the journal, then run the health check.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl start dnsweaver
+sudo journalctl -fu dnsweaver
+dnsweaver --healthcheck
+```
+
+The unit sets only `NoNewPrivileges`. Namespace-based hardening such as `ProtectSystem=` or `PrivateTmp=` can fail in an unprivileged container without nesting, and systemd then refuses to start the service with status `226/NAMESPACE`. Add those options only after testing them in your container.
+
+The unit validates the configuration as the service user before starting. Validation checks local configuration. Use the first dry-run logs to verify discovery, provider connectivity and the planned records. Once that matches the test guest, set `DNSWEAVER_DRY_RUN=false`, restart the service and query your DNS server to confirm the record. Enable the service at boot with `sudo systemctl enable dnsweaver` after that check passes.
+
+For an upgrade, verify and extract the new archive, then replace the executable while keeping a copy of the working version. The rename keeps the running executable intact until the service restarts. The configuration stays in `/etc/dnsweaver`.
+
+```bash
+sudo cp -p /usr/local/bin/dnsweaver /usr/local/bin/dnsweaver.previous
+sudo install -m 0755 dnsweaver /usr/local/bin/dnsweaver.new
+sudo mv -T /usr/local/bin/dnsweaver.new /usr/local/bin/dnsweaver
+```
+
+If the service was running, restart it and check the journal and health endpoint. If the new version fails, move `dnsweaver.previous` back over `/usr/local/bin/dnsweaver` and restart the service.

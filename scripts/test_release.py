@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import subprocess
+import tarfile
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -633,6 +634,7 @@ class ImageMetadataTests(unittest.TestCase):
             patch.object(r, "run", side_effect=builder),
             patch.object(r, "Registry") as registry,
             patch.object(r, "runtime_checks", return_value={}) as runtime,
+            patch.object(r, "package_linux", return_value={"file": "archive.tar.gz", "sha256": NEW}) as package,
         ):
             registry.return_value.resolve.return_value = image["digest"]
             registry.return_value.raw.return_value = manifest
@@ -641,8 +643,10 @@ class ImageMetadataTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "private staging metadata"):
                     r.build("amd64")
                 runtime.assert_not_called()
+                package.assert_not_called()
             else:
                 r.build("amd64")
+                package.assert_called_once_with(image["image"], "amd64", "v3.0.0", directory / "amd64")
         return calls
 
     def test_build_refreshes_runtime_without_exporting_ci_argument(self):
@@ -665,6 +669,7 @@ class ImageMetadataTests(unittest.TestCase):
             )
             image = r.read_json(directory / "amd64/image.json")
             self.assertEqual(image["metadata"]["status"], "passed")
+            self.assertEqual(image["native_archive"], {"file": "archive.tar.gz", "sha256": NEW})
             self.assertTrue((directory / "amd64/config.private.json").exists())
 
     def test_leaking_build_never_writes_qualified_image_record(self):
@@ -672,6 +677,26 @@ class ImageMetadataTests(unittest.TestCase):
             directory = Path(temporary)
             self.build(directory, [{"created_by": "ARG CACHE_BUST=123"}])
             self.assertFalse((directory / "amd64/image.json").exists())
+
+
+class LinuxArchiveTests(unittest.TestCase):
+    def test_archive_contains_reproducible_linux_binary_and_license(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            binary = directory / "dnsweaver"
+            binary.write_bytes(b"\x7fELF\x02\x01\x01" + b"\0" * 11 + b"\x3e\x00")
+            first = directory / "first.tar.gz"
+            second = directory / "second.tar.gz"
+            r.write_linux_archive(binary, first, "amd64")
+            r.write_linux_archive(binary, second, "amd64")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            with tarfile.open(first) as archive:
+                self.assertEqual(archive.getnames(), ["dnsweaver", "LICENSE"])
+                self.assertEqual(archive.getmember("dnsweaver").mode, 0o755)
+                self.assertEqual(archive.extractfile("dnsweaver").read(), binary.read_bytes())
+                self.assertEqual(archive.extractfile("LICENSE").read(), (r.ROOT / "LICENSE").read_bytes())
+            with self.assertRaisesRegex(ValueError, "Linux binary architecture"):
+                r.write_linux_archive(binary, directory / "arm64.tar.gz", "arm64")
 
 
 class QualificationTests(unittest.TestCase):
@@ -688,12 +713,15 @@ class QualificationTests(unittest.TestCase):
             manifest, config, identity = metadata_fixture(arch)
             (folder / "manifest.private.json").write_bytes(manifest)
             (folder / "config.private.json").write_bytes(config)
+            native_name = r.linux_archive_name("v3.0.0", arch)
+            (folder / native_name).write_bytes(arch.encode())
             record = {**identity,
                 "metadata": r.image_metadata(manifest, config, identity),
                 "inputs": r.read_json(r.ROOT / "ci/release-inputs.json"),
                 "runtime": {"architecture": arch, "version": "v3.0.0", "health": "passed", "pending_provider_readiness": "passed", "loopback_and_network_opt_in": "passed", "user_override": "passed"},
                 "scan": {"status": "passed", "ignore_sha256": r.digest((r.ROOT / ".trivyignore").read_bytes()), "report_sha256": r.digest(b'{}\n')},
-                "sbom": {"file": f"sbom-{arch}.cdx.json", "sha256": r.digest(b'{}\n')}}
+                "sbom": {"file": f"sbom-{arch}.cdx.json", "sha256": r.digest(b'{}\n')},
+                "native_archive": {"file": native_name, "sha256": r.digest(arch.encode())}}
             self.records[arch] = record
             r.write_json(folder / "qualified.json", record)
 
@@ -701,7 +729,15 @@ class QualificationTests(unittest.TestCase):
         return r.qualification(self.directory, SOURCE, "v3.0.0")
 
     def test_complete_candidate(self):
-        self.assertEqual(len(self.check()), 2)
+        records = self.check()
+        self.assertEqual(len(records), 2)
+        with patch.object(r, "OUT", self.directory):
+            assets = r.release_assets(records)
+        self.assertEqual([p.name for p in assets[-2:]], [
+            "dnsweaver-v3.0.0-linux-amd64.tar.gz", "dnsweaver-v3.0.0-linux-arm64.tar.gz",
+        ])
+        public = r.provenance(records, SOURCE, "v3.0.0", NEW)
+        self.assertEqual(public["architectures"][1]["native_archive"]["sha256"], r.digest(b"arm64"))
 
     def test_user_override_runtime_check_is_required(self):
         self.records["amd64"]["runtime"].pop("user_override")
@@ -727,7 +763,8 @@ class QualificationTests(unittest.TestCase):
                     self.check()
 
     def test_artifact_tampering(self):
-        for filename in ("sbom-arm64.cdx.json", "scan.private.json", "manifest.private.json", "config.private.json"):
+        for filename in ("sbom-arm64.cdx.json", "scan.private.json", "manifest.private.json", "config.private.json",
+                         "dnsweaver-v3.0.0-linux-arm64.tar.gz"):
             with self.subTest(filename=filename):
                 path = self.directory / "arm64" / filename
                 original = path.read_bytes()

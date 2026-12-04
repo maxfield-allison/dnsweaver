@@ -8,6 +8,9 @@ icon: material/server
 
 The Proxmox VE source creates DNS A records for running VMs and LXC containers on your Proxmox cluster. It polls the PVE API to discover workloads and resolves each resource's IP address — via the QEMU guest agent (VMs) or the LXC network configuration — then registers an A record mapping `<vm-name>.<domain>` to that IP.
 
+!!! tip "Run it without Docker"
+    The Proxmox source needs only the PVE API. To run dnsweaver without a container runtime, install the standalone Linux binary in an LXC: see [Proxmox VE LXC](../deployment/proxmox-lxc.md).
+
 ## How It Works
 
 ```mermaid
@@ -31,7 +34,7 @@ flowchart LR
 | Variable | Required | Default | Description |
 | :------- | :------- | :------ | :---------- |
 | `DNSWEAVER_PROXMOX_URL` | **Yes** | — | PVE API base URL, e.g. `https://pve-00:8006` |
-| `DNSWEAVER_PROXMOX_TOKEN_ID` | **Yes** | — | API token ID, e.g. `root@pam!dnsweaver` |
+| `DNSWEAVER_PROXMOX_TOKEN_ID` | **Yes** | — | API token ID, e.g. `dnsweaver@pve!dnsweaver` |
 | `DNSWEAVER_PROXMOX_TOKEN_SECRET` | **Yes** | — | API token secret (UUID). Supports `_FILE` suffix. |
 | `DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE` | Alt | — | Path to a file containing the token secret (Docker secrets) |
 | `DNSWEAVER_PROXMOX_TLS_CA_FILE` | No | — | Path to PEM CA bundle that issued the PVE certificate (typical for homelab CAs). |
@@ -203,19 +206,18 @@ Every Proxmox VM/LXC matching `*.home.example.com` will get a CNAME pointing to
 
 ## PVE API Token
 
-dnsweaver requires a token with **read-only** permissions covering both VM
-listing and the QEMU guest agent. The built-in `PVEAuditor` role is **not
-sufficient** on its own — it grants `VM.Audit` (lists VMs) but not
-`VM.Monitor` (queries the guest agent for IP addresses). Without `VM.Monitor`,
-VM IP resolution returns `403 Permission check failed` and only LXC containers
-get DNS records.
+Use a dedicated API token for discovery. `VM.Audit` covers guest inventory,
+LXC configuration and LXC live interfaces. QEMU IP discovery through the guest
+agent needs `VM.GuestAgent.Audit` on Proxmox VE 9. Proxmox VE 8 uses `VM.Monitor`
+for that endpoint. If you only discover LXC containers, omit the QEMU privilege.
 
-Create a dedicated minimal role and bind it to a token:
+To create a dedicated role and token on **Proxmox VE 9**, run the following on a
+PVE node. On **Proxmox VE 8**, substitute `VM.Monitor` for `VM.GuestAgent.Audit`.
 
 ```bash
 # On any PVE node (or via Datacenter → Permissions → Roles in the web UI)
-pveum role add DNSWeaver -privs "VM.Audit,VM.Monitor,Pool.Audit"
-pveum user add dnsweaver@pve --comment "dnsweaver read-only"
+pveum role add DNSWeaver -privs "VM.Audit,VM.GuestAgent.Audit,Pool.Audit"
+pveum user add dnsweaver@pve --comment "dnsweaver discovery"
 pveum aclmod / -user dnsweaver@pve -role DNSWeaver
 pveum user token add dnsweaver@pve dnsweaver --privsep=0
 ```
@@ -223,7 +225,7 @@ pveum user token add dnsweaver@pve dnsweaver --privsep=0
 | Privilege | Why it is required |
 | :-------- | :----------------- |
 | `VM.Audit` | List VMs and LXC containers via `/cluster/resources`, read LXC config, and query LXC live interfaces (`/lxc/{vmid}/interfaces`) |
-| `VM.Monitor` | Query the QEMU guest agent (`/agent/network-get-interfaces`) for VM IPs |
+| `VM.GuestAgent.Audit` (PVE 9) or `VM.Monitor` (PVE 8) | Query the QEMU guest agent (`/agent/network-get-interfaces`) for VM IPs |
 | `Pool.Audit` | Required for `/cluster/resources` to enumerate pool-scoped resources and report each resource's pool |
 
 The token ID format is `<user>@<realm>!<tokenname>`, for example:
@@ -240,7 +242,8 @@ The token ID format is `<user>@<realm>!<tokenname>`, for example:
 
     ```bash
     pveum user token permissions dnsweaver@pve dnsweaver --path /
-    # Expect: Pool.Audit, VM.Audit, VM.Monitor
+    # On PVE 9 expect Pool.Audit, VM.Audit, and VM.GuestAgent.Audit
+    # On PVE 8 expect Pool.Audit, VM.Audit, and VM.Monitor
     ```
 
 ## Workload Labels
@@ -409,7 +412,7 @@ still works but emits a deprecation warning and will be removed in a future majo
 ### No records created
 
 1. Verify `DNSWEAVER_PROXMOX_URL` is reachable from dnsweaver
-2. Confirm the token has `VM.Audit`, `VM.Monitor`, and `Pool.Audit` via:
+2. Check the token's effective privileges against the [requirements for your PVE version](#pve-api-token):
    `pveum user token permissions dnsweaver@pve dnsweaver --path /`
 3. Check that VMs are in the `running` state (or adjust `DNSWEAVER_PROXMOX_STATE_FILTER`)
 4. Confirm `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` is set if VM names are not already FQDNs
@@ -417,10 +420,4 @@ still works but emits a deprecation warning and will be removed in a future majo
 
 ### Only LXC records appear, no VMs
 
-This is the classic symptom of a missing `VM.Monitor` privilege. LXC IPs are
-read directly from the PVE config (covered by `VM.Audit`), but VM IPs require
-the guest agent endpoint which is gated by `VM.Monitor`. Add it to the role:
-
-```bash
-pveum role modify DNSWeaver -privs "VM.Audit,VM.Monitor,Pool.Audit"
-```
+If the guest-agent request returns 403, check the token's role. Reading VM addresses requires `VM.GuestAgent.Audit` on PVE 9 or `VM.Monitor` on PVE 8. See [PVE API Token](#pve-api-token) for the role and verification command.

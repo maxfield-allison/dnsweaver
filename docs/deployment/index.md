@@ -6,7 +6,7 @@ icon: material/server
 
 # Deployment
 
-dnsweaver runs as a lightweight container in Docker or Kubernetes, and can additionally watch Proxmox VE clusters via the PVE API. This section provides production-ready configurations for all supported environments.
+Run dnsweaver in Docker, Kubernetes, or as a standalone Linux service. The standalone installation can discover Proxmox VE guests through the PVE API without a container runtime.
 
 ## Deployment Options
 
@@ -36,6 +36,14 @@ dnsweaver runs as a lightweight container in Docker or Kubernetes, and can addit
 
     [:octicons-arrow-right-24: Kubernetes](kubernetes.md)
 
+-   :material-server:{ .lg .middle } **Proxmox VE LXC**
+
+    ---
+
+    Install the Linux binary in an unprivileged Debian LXC and run it with systemd.
+
+    [:octicons-arrow-right-24: Proxmox VE LXC](proxmox-lxc.md)
+
 -   :material-transit-connection-variant:{ .lg .middle } **Split-Horizon DNS**
 
     ---
@@ -60,7 +68,7 @@ dnsweaver runs as a lightweight container in Docker or Kubernetes, and can addit
 
 Regardless of deployment method, dnsweaver needs:
 
-1. **Platform access** — Docker socket (Docker) or RBAC ServiceAccount (Kubernetes)
+1. **Source access** — For example, a Docker socket, a Kubernetes ServiceAccount, or a Proxmox API token
 2. **Network connectivity** — To reach DNS provider APIs
 3. **Credentials** — API tokens for your DNS providers
 

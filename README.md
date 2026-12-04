@@ -169,6 +169,7 @@ flowchart LR
 | [Sources](https://maxfield-allison.github.io/dnsweaver/sources/) | All seven sources, what each reads, and the capability matrix |
 | [Kubernetes](https://maxfield-allison.github.io/dnsweaver/deployment/kubernetes/) | Kubernetes deployment with Helm/Kustomize |
 | [Proxmox VE](https://maxfield-allison.github.io/dnsweaver/sources/proxmox/) | Auto-DNS for VMs and LXC containers |
+| [Proxmox VE LXC](https://maxfield-allison.github.io/dnsweaver/deployment/proxmox-lxc/) | Standalone Linux binary under systemd, without a container runtime |
 | [Incus](https://maxfield-allison.github.io/dnsweaver/sources/incus/) | Auto-DNS for system containers and VMs |
 | [Split-Horizon DNS](https://maxfield-allison.github.io/dnsweaver/deployment/split-horizon/) | Internal + external records |
 | [Docker Swarm](https://maxfield-allison.github.io/dnsweaver/deployment/swarm/) | Swarm deployment guide |

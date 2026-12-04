@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, qualify and promote the same container digests without rebuilding.
+"""Build, qualify and promote container images and their Linux binaries.
 
 Build/assemble write to the CI registry only. Publish is a separate manual job
 and requires an existing public tag, qualified evidence and explicit opt-in.
@@ -7,12 +7,15 @@ Credentials are read from the environment by clients, never passed in argv.
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tarfile
+import tempfile
 import time
 from typing import Any
 import urllib.error
@@ -154,6 +157,53 @@ def runtime_checks(ref, arch, version):
     return {"architecture": arch, "version": version, "health": "passed", "pending_provider_readiness": "passed", "loopback_and_network_opt_in": "passed", "user_override": "passed"}
 
 
+def linux_archive_name(version: str, arch: str) -> str:
+    """Name a Linux archive by the same version and architecture as its image."""
+    return f"dnsweaver-{version}-linux-{arch}.tar.gz"
+
+
+def write_linux_archive(binary: Path, destination: Path, arch: str) -> None:
+    """Package the executable and license without runner file metadata."""
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError("Linux archive requires a regular binary file")
+    with binary.open("rb") as executable:
+        header = executable.read(20)
+        executable.seek(0)
+        machine = {"amd64": b"\x3e\x00", "arm64": b"\xb7\x00"}[arch]
+        if header[:7] != b"\x7fELF\x02\x01\x01" or header[18:20] != machine:
+            raise ValueError(f"Linux binary architecture does not match {arch}")
+        with (
+            destination.open("wb") as output,
+            gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed,
+            tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as archive,
+        ):
+            program = tarfile.TarInfo("dnsweaver")
+            program.size = binary.stat().st_size
+            program.mode = 0o755
+            archive.addfile(program, executable)
+            license_text = ROOT / "LICENSE"
+            license_entry = tarfile.TarInfo("LICENSE")
+            license_entry.size = license_text.stat().st_size
+            license_entry.mode = 0o644
+            with license_text.open("rb") as license_file:
+                archive.addfile(license_entry, license_file)
+
+
+def package_linux(ref: str, arch: str, version: str, directory: Path) -> dict[str, str]:
+    """Copy the binary from the immutable image that passed runtime checks."""
+    name = f"dnsweaver-archive-{uuid.uuid4().hex}"
+    destination = directory / linux_archive_name(version, arch)
+    with tempfile.TemporaryDirectory() as temporary:
+        binary = Path(temporary) / "dnsweaver"
+        run("docker", "create", "--name", name, "--network", "none", ref)
+        try:
+            run("docker", "cp", name + ":/usr/local/bin/dnsweaver", str(binary))
+            write_linux_archive(binary, destination, arch)
+        finally:
+            run("docker", "rm", name)
+    return {"file": destination.name, "sha256": digest(destination.read_bytes())}
+
+
 def build(arch):
     sha, version = source_identity()
     inputs = read_json(ROOT / "ci/release-inputs.json")
@@ -192,8 +242,9 @@ def build(arch):
     (directory / "config.private.json").write_bytes(config_bytes)
     metadata = image_metadata(manifest_bytes, config_bytes, identity)
     runtime = runtime_checks(ref, arch, version)
+    native_archive = package_linux(ref, arch, version, directory)
     write_json(directory / "image.json", {"schema": 1, **identity,
-        "inputs": inputs, "runtime": runtime, "metadata": metadata})
+        "inputs": inputs, "runtime": runtime, "metadata": metadata, "native_archive": native_archive})
 
 
 def image_metadata(
@@ -325,6 +376,15 @@ def qualification(directory, source, version):
         sbom = directory / arch / record["sbom"]["file"]
         if sbom.name != f"sbom-{arch}.cdx.json" or sbom.parent != directory / arch or digest(sbom.read_bytes()) != record["sbom"]["sha256"]:
             raise ValueError("SBOM does not match qualification")
+        native_archive = record.get("native_archive", {})
+        expected_name = linux_archive_name(version, arch)
+        archive = directory / arch / expected_name
+        if (
+            native_archive.get("file") != expected_name
+            or archive.is_symlink() or not archive.is_file()
+            or digest(archive.read_bytes()) != native_archive.get("sha256")
+        ):
+            raise ValueError("Linux archive does not match qualification")
         records.append(record)
     if records[0]["inputs"] != records[1]["inputs"]:
         raise ValueError("architecture builds used different inputs")
@@ -346,8 +406,7 @@ def assemble():
         "image": env("CI_REGISTRY_IMAGE") + "@" + digest(raw), "digest": digest(raw)})
     public = provenance(records, sha, version, digest(raw))
     write_json(OUT / "provenance.json", public)
-    assets = [OUT / "provenance.json"] + [OUT / a / f"sbom-{a}.cdx.json" for a in ARCHES]
-    (OUT / "SHA256SUMS").write_text(checksums(assets))
+    (OUT / "SHA256SUMS").write_text(checksums(release_assets(records)))
     # Preserve private development aliases only after both architectures have
     # qualified. Public tags are exclusively the manual publication job's job.
     registry = Registry()
@@ -362,7 +421,16 @@ def provenance(records, sha, version, index_digest):
     return {"schema": 1, "source": {"repository": "https://github.com/maxfield-allison/dnsweaver", "commit": sha},
         "version": version, "index_digest": index_digest, "signing": records[0]["inputs"]["signing"],
         "provenance_kind": "declared build and qualification record; not a signed attestation",
-        "architectures": [{k: r[k] for k in ("arch", "digest", "inputs", "runtime", "metadata", "scan", "sbom")} for r in records]}
+        "architectures": [{k: r[k] for k in ("arch", "digest", "inputs", "runtime", "metadata", "scan", "sbom", "native_archive")} for r in records]}
+
+
+def release_assets(records: list[dict[str, Any]]) -> list[Path]:
+    """Select the same qualified files for checksumming and publication."""
+    return [OUT / "provenance.json"] + [
+        OUT / record["arch"] / record[kind]["file"]
+        for kind in ("sbom", "native_archive")
+        for record in records
+    ]
 
 
 def checksums(assets):
@@ -572,7 +640,7 @@ def publish():
         raise ValueError("release plan is not digest-bound")
     if read_json(OUT / "provenance.json") != provenance(records, sha, version, plan["digest"]):
         raise ValueError("provenance differs from qualification")
-    evidence = [OUT / "provenance.json"] + [OUT / a / f"sbom-{a}.cdx.json" for a in ARCHES]
+    evidence = release_assets(records)
     if (OUT / "SHA256SUMS").read_text() != checksums(evidence):
         raise ValueError("release checksums differ from qualification")
     changelog = (ROOT / "CHANGELOG.md").read_text()
@@ -582,7 +650,10 @@ def publish():
     repositories = ["ghcr.io/" + env("GITHUB_REPO"), "docker.io/" + env("DOCKERHUB_USERNAME") + "/dnsweaver"]
     notes = match[1].strip() + "\n\n## Container images\n\n" + "\n".join(f"- `{r}:{version}`" for r in repositories)
     notes += "\n\nImage index: `" + plan["digest"] + "`. Qualification evidence and SBOMs are attached.\n"
-    assets = [OUT / "provenance.json", OUT / "SHA256SUMS"] + [OUT / a / f"sbom-{a}.cdx.json" for a in ARCHES]
+    notes += "\n## Standalone Linux\n\n"
+    notes += "\n".join(f"- `{record['native_archive']['file']}`" for record in records)
+    notes += "\n\nVerify the archive against `SHA256SUMS` before extracting it.\n"
+    assets = [*evidence, OUT / "SHA256SUMS"]
     # The staging registry retains the same stable aliases for private users;
     # its name belongs only in the private plan/journal, never public notes.
     promote(plan, repositories + [env("CI_REGISTRY_IMAGE")], GitHub(env("GITHUB_REPO"), env("GITHUB_TOKEN")), Registry(), notes, assets, OUT / "publication.json")

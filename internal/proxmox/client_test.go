@@ -19,7 +19,6 @@ func newTestServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *C
 		BaseURL:     srv.URL,
 		TokenID:     "root@pam!test",
 		TokenSecret: "test-secret",
-		VerifyTLS:   false,
 	})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)

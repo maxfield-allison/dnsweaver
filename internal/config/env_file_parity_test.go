@@ -102,7 +102,7 @@ func TestVirtualizationEnvironmentMatrixWithFile(t *testing.T) {
 		{"DNSWEAVER_PROXMOX_ALLOWED_INTERFACES", "ProxmoxAllowedInterfaces", "eth0,ens18", []string{"eth0", "ens18"}},
 		{"DNSWEAVER_PROXMOX_TARGET_MODE", "ProxmoxTargetMode", "instance", "instance"},
 		{"DNSWEAVER_PROXMOX_IP_VERSION", "ProxmoxIPVersion", "dual", "dual"},
-		{"DNSWEAVER_PROXMOX_VERIFY_TLS", "ProxmoxVerifyTLS", "true", true},
+		{"DNSWEAVER_PROXMOX_VERIFY_TLS", "ProxmoxTLSSkipVerify", "false", true},
 		{"DNSWEAVER_PROXMOX_TLS_CA_FILE", "ProxmoxTLSCAFile", "/fixture/ca.pem", "/fixture/ca.pem"},
 		{"DNSWEAVER_PROXMOX_TLS_CERT_FILE", "ProxmoxTLSCertFile", "/fixture/client.pem", "/fixture/client.pem"},
 		{"DNSWEAVER_PROXMOX_TLS_KEY_FILE", "ProxmoxTLSKeyFile", "/fixture/client.key", "/fixture/client.key"},

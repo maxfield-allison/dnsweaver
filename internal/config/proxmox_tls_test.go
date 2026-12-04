@@ -2,8 +2,15 @@ package config
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+
+	"github.com/maxfield-allison/dnsweaver/internal/proxmox"
 )
 
 // proxmoxEnvKeys lists every env var the Proxmox TLS plumbing reads. Tests
@@ -13,6 +20,7 @@ var proxmoxEnvKeys = []string{
 	"DNSWEAVER_PROXMOX_URL",
 	"DNSWEAVER_PROXMOX_TOKEN_ID",
 	"DNSWEAVER_PROXMOX_TOKEN_SECRET",
+	"DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE",
 	"DNSWEAVER_PROXMOX_VERIFY_TLS",
 	"DNSWEAVER_PROXMOX_TLS_CA_FILE",
 	"DNSWEAVER_PROXMOX_TLS_CERT_FILE",
@@ -25,13 +33,77 @@ var proxmoxEnvKeys = []string{
 func clearProxmoxEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range proxmoxEnvKeys {
-		_ = os.Unsetenv(k)
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestProxmoxTLSVerification(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":[]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	for _, tt := range []struct {
+		name      string
+		skip      string
+		legacy    string
+		wantTrust bool
+	}{
+		{name: "unset_rejects_untrusted_certificate"},
+		{name: "skip_true_accepts_untrusted_certificate", skip: "true", wantTrust: true},
+		{name: "legacy_false_accepts_untrusted_certificate", legacy: "false", wantTrust: true},
+		{name: "legacy_true_rejects_untrusted_certificate", legacy: "true"},
+		{name: "skip_false_overrides_legacy_false", skip: "false", legacy: "false"},
+		{name: "invalid_legacy_value_rejects_untrusted_certificate", legacy: "invalid"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearProxmoxEnv(t)
+			t.Setenv("DNSWEAVER_PROXMOX_URL", server.URL)
+			t.Setenv("DNSWEAVER_PROXMOX_TOKEN_ID", "u@pam!test")
+			t.Setenv("DNSWEAVER_PROXMOX_TOKEN_SECRET", "test-token")
+			if tt.skip != "" {
+				t.Setenv("DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY", tt.skip)
+			}
+			if tt.legacy != "" {
+				t.Setenv("DNSWEAVER_PROXMOX_VERIFY_TLS", tt.legacy)
+			}
+
+			global, errs := loadGlobalConfig()
+			if len(errs) != 0 {
+				t.Fatalf("loadGlobalConfig: %v", errs)
+			}
+			cfg := &Config{Global: global}
+			client, err := proxmox.NewClient(proxmox.ClientConfig{
+				BaseURL:     cfg.ProxmoxURL(),
+				TokenID:     cfg.ProxmoxTokenID(),
+				TokenSecret: cfg.ProxmoxTokenSecret(),
+				TLS:         cfg.ProxmoxTLS(),
+			})
+			if err != nil {
+				t.Fatalf("proxmox.NewClient: %v", err)
+			}
+
+			_, err = client.ListClusterResources(t.Context())
+			if tt.wantTrust {
+				if err != nil {
+					t.Fatalf("expected an opt-out to allow the TLS request, got %v", err)
+				}
+				return
+			}
+			var certErr x509.UnknownAuthorityError
+			if !errors.As(err, &certErr) {
+				t.Fatalf("expected an untrusted certificate error, got %v", err)
+			}
+		})
 	}
 }
 
 func TestProxmoxTLS_NewCanonicalEnv(t *testing.T) {
 	clearProxmoxEnv(t)
-	defer clearProxmoxEnv(t)
 
 	t.Setenv("DNSWEAVER_PROXMOX_TLS_CA_FILE", "/etc/ssl/internal-ca.pem")
 	t.Setenv("DNSWEAVER_PROXMOX_TLS_CERT_FILE", "/etc/ssl/client.crt")
@@ -68,7 +140,6 @@ func TestProxmoxTLS_NewCanonicalEnv(t *testing.T) {
 
 func TestProxmoxTLS_EmptyReturnsNil(t *testing.T) {
 	clearProxmoxEnv(t)
-	defer clearProxmoxEnv(t)
 
 	cfg := &Config{Global: &GlobalConfig{}}
 	if got := cfg.ProxmoxTLS(); got != nil {
@@ -78,7 +149,6 @@ func TestProxmoxTLS_EmptyReturnsNil(t *testing.T) {
 
 func TestProxmoxTLS_InvalidMinVersionIgnored(t *testing.T) {
 	clearProxmoxEnv(t)
-	defer clearProxmoxEnv(t)
 
 	cfg := &Config{Global: &GlobalConfig{
 		ProxmoxTLSCAFile:     "/x",
@@ -94,7 +164,7 @@ func TestProxmoxTLS_InvalidMinVersionIgnored(t *testing.T) {
 }
 
 func TestProxmoxTLS_LegacyVerifyTLSMigration(t *testing.T) {
-	// VERIFY_TLS=false (legacy default = self-signed) → InsecureSkip=true
+	// An explicit legacy VERIFY_TLS=false maps to InsecureSkip=true.
 	clearProxmoxEnv(t)
 	t.Setenv("DNSWEAVER_PROXMOX_URL", "https://pve.example:8006")
 	t.Setenv("DNSWEAVER_PROXMOX_TOKEN_ID", "u@pam!t")
@@ -107,10 +177,6 @@ func TestProxmoxTLS_LegacyVerifyTLSMigration(t *testing.T) {
 	}
 	cfg := &Config{Global: g}
 
-	// The deprecated accessor must still reflect the operator's intent.
-	if cfg.ProxmoxVerifyTLS() {
-		t.Error("ProxmoxVerifyTLS() should be false (legacy passthrough)")
-	}
 	tlsCfg := cfg.ProxmoxTLS()
 	if tlsCfg == nil || !tlsCfg.InsecureSkip {
 		t.Errorf("legacy VERIFY_TLS=false should migrate to TLSConfig{InsecureSkip: true}, got %+v", tlsCfg)
@@ -131,9 +197,6 @@ func TestProxmoxTLS_LegacyVerifyTLSTrueLeavesTLSNil(t *testing.T) {
 	}
 	cfg := &Config{Global: g}
 
-	if !cfg.ProxmoxVerifyTLS() {
-		t.Error("ProxmoxVerifyTLS() should be true")
-	}
 	if tlsCfg := cfg.ProxmoxTLS(); tlsCfg != nil {
 		t.Errorf("legacy VERIFY_TLS=true should not synthesize a TLSConfig, got %+v", tlsCfg)
 	}

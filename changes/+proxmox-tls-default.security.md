@@ -1,0 +1,1 @@
+The Proxmox source now verifies API certificates by default. Earlier releases skipped verification when no Proxmox TLS settings were set. If your Proxmox API uses a private CA, set `DNSWEAVER_PROXMOX_TLS_CA_FILE` to its CA bundle before upgrading. To deliberately disable verification, set `DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY=true`.

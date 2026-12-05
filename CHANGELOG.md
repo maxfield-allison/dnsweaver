@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [3.6.1] - 2026-12-05
+
+### Fixed
+
+- Update the Proxmox VE Debian LXC guide to run commands as root and refresh APT package indexes before installing dependencies.
+
+### Security
+
+- The Proxmox source now verifies API certificates by default. Earlier releases skipped verification when no Proxmox TLS settings were set. Discovery will fail if dnsweaver cannot verify the API certificate. If the service does not already trust your private CA, set `DNSWEAVER_PROXMOX_TLS_CA_FILE` to its PEM bundle before upgrading. To deliberately disable verification, set `DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY=true`.
+
+
 ## [3.6.0] - 2026-12-04
 
 ### Added

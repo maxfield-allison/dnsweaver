@@ -102,7 +102,6 @@ type GlobalConfig struct {
 	ProxmoxHostnameTagPrefix  string   // Optional: tag prefix for hostname override tags (e.g. "dnsweaver")
 	ProxmoxInterfaceTagPrefix string   // Optional: tag prefix for interface selection tags (e.g. "dnsweaver")
 	ProxmoxAllowedInterfaces  []string // Optional allow-list of guest interface names for IP resolution
-	ProxmoxVerifyTLS          bool     // Verify TLS certificate on PVE API endpoint (DEPRECATED in v1.5: prefer ProxmoxTLSSkipVerify)
 	ProxmoxTargetMode         string   // Target resolution mode: "guest-ip" (default) or "instance"
 	ProxmoxIPVersion          string   // Address families to resolve: "ipv4" (default), "ipv6", or "dual"
 
@@ -460,9 +459,6 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 			))
 		}
 	}
-	if v := getEnv("DNSWEAVER_PROXMOX_VERIFY_TLS"); v != "" {
-		cfg.ProxmoxVerifyTLS = parseBool(v, false)
-	}
 
 	// Unified PVE TLS env vars (v1.5+). The legacy DNSWEAVER_PROXMOX_VERIFY_TLS
 	// is honored as a back-compat alias (inverted polarity) with a deprecation
@@ -476,7 +472,7 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.ProxmoxTLSMinVersion = getEnv("DNSWEAVER_PROXMOX_TLS_MIN_VERSION")
 
 	skipNew, hasNew := os.LookupEnv("DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY")
-	_, hasLegacy := os.LookupEnv("DNSWEAVER_PROXMOX_VERIFY_TLS")
+	verifyLegacy, hasLegacy := os.LookupEnv("DNSWEAVER_PROXMOX_VERIFY_TLS")
 	switch {
 	case hasNew && hasLegacy:
 		slog.Warn("both DNSWEAVER_PROXMOX_VERIFY_TLS (deprecated) and DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY are set; the new TLS_SKIP_VERIFY value wins. Remove VERIFY_TLS — it will be removed in a future major release.")
@@ -485,8 +481,8 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 		cfg.ProxmoxTLSSkipVerify = parseBool(skipNew, false)
 	case hasLegacy:
 		slog.Warn("DNSWEAVER_PROXMOX_VERIFY_TLS is deprecated; use DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY instead (legacy alias will be removed in a future major release)")
-		// Invert polarity: VERIFY_TLS=true → TLS_SKIP_VERIFY=false
-		cfg.ProxmoxTLSSkipVerify = !cfg.ProxmoxVerifyTLS
+		// Only an explicit false value disables verification.
+		cfg.ProxmoxTLSSkipVerify = !parseBool(verifyLegacy, true)
 	}
 
 	// Caddy admin API source settings

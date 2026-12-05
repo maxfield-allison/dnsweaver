@@ -383,19 +383,9 @@ func (c *Config) ProxmoxIPVersion() string {
 	return c.Global.ProxmoxIPVersion
 }
 
-// ProxmoxVerifyTLS returns whether to verify TLS on the PVE API endpoint.
-//
-// Deprecated: prefer ProxmoxTLS().InsecureSkip (inverted polarity). Retained
-// so the legacy env var DNSWEAVER_PROXMOX_VERIFY_TLS continues to flow through
-// the same Config accessor; will be removed in a future major release.
-func (c *Config) ProxmoxVerifyTLS() bool {
-	return c.Global.ProxmoxVerifyTLS
-}
-
 // ProxmoxTLS returns the unified TLS configuration for the PVE API client.
-// Returns nil when no DNSWEAVER_PROXMOX_TLS_* env vars are set AND the legacy
-// DNSWEAVER_PROXMOX_VERIFY_TLS was also unset — in that case the client uses
-// stdlib defaults (system roots, verification on, TLS 1.2 floor).
+// It returns nil when there are no TLS overrides, so the client verifies
+// certificates using the system roots and the default TLS version floor.
 func (c *Config) ProxmoxTLS() *httputil.TLSConfig {
 	g := c.Global
 	tls := httputil.TLSConfig{

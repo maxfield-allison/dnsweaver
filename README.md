@@ -16,6 +16,8 @@ dnsweaver reads hostnames from seven sources and writes records to twelve DNS pr
 
 📚 **[Full Documentation](https://maxfield-allison.github.io/dnsweaver/)**
 
+[How dnsweaver works](https://workshop.probablyfine.dev/dnsweaver.html)
+
 ## Why dnsweaver?
 
 Think of dnsweaver as **external-dns for the homelab**. Where most tools solve a slice of the problem, dnsweaver covers the parts self-hosters actually run into:

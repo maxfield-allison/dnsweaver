@@ -35,6 +35,8 @@ kubectl apply -k deploy/kustomize/base/
 
 ## Helm
 
+The first planned OCI chart release is v3.6.2. Once the package is public, use `oci://ghcr.io/maxfield-allison/charts/dnsweaver` in the commands below and pin the release with `--version`. Until then, or for an older release, check out the matching tag and use the local chart path shown below.
+
 ```bash
 helm install dnsweaver deploy/helm/dnsweaver/ \
   --namespace dnsweaver --create-namespace \

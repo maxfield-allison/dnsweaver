@@ -28,6 +28,10 @@ keywords:
   - adguard
   - unifi
 icon: https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/docs/assets/brand/icon-512.png
+# Release preparation: update version and appVersion, then the Artifact Hub
+# annotations below (prerelease, release-notes links, images and the changes
+# list) for the new tag. scripts/release.py fails the release if they name
+# another tag.
 annotations:
   artifacthub.io/license: MIT
   artifacthub.io/category: networking

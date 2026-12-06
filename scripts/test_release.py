@@ -1,8 +1,11 @@
 """Exercise promotion failures without credentials, a daemon or public writes."""
+import contextlib
 import copy
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import subprocess
 import tarfile
@@ -888,6 +891,479 @@ class GitHubAPITests(unittest.TestCase):
     def test_api_does_not_accept_arbitrary_hosts(self):
         with self.assertRaises(ValueError):
             self.client.request("https://example.invalid/collect")
+
+
+VERSION = "v3.6.2"
+CHART_REPOSITORY = "ghcr.io/example/charts/dnsweaver"
+SOURCE_TIME = 1_700_000_000
+AUTH_FILE = "/example/auth.json"
+
+
+def chart_text(version="3.6.2", app="v3.6.2", tag="v3.6.2", prerelease="false", image_tag=None):
+    return f"""apiVersion: v2
+name: dnsweaver
+version: {version}
+appVersion: "{app}"
+# Release preparation comment.
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/prerelease: "{prerelease}"
+  artifacthub.io/links: |
+    - name: Release notes
+      url: https://github.com/example/dnsweaver/releases/tag/{tag}
+  artifacthub.io/images: |
+    - name: dnsweaver
+      image: docker.io/example/dnsweaver:{image_tag or tag}
+    - name: dnsweaver-ghcr
+      image: ghcr.io/example/dnsweaver:{image_tag or tag}
+  artifacthub.io/changes: |
+    - kind: fixed
+      description: Example change.
+    - kind: security
+      description: Example advisory.
+      links:
+        - name: Release notes
+          url: https://github.com/example/dnsweaver/releases/tag/{tag}
+"""
+
+
+class ChartMetadataTests(unittest.TestCase):
+    def test_matching_chart_and_annotations_pass(self):
+        r.check_chart(VERSION, chart_text())
+        r.check_chart("v3.7.0-rc.1", chart_text("3.7.0-rc.1", "v3.7.0-rc.1", "v3.7.0-rc.1", "true"))
+
+    def test_blank_line_after_a_plain_annotation_does_not_change_its_value(self):
+        text = chart_text().replace('prerelease: "false"\n', 'prerelease: "false"\n\n')
+        self.assertEqual(r.chart_annotations(text)["artifacthub.io/prerelease"], "false")
+        r.check_chart(VERSION, text)
+
+    def test_blank_lines_inside_a_block_annotation_are_kept(self):
+        text = chart_text().replace("    - kind: security", "\n    - kind: security")
+        self.assertIn("\n\n    - kind: security", r.chart_annotations(text)["artifacthub.io/changes"])
+        r.check_chart(VERSION, text)
+
+    def test_committed_chart_describes_its_own_release(self):
+        text = (r.CHART_DIR / "Chart.yaml").read_text()
+        app = r.chart_scalar(text, "appVersion")
+        self.assertEqual(r.chart_scalar(text, "version"), app[1:])
+        r.check_chart(app, text)
+
+    def test_version_mismatches_fail_clearly(self):
+        cases = {
+            "Chart.yaml version must be 3.6.2": chart_text(version="3.6.1"),
+            "Chart.yaml appVersion must be v3.6.2": chart_text(app="3.6.2"),
+        }
+        for message, text in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                r.check_chart(VERSION, text)
+
+    def test_stale_artifact_hub_annotations_fail(self):
+        cases = {
+            "images must list only v3.6.2": chart_text(image_tag="v3.6.1"),
+            "release notes": chart_text(tag="v3.6.1", image_tag="v3.6.2"),
+            "prerelease must be false": chart_text(prerelease="true"),
+        }
+        for message, text in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                r.check_chart(VERSION, text)
+        with self.assertRaisesRegex(ValueError, "prerelease must be true"):
+            r.check_chart("v3.7.0-rc.1", chart_text("3.7.0-rc.1", "v3.7.0-rc.1", "v3.7.0-rc.1"))
+
+    def test_missing_fields_and_annotations_fail(self):
+        with self.assertRaisesRegex(ValueError, "no appVersion"):
+            r.check_chart(VERSION, "version: 3.6.2\n")
+        with self.assertRaisesRegex(ValueError, "prerelease must be false"):
+            r.check_chart(VERSION, 'version: 3.6.2\nappVersion: "v3.6.2"\n')
+
+    def test_stale_image_listed_with_image_as_its_first_key_fails(self):
+        text = chart_text().replace(
+            "    - name: dnsweaver-ghcr\n      image: ghcr.io/example/dnsweaver:v3.6.2",
+            "    - image: ghcr.io/example/dnsweaver:v3.6.1\n      name: dnsweaver-ghcr")
+        self.assertIn("- image: ghcr.io/example/dnsweaver:v3.6.1", text)
+        with self.assertRaisesRegex(ValueError, "must list only v3.6.2 images"):
+            r.check_chart(VERSION, text)
+
+    def test_assemble_rejects_a_mismatched_chart_before_any_registry_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            chart = Path(directory)
+            (chart / "Chart.yaml").write_text(chart_text(version="3.6.1"))
+            with (
+                patch.dict(os.environ, {"CI_COMMIT_TAG": VERSION}),
+                patch.object(r, "CHART_DIR", chart),
+                patch.object(r, "source_identity", return_value=(SOURCE, VERSION)),
+                patch.object(r, "qualification") as qualification,
+                patch.object(r, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "Chart.yaml version must be 3.6.2"):
+                    r.assemble()
+        qualification.assert_not_called()
+        run.assert_not_called()
+
+    def test_manifest_without_exactly_one_chart_layer_is_rejected(self):
+        chart = {"mediaType": r.HELM_CHART_LAYER, "digest": NEW}
+        for manifest in ({"layers": []}, {"layers": [chart, chart]}, {"layers": [{"mediaType": "other", "digest": NEW}]}, []):
+            with self.subTest(manifest=manifest), self.assertRaises(ValueError):
+                r.chart_content_digest(json.dumps(manifest).encode())
+        with self.assertRaises(ValueError):
+            r.chart_content_digest(b"not json")
+
+
+class FakeChartTools:
+    """Stand in for helm, oras and skopeo against one chart repository."""
+
+    def __init__(self):
+        self.calls = []
+        self.manifests = {}
+        self.archive = None  # None: derive the archive from the packaged files and their times
+        self.missing_archive = False
+        self.packaged = {}
+        self.fail = None
+        self.read_error = None
+
+    def chart_manifest(self, content):
+        return json.dumps({"layers": [{"mediaType": r.HELM_CHART_LAYER, "digest": content}]})
+
+    def __call__(self, *args, check=True, cwd=r.ROOT):
+        self.calls.append((args, cwd))
+        done = subprocess.CompletedProcess(args, 0, "", "")
+        if args[:2] == ("git", "log"):
+            return subprocess.CompletedProcess(args, 0, f"{SOURCE_TIME}\n", "")
+        if args[:2] == ("helm", "package"):
+            destination = Path(args[args.index("--destination") + 1])
+            source = Path(args[2])
+            # Like Helm, record each file's content and modification time.
+            self.packaged = {str(path.relative_to(source)): (path.read_bytes().hex(), int(path.stat().st_mtime))
+                             for path in sorted(source.rglob("*")) if path.is_file()}
+            if not self.missing_archive:
+                archive = self.archive if self.archive is not None else json.dumps(self.packaged).encode()
+                (destination / f"dnsweaver-{VERSION[1:]}.tgz").write_bytes(archive)
+        elif args[:2] == ("helm", "push"):
+            if self.fail == "push":
+                raise RuntimeError("helm push failed (exit 1)")
+            self.manifests[f"{args[3][len('oci://'):]}/dnsweaver:{VERSION[1:]}"] = self.chart_manifest(
+                r.digest(Path(args[2]).read_bytes()))
+        elif args[:2] == ("oras", "push"):
+            if self.fail == "oras":
+                raise RuntimeError("oras push failed (exit 1)")
+            self.manifests[args[2]] = json.dumps({"layers": [{"mediaType": r.ARTIFACTHUB_LAYER}], "serial": len(self.calls)})
+        elif args[:3] == ("skopeo", "inspect", "--raw"):
+            if self.read_error:
+                return subprocess.CompletedProcess(args, 1, "", self.read_error)
+            manifest = self.manifests.get(args[3].removeprefix("docker://"))
+            if manifest is None:
+                return subprocess.CompletedProcess(args, 1, "", "manifest unknown")
+            return subprocess.CompletedProcess(args, 0, manifest, "")
+        else:
+            raise AssertionError(f"unexpected command {args}")
+        return done
+
+    def commands(self, tool, verb):
+        return [call for call in self.calls if call[0][:2] == (tool, verb)]
+
+
+subprocess_run = r.run  # the real runner, kept before any test patches r.run
+
+
+class ChartPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.evidence = self.directory / "chart.json"
+        self.tools = FakeChartTools()
+        patcher = patch.object(r, "run", self.tools)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.charts = r.Charts("example", r.Registry(), AUTH_FILE)
+
+    def plan(self):
+        return r.plan_chart(self.charts, VERSION, self.directory / "chart", SOURCE_TIME)
+
+    @property
+    def content(self):
+        """The digest of the archive this source packages to."""
+        return self.plan()["content_digest"]
+
+    def publish(self):
+        return r.publish_chart(self.charts, self.plan(), self.evidence, {"source": SOURCE, "version": VERSION})
+
+    def test_success_packages_pushes_and_registers_with_artifact_hub(self):
+        record = self.publish()
+        package = self.tools.commands("helm", "package")[0][0]
+        self.assertEqual(package[:2] + package[3:], ("helm", "package", "--destination", str(self.directory / "chart")))
+        self.assertEqual(Path(package[2]).name, "dnsweaver")
+        self.assertNotEqual(Path(package[2]), r.CHART_DIR)
+        push = self.tools.commands("helm", "push")[0][0]
+        self.assertEqual(push, ("helm", "push", str(self.directory / "chart" / "dnsweaver-3.6.2.tgz"),
+                                "oci://ghcr.io/example/charts", "--registry-config", AUTH_FILE))
+        oras, directory = self.tools.commands("oras", "push")[0]
+        self.assertEqual(oras, ("oras", "push", CHART_REPOSITORY + ":artifacthub.io", "--registry-config", AUTH_FILE,
+                                "--config", "/dev/null:application/vnd.cncf.artifacthub.config.v1+yaml",
+                                "artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"))
+        self.assertEqual(directory, r.ARTIFACTHUB_REPOSITORY.parent)
+        self.assertEqual(record["status"], "pushed")
+        self.assertEqual(record["content_digest"], r.digest((self.directory / "chart" / "dnsweaver-3.6.2.tgz").read_bytes()))
+        self.assertEqual(record["reference"], CHART_REPOSITORY + ":3.6.2")
+        self.assertEqual(r.read_json(self.evidence), record)
+        self.assertEqual((record["source"], record["version"]), (SOURCE, VERSION))
+        self.assertEqual(record["manifest_digest"], r.digest(self.tools.manifests[CHART_REPOSITORY + ":3.6.2"].encode()))
+        self.assertEqual(record["artifacthub_metadata"]["digest"],
+                         r.digest(self.tools.manifests[CHART_REPOSITORY + ":artifacthub.io"].encode()))
+
+    def test_published_version_with_the_same_digest_is_skipped(self):
+        self.tools.manifests[CHART_REPOSITORY + ":3.6.2"] = self.tools.chart_manifest(self.content)
+        record = self.publish()
+        self.assertEqual(self.tools.commands("helm", "push"), [])
+        self.assertEqual(record["status"], "already-published")
+        self.assertEqual(record["manifest_digest"], r.digest(self.tools.manifests[CHART_REPOSITORY + ":3.6.2"].encode()))
+        self.assertEqual(len(self.tools.commands("oras", "push")), 1)
+
+    def test_published_version_with_a_different_digest_fails_without_any_write(self):
+        self.tools.manifests[CHART_REPOSITORY + ":3.6.2"] = self.tools.chart_manifest(OLD)
+        with self.assertRaisesRegex(ValueError, "different content"):
+            self.plan()
+        self.assertEqual(self.tools.commands("helm", "push") + self.tools.commands("oras", "push"), [])
+
+    def test_unreadable_registry_is_not_treated_as_a_missing_chart(self):
+        for error in ("unauthorized", "connection refused"):
+            self.tools.read_error = error
+            with self.subTest(error=error), self.assertRaises(RuntimeError):
+                self.plan()
+        self.assertEqual(self.tools.commands("helm", "push"), [])
+
+    def test_unrecognised_registry_answer_names_the_remedy_without_echoing_it(self):
+        answer = "Requesting bearer token: received unexpected HTTP status: 403 Forbidden"
+        self.tools.read_error = answer
+        with self.assertRaises(RuntimeError) as caught:
+            self.plan()
+        message = str(caught.exception)
+        self.assertNotIn("bearer token", message)
+        self.assertNotIn("403", message)
+        self.assertIn(CHART_REPOSITORY + ":3.6.2", message)
+        self.assertIn("Check registry connectivity, the package name and credentials", message)
+        self.assertEqual(self.tools.commands("helm", "push") + self.tools.commands("oras", "push"), [])
+
+    def test_mixed_missing_and_denied_answer_is_not_a_missing_chart(self):
+        for error in ("manifest unknown or access denied", "name unknown: requested access to the resource is denied",
+                      "MANIFEST_UNKNOWN; unauthorized: authentication required", "manifest unknown (403 Forbidden)",
+                      "Name Unknown: Unauthorised", "manifest unknown: invalid credentials",
+                      "manifest unknown; insufficient_scope: authorization failed",
+                      "manifest unknown; final attempt: connection timed out",
+                      "manifest unknown\nconnection reset by peer",
+                      'time=2026-12-06T00:00:00Z level=fatal msg="Error parsing image name \\"docker://ghcr.io/x/charts/dnsweaver:3.6.2\\": '
+                      'reading manifest 3.6.2 in ghcr.io/x/charts/dnsweaver: manifest unknown: denied"',
+                      "denied\nmanifest unknown",
+                      "reading manifest: connection timed out: manifest unknown",
+                      "   \n"):
+            self.tools.read_error = error
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, "Cannot establish whether"):
+                self.plan()
+        self.assertEqual(self.tools.commands("helm", "push") + self.tools.commands("oras", "push"), [])
+
+    def test_denial_before_a_missing_phrase_is_not_a_missing_chart(self):
+        for reply in (
+            "denied: manifest unknown",
+            "unauthorized: authentication required: manifest unknown",
+            'time="2026-12-06T00:00:00Z" level=fatal msg="reading manifest 3.6.2 in ghcr.io/x/charts/dnsweaver: denied: name unknown"',
+        ):
+            with self.subTest(reply=reply):
+                self.assertFalse(r.registry_reports_missing(reply))
+
+    def test_empty_registry_reply_is_not_a_missing_chart(self):
+        self.assertFalse(r.registry_reports_missing(""))
+
+    def test_plain_missing_answers_allow_the_first_push(self):
+        for error in ("manifest unknown", "MANIFEST_UNKNOWN", "name unknown", "manifest unknown\n",
+                      "name unknown: repository name not known to registry",
+                      "FATA[0001] Error parsing image name \"docker://ghcr.io/x/charts/dnsweaver:3.6.2\": "
+                      "reading manifest 3.6.2 in ghcr.io/x/charts/dnsweaver: manifest unknown",
+                      'time=2026-12-06T00:00:00Z level=fatal msg="Error parsing image name \\"docker://ghcr.io/x/charts/dnsweaver:3.6.2\\": '
+                      'reading manifest 3.6.2 in ghcr.io/x/charts/dnsweaver: manifest unknown"'):
+            self.tools.read_error = error
+            with self.subTest(error=error):
+                self.assertIsNone(self.plan()["manifest_digest"])
+
+    def test_same_content_with_different_file_times_has_the_same_digest(self):
+        chart = self.directory / "source"
+        digests = []
+        for clock in (1_600_000_000, 1_750_000_000):
+            shutil.copytree(r.CHART_DIR, chart, dirs_exist_ok=True)
+            for path in (chart, *chart.rglob("*")):
+                os.utime(path, (clock, clock))
+            with patch.object(r, "CHART_DIR", chart):
+                digests.append(self.plan()["content_digest"])
+        self.assertEqual(digests[0], digests[1])
+        # The package input carries only the commit's time, never the checkout's.
+        self.assertEqual({time for _, time in self.tools.packaged.values()}, {SOURCE_TIME})
+
+    def test_a_changed_chart_file_changes_the_digest(self):
+        before = self.plan()["content_digest"]
+        chart = self.directory / "source"
+        shutil.copytree(r.CHART_DIR, chart)
+        (chart / "values.yaml").write_text((chart / "values.yaml").read_text() + "# changed\n")
+        with patch.object(r, "CHART_DIR", chart):
+            self.assertNotEqual(self.plan()["content_digest"], before)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_real_helm_packages_identical_content_to_identical_bytes(self):
+        digests = []
+        version = "v" + r.chart_scalar((r.CHART_DIR / "Chart.yaml").read_text(), "version")
+        for clock in (1_600_000_000, 1_750_000_000):
+            chart = self.directory / f"source-{clock}"
+            shutil.copytree(r.CHART_DIR, chart)
+            for path in (chart, *chart.rglob("*")):
+                os.utime(path, (clock, clock))
+            with patch.object(r, "CHART_DIR", chart), patch.object(r, "run", subprocess_run):
+                archive = self.charts.package(version, self.directory / f"out-{clock}", SOURCE_TIME)
+            digests.append(r.digest(archive.read_bytes()))
+        self.assertEqual(digests[0], digests[1])
+
+    def test_retry_after_an_interrupted_run_reuses_the_pushed_chart(self):
+        self.tools.fail = "oras"
+        with self.assertRaises(RuntimeError):
+            self.publish()
+        failed = r.read_json(self.evidence)
+        self.assertEqual((failed["status"], failed["content_digest"]), ("failed", r.read_json(self.evidence)["content_digest"]))
+        self.tools.fail = None
+        record = self.publish()
+        self.assertEqual(len(self.tools.commands("helm", "push")), 1)
+        self.assertEqual(record["status"], "already-published")
+        self.assertEqual(r.read_json(self.evidence)["status"], "already-published")
+
+    def test_failed_push_is_recorded_and_never_reports_success(self):
+        self.tools.fail = "push"
+        with self.assertRaises(RuntimeError):
+            self.publish()
+        self.assertEqual(r.read_json(self.evidence)["status"], "failed")
+        self.assertEqual(self.tools.commands("oras", "push"), [])
+
+    def test_registry_content_that_differs_from_the_package_fails(self):
+        original = self.tools.chart_manifest
+        self.tools.chart_manifest = lambda content: original(OLD)
+        with self.assertRaisesRegex(RuntimeError, "differs from the packaged chart"):
+            self.publish()
+        self.assertEqual(self.tools.commands("oras", "push"), [])
+
+    def test_packaging_without_the_expected_archive_fails(self):
+        self.tools.missing_archive = True
+        with self.assertRaisesRegex(RuntimeError, "expected chart archive"):
+            self.plan()
+
+
+class ReleaseJobTests(unittest.TestCase):
+    """The image promotion and the chart job are separate commands."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.out = self.root / "release"
+        self.out.mkdir()
+        self.environment = {"RELEASE_PUBLISH": "yes", "GITHUB_REPO": "example/dnsweaver", "DOCKERHUB_USERNAME": "example",
+                            "CI_REGISTRY_IMAGE": "staging.invalid/dnsweaver", "GITHUB_TOKEN": "x", "REGISTRY_AUTH_FILE": AUTH_FILE}
+
+    def test_image_publication_never_touches_the_chart(self):
+        (self.root / "CHANGELOG.md").write_text("## [3.6.2] - 2026-12-10\n\n### Fixed\n\n- Example.\n")
+        r.write_json(self.out / "plan.json", {"source": SOURCE, "version": VERSION, "image": "staging.invalid/dnsweaver@" + NEW, "digest": NEW})
+        (self.out / "SHA256SUMS").write_text("sums")
+        r.write_json(self.out / "provenance.json", {})
+        records = [{"native_archive": {"file": "a.tar.gz"}}, {"native_archive": {"file": "b.tar.gz"}}]
+        promoted = []
+        with (
+            patch.dict(os.environ, self.environment),
+            patch.object(r, "ROOT", self.root), patch.object(r, "OUT", self.out),
+            patch.object(r, "source_identity", return_value=(SOURCE, VERSION)),
+            patch.object(r, "check_release_chart") as check,
+            patch.object(r, "qualification", return_value=records),
+            patch.object(r, "provenance", return_value={}),
+            patch.object(r, "release_assets", return_value=[]),
+            patch.object(r, "checksums", return_value="sums"),
+            patch.object(r, "plan_chart") as plan_chart,
+            patch.object(r, "publish_chart") as publish_chart,
+            patch.object(r, "run", side_effect=AssertionError("publish must not run helm, oras or skopeo")),
+            patch.object(r, "promote", side_effect=lambda *args: promoted.append(args)),
+        ):
+            r.publish()
+        check.assert_not_called()
+        plan_chart.assert_not_called()
+        publish_chart.assert_not_called()
+        self.assertEqual(len(promoted), 1)
+        self.assertNotIn("Helm chart", promoted[0][4])
+        self.assertEqual(promoted[0][6], self.out / "publication.json")
+
+    def run_chart_job(self, tools, check_error=None):
+        events = []
+
+        def check(version):
+            events.append(("check", version, len(tools.calls)))
+            if check_error:
+                raise check_error
+
+        with (
+            patch.dict(os.environ, self.environment),
+            patch.object(r, "OUT", self.out),
+            patch.object(r, "run", tools),
+            patch.object(r, "source_identity", return_value=(SOURCE, VERSION)),
+            patch.object(r, "check_release_chart", side_effect=check),
+            contextlib.redirect_stdout(io.StringIO()) as summary,
+        ):
+            try:
+                r.publish_release_chart()
+            finally:
+                self.events, self.summary = events, summary.getvalue()
+
+    def test_chart_job_checks_then_plans_then_pushes_then_registers(self):
+        tools = FakeChartTools()
+        self.run_chart_job(tools)
+        self.assertEqual(self.events, [("check", VERSION, 0)])
+        steps = [(call[0][0], call[0][1]) for call in tools.calls]
+        self.assertEqual(steps, [("git", "log"), ("helm", "package"), ("skopeo", "inspect"), ("helm", "push"),
+                                 ("skopeo", "inspect"), ("oras", "push"), ("skopeo", "inspect")])
+        evidence = r.read_json(self.out / "chart.json")
+        self.assertEqual((evidence["status"], evidence["version"], evidence["source"]), ("pushed", VERSION, SOURCE))
+        self.assertFalse((self.out / "publication.json").exists())
+        self.assertIn(CHART_REPOSITORY + ":3.6.2 pushed", self.summary)
+        self.assertIn(evidence["content_digest"], self.summary)
+
+    def test_chart_job_rerun_skips_the_published_chart(self):
+        tools = FakeChartTools()
+        self.run_chart_job(tools)
+        tools.calls.clear()
+        self.run_chart_job(tools)
+        self.assertEqual(tools.commands("helm", "push"), [])
+        self.assertEqual(r.read_json(self.out / "chart.json")["status"], "already-published")
+
+    def test_chart_job_mismatch_stops_before_any_command(self):
+        tools = FakeChartTools()
+        with self.assertRaisesRegex(ValueError, "version must be"):
+            self.run_chart_job(tools, ValueError("Chart.yaml version must be 3.6.2"))
+        self.assertEqual(tools.calls, [])
+
+    def test_chart_job_conflict_or_unknown_answer_fails_with_evidence_and_no_write(self):
+        for setup in ("conflict", "unknown"):
+            with self.subTest(setup=setup):
+                tools = FakeChartTools()
+                if setup == "conflict":
+                    tools.manifests[CHART_REPOSITORY + ":3.6.2"] = tools.chart_manifest(OLD)
+                else:
+                    tools.read_error = "Requesting bearer token: received unexpected HTTP status: 403 Forbidden"
+                with self.assertRaises((ValueError, RuntimeError)):
+                    self.run_chart_job(tools)
+                self.assertEqual(tools.commands("helm", "push") + tools.commands("oras", "push"), [])
+                self.assertEqual(r.read_json(self.out / "chart.json")["status"], "failed")
+
+    def test_chart_job_requires_the_release_tag_and_opt_in(self):
+        tools = FakeChartTools()
+        with patch.dict(os.environ, {**self.environment, "RELEASE_PUBLISH": "no"}), self.assertRaises(ValueError):
+            r.publish_release_chart()
+        with (
+            patch.dict(os.environ, self.environment),
+            patch.object(r, "source_identity", return_value=(SOURCE, "sha-" + SOURCE[:12])),
+            patch.object(r, "run", tools),
+            self.assertRaisesRegex(ValueError, "release tag"),
+        ):
+            r.publish_release_chart()
+        self.assertEqual(tools.calls, [])
 
 
 if __name__ == "__main__":

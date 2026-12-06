@@ -1,0 +1,14 @@
+# Artifact Hub repository metadata for the OCI chart repository
+# oci://ghcr.io/maxfield-allison/charts/dnsweaver
+#
+# This file is not served from the Git repository. Publish it to the registry
+# with `oras` under the special tag `artifacthub.io`:
+#
+#   oras push \
+#     ghcr.io/maxfield-allison/charts/dnsweaver:artifacthub.io \
+#     --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+#     artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+#
+# Run it from the directory that holds this file.
+
+repositoryID: 4b077979-450c-41b7-a1a5-f866e02963ac

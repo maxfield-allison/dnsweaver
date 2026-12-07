@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -29,10 +30,30 @@ ARCHES = ("amd64", "arm64")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 STABLE_VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")
+MISSING_MANIFEST = ("manifest unknown", "MANIFEST_UNKNOWN", "name unknown")
+# The only skopeo replies read as "this version is absent": one line, optionally in
+# skopeo's log wrapper, naming the reference and ending in a complete missing-resource
+# error (OCI distribution spec code, optionally with its standard detail).
+_MISSING_ERROR = (r'(?:manifest[ _]unknown(?:: manifest unknown)?'
+                  r'|name[ _]unknown(?:: repository name not known to registry)?)')
+_MISSING_BODY = (r'(?:Error parsing image name \\?"docker://[A-Za-z0-9._/:@-]+\\?": )?'
+                 r'(?:reading manifest [A-Za-z0-9._-]+ in [A-Za-z0-9._/:-]+: )?' + _MISSING_ERROR)
+REGISTRY_MISSING = re.compile(
+    r'(?:time="?[0-9TZ:.+-]+"? level=fatal msg="' + _MISSING_BODY + r'"' +
+    r'|FATA\[[0-9]+\] ' + _MISSING_BODY +
+    r'|' + _MISSING_BODY + r')', re.I)
+CHART_NAME = "dnsweaver"
+CHART_DIR = ROOT / "deploy/helm" / CHART_NAME
+ARTIFACTHUB_REPOSITORY = ROOT / "deploy/helm/artifacthub-repo.yml"
+ARTIFACTHUB_TAG = "artifacthub.io"
+# Media types are documented in the header of artifacthub-repo.yml.
+ARTIFACTHUB_CONFIG = "application/vnd.cncf.artifacthub.config.v1+yaml"
+ARTIFACTHUB_LAYER = "application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml"
+HELM_CHART_LAYER = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 
 
-def run(*args, check=True):
-    result = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, timeout=1800, check=False)
+def run(*args, check=True, cwd=ROOT):
+    result = subprocess.run(args, cwd=cwd, text=True, capture_output=True, timeout=1800, check=False)
     if check and result.returncode:
         # Commands carry no credential arguments. Tool errors may include server
         # text, so keep public logs limited to the failed operation and status.
@@ -87,7 +108,7 @@ class Registry:
         result = run("skopeo", "inspect", "--raw", "docker://" + ref, check=False)
         if result.returncode == 0:
             return digest(result.stdout.encode())
-        if any(marker in result.stderr for marker in ("manifest unknown", "MANIFEST_UNKNOWN", "name unknown")):
+        if any(marker in result.stderr for marker in MISSING_MANIFEST):
             return None
         raise RuntimeError("cannot establish whether alias exists")
 
@@ -104,7 +125,7 @@ class Registry:
             return
         # Only a missing manifest permits creation. Auth/network errors are not
         # evidence that an immutable destination is absent.
-        if not any(marker in result.stderr for marker in ("manifest unknown", "MANIFEST_UNKNOWN", "name unknown")):
+        if not any(marker in result.stderr for marker in MISSING_MANIFEST):
             raise RuntimeError("cannot establish whether destination exists")
         self.copy(source, destination)
 
@@ -393,6 +414,8 @@ def qualification(directory, source, version):
 
 def assemble():
     sha, version = source_identity()
+    if os.environ.get("CI_COMMIT_TAG"):
+        check_release_chart(version)
     records = qualification(OUT, sha, version)
     refs = [r["image"] for r in records]
     tag = f"{env('CI_REGISTRY_IMAGE')}:candidate-{sha}-{env('CI_PIPELINE_ID')}"
@@ -435,6 +458,230 @@ def release_assets(records: list[dict[str, Any]]) -> list[Path]:
 
 def checksums(assets):
     return "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in assets)
+
+
+def registry_reports_missing(stderr: str) -> bool:
+    """Accept a skopeo failure as "absent" only when the whole reply is a known missing error.
+
+    The reply must be a single line that matches REGISTRY_MISSING in full. Any other
+    line, clause or wording, such as a denial or a network failure anywhere in the
+    reply, makes it unrecognised, and the job stops instead of pushing.
+    """
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return len(lines) == 1 and REGISTRY_MISSING.fullmatch(lines[0]) is not None
+
+
+def chart_scalar(text: str, key: str) -> str:
+    """Read a top-level scalar from Chart.yaml without a YAML dependency."""
+    match = re.search(rf"^{re.escape(key)}:[ \t]*(.*?)[ \t]*$", text, re.M)
+    if match is None or not match[1].strip("\"'"):
+        raise ValueError(f"Chart.yaml has no {key}")
+    return match[1].strip("\"'")
+
+
+def chart_annotations(text: str) -> dict[str, str]:
+    """Collect Chart.yaml annotations; only a block scalar keeps continuation lines."""
+    values: dict[str, str] = {}
+    key = None
+    block = False
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("annotations:"):
+            inside = True
+        elif not inside or line.lstrip().startswith("#"):
+            continue
+        elif line and not line.startswith(" "):
+            break
+        elif entry := re.fullmatch(r"  ([A-Za-z0-9./-]+):[ \t]*([|>][-+]?)?(.*)", line):
+            key = entry[1]
+            block = bool(entry[2])
+            values[key] = "" if block else entry[3].strip().strip("\"'")
+        elif key is not None and block:
+            values[key] += line + "\n"
+    return values
+
+
+def check_chart(version: str, text: str) -> None:
+    """Fail unless Chart.yaml and its Artifact Hub annotations describe this tag.
+
+    The chart version is the tag without its `v`; the application version is the
+    tag. The image list and release-notes links in the annotations are written by
+    hand at release preparation, so a stale tag in them is rejected here.
+    """
+    if not VERSION.fullmatch(version):
+        raise ValueError("release tag must be a semantic version")
+    if chart_scalar(text, "version") != version[1:]:
+        raise ValueError(f"Chart.yaml version must be {version[1:]}")
+    if chart_scalar(text, "appVersion") != version:
+        raise ValueError(f"Chart.yaml appVersion must be {version}")
+    annotations = chart_annotations(text)
+    prerelease = "true" if "-" in version else "false"
+    if annotations.get("artifacthub.io/prerelease") != prerelease:
+        raise ValueError(f"Chart.yaml artifacthub.io/prerelease must be {prerelease}")
+    images = re.findall(r"^\s*(?:-\s+)?image:\s*(\S+)\s*$", annotations.get("artifacthub.io/images", ""), re.M)
+    if not images or any(not image.endswith(":" + version) for image in images):
+        raise ValueError(f"Chart.yaml artifacthub.io/images must list only {version} images")
+    changes = annotations.get("artifacthub.io/changes", "")
+    notes = re.findall(r"/releases/tag/([^\s\"']+)", annotations.get("artifacthub.io/links", "") + changes)
+    if version not in re.findall(r"/releases/tag/([^\s\"']+)", changes) or set(notes) != {version}:
+        raise ValueError(f"Chart.yaml artifacthub.io/changes and links must point to the {version} release notes")
+
+
+def commit_time(sha: str) -> int:
+    """Return the commit's Unix time, the fixed timestamp for chart packaging."""
+    stamp = run("git", "log", "-1", "--format=%ct", sha).stdout.strip()
+    if not stamp.isdigit():
+        raise ValueError("cannot read the release commit time")
+    return int(stamp)
+
+
+def check_release_chart(version: str) -> None:
+    check_chart(version, (CHART_DIR / "Chart.yaml").read_text())
+
+
+def chart_content_digest(raw_manifest: bytes) -> str:
+    """Return the digest of the one chart archive layer in a published manifest."""
+    try:
+        layers = json.loads(raw_manifest).get("layers", [])
+        found = [layer["digest"] for layer in layers if layer.get("mediaType") == HELM_CHART_LAYER]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        found = []
+    if len(found) != 1 or not DIGEST.fullmatch(found[0]):
+        raise ValueError("published chart manifest has no single chart content layer")
+    return found[0]
+
+
+class Charts:
+    """Package the Helm chart and publish it to an OCI repository under GHCR.
+
+    Registry reads use the same skopeo client as image promotion. Helm and ORAS
+    write with the registry login of the release job, passed as the auth file
+    path; no credential appears in an argument.
+    """
+
+    def __init__(self, owner: str, registry: Registry, auth_file: str):
+        self.parent = f"ghcr.io/{owner}/charts"
+        self.repository = f"{self.parent}/{CHART_NAME}"
+        self.registry = registry
+        self.auth_file = auth_file
+
+    def reference(self, tag: str) -> str:
+        return f"{self.repository}:{tag}"
+
+    def package(self, version: str, directory: Path, source_time: int) -> Path:
+        """Package a copy of the chart whose file times are the tag commit's time.
+
+        Helm writes each file's modification time into the archive, and a fresh
+        checkout stamps every file with the checkout time. Fixing the times makes
+        the archive, and so its digest, the same on every runner for one commit.
+        """
+        directory.mkdir(parents=True, exist_ok=True)
+        archive = directory / f"{CHART_NAME}-{version[1:]}.tgz"
+        archive.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as scratch:
+            source = Path(scratch) / CHART_NAME
+            shutil.copytree(CHART_DIR, source)
+            for path in (source, *source.rglob("*")):
+                os.utime(path, (source_time, source_time), follow_symlinks=False)
+            run("helm", "package", str(source), "--destination", str(directory))
+        if archive.is_symlink() or not archive.is_file():
+            raise RuntimeError("helm did not write the expected chart archive")
+        return archive
+
+    def manifest(self, tag: str) -> bytes | None:
+        """Return the manifest, or None only when the registry plainly says the tag is absent.
+
+        Only a recognised missing-manifest or missing-name reply counts as absent. A
+        reply with any other clause, or one not recognised, is an error: the job
+        must establish that the version is absent before it pushes.
+        """
+        ref = self.reference(tag)
+        result = run("skopeo", "inspect", "--raw", "docker://" + ref, check=False)
+        if result.returncode == 0:
+            return result.stdout.encode()
+        if registry_reports_missing(result.stderr):
+            return None
+        raise RuntimeError(
+            f"Cannot establish whether {ref} exists. "
+            "Check registry connectivity, the package name and credentials.")
+
+    def push(self, archive: Path) -> None:
+        run("helm", "push", str(archive), "oci://" + self.parent, "--registry-config", self.auth_file)
+
+    def push_repository_metadata(self) -> None:
+        """Overwrite the Artifact Hub tag; ORAS runs beside the file as documented."""
+        run("oras", "push", self.reference(ARTIFACTHUB_TAG), "--registry-config", self.auth_file,
+            "--config", f"/dev/null:{ARTIFACTHUB_CONFIG}",
+            f"{ARTIFACTHUB_REPOSITORY.name}:{ARTIFACTHUB_LAYER}", cwd=ARTIFACTHUB_REPOSITORY.parent)
+
+
+def plan_chart(charts: Charts, version: str, directory: Path, source_time: int) -> dict[str, Any]:
+    """Package the chart and refuse a published version with different content.
+
+    Packaging with the commit's file times and a pinned Helm gives the same
+    archive digest on any runner, so a retry compares equal. Nothing is written
+    to a registry here.
+    """
+    archive = charts.package(version, directory, source_time)
+    content = digest(archive.read_bytes())
+    published = charts.manifest(version[1:])
+    if published is not None and chart_content_digest(published) != content:
+        raise ValueError("published chart version already has different content")
+    return {"version": version[1:], "archive": archive, "content_digest": content,
+            "manifest_digest": None if published is None else digest(published)}
+
+
+def publish_chart(charts: Charts, plan: dict[str, Any], evidence: Path, identity: dict[str, str]) -> dict[str, Any]:
+    """Push a chart version once, refresh its Artifact Hub tag and write the evidence file."""
+    record = {"schema": 1, **identity, "reference": charts.reference(plan["version"]),
+              "content_digest": plan["content_digest"], "manifest_digest": plan["manifest_digest"],
+              "status": "already-published" if plan["manifest_digest"] else "pushing"}
+    try:
+        if plan["manifest_digest"] is None:
+            # The public-release resource group excludes a concurrent writer; the
+            # read-back below still proves what the registry now holds.
+            charts.push(plan["archive"])
+            pushed = charts.manifest(plan["version"])
+            if pushed is None or chart_content_digest(pushed) != plan["content_digest"]:
+                raise RuntimeError("registry chart content differs from the packaged chart")
+            record.update(manifest_digest=digest(pushed), status="pushed")
+        charts.push_repository_metadata()
+        metadata = charts.manifest(ARTIFACTHUB_TAG)
+        if metadata is None:
+            raise RuntimeError("Artifact Hub repository metadata is missing after push")
+        record["artifacthub_metadata"] = {"reference": charts.reference(ARTIFACTHUB_TAG), "digest": digest(metadata)}
+    except Exception:
+        write_json(evidence, {**record, "status": "failed"})
+        raise
+    write_json(evidence, record)
+    return record
+
+
+def publish_release_chart() -> None:
+    """Publish the chart for the release tag, independently of the image promotion.
+
+    Runs after the images and GitHub release are public, so an unexpected registry
+    answer here can fail this job without blocking them. A rerun is safe: an
+    identical published chart is skipped and a different one is never overwritten.
+    """
+    if env("RELEASE_PUBLISH") != "yes":
+        raise ValueError("publication requires RELEASE_PUBLISH=yes")
+    sha, version = source_identity()
+    if not VERSION.fullmatch(version):
+        raise ValueError("chart publication requires the release tag")
+    check_release_chart(version)
+    charts = Charts(env("GITHUB_REPO").split("/")[0], Registry(), env("REGISTRY_AUTH_FILE"))
+    source_time = commit_time(sha)
+    evidence = OUT / "chart.json"
+    identity = {"source": sha, "version": version}
+    try:
+        plan = plan_chart(charts, version, OUT / "chart", source_time)
+    except Exception:
+        write_json(evidence, {"schema": 1, **identity, "reference": charts.reference(version[1:]), "status": "failed"})
+        raise
+    record = publish_chart(charts, plan, evidence, identity)
+    print(f"Chart {record['reference']} {record['status']}: archive {record['content_digest']}, "
+          f"manifest {record['manifest_digest']}, Artifact Hub metadata {record['artifacthub_metadata']['digest']}")
 
 
 class GitHub:
@@ -661,7 +908,7 @@ def publish():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "scan", "assemble", "publish"))
+    parser.add_argument("command", choices=("build", "scan", "assemble", "publish", "publish-chart"))
     parser.add_argument("--arch", choices=ARCHES)
     args = parser.parse_args()
     if args.command in ("build", "scan"):
@@ -669,7 +916,7 @@ def main():
             parser.error("--arch is required")
         {"build": build, "scan": scan}[args.command](args.arch)
     else:
-        {"assemble": assemble, "publish": publish}[args.command]()
+        {"assemble": assemble, "publish": publish, "publish-chart": publish_release_chart}[args.command]()
 
 
 if __name__ == "__main__":

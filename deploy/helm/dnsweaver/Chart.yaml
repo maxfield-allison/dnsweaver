@@ -28,3 +28,41 @@ keywords:
   - adguard
   - unifi
 icon: https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/docs/assets/brand/icon-512.png
+# Release preparation: update version and appVersion, then the Artifact Hub
+# annotations below (prerelease, release-notes links, images and the changes
+# list) for the new tag. scripts/release.py fails the release if they name
+# another tag.
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/category: networking
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://maxfield-allison.github.io/dnsweaver/
+    - name: Source
+      url: https://github.com/maxfield-allison/dnsweaver
+    - name: Changelog
+      url: https://github.com/maxfield-allison/dnsweaver/blob/main/CHANGELOG.md
+    - name: Release notes
+      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.6.1
+    - name: support
+      url: https://github.com/maxfield-allison/dnsweaver/issues
+  artifacthub.io/images: |
+    - name: dnsweaver
+      image: docker.io/maxamill/dnsweaver:v3.6.1
+      platforms:
+        - linux/amd64
+        - linux/arm64
+    - name: dnsweaver-ghcr
+      image: ghcr.io/maxfield-allison/dnsweaver:v3.6.1
+      platforms:
+        - linux/amd64
+        - linux/arm64
+  artifacthub.io/changes: |
+    - kind: security
+      description: The Proxmox source now verifies API certificates by default. Set DNSWEAVER_PROXMOX_TLS_CA_FILE to a PEM bundle for a private CA before upgrading, or set DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY=true to disable verification deliberately.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.6.1
+    - kind: fixed
+      description: Update the Proxmox VE Debian LXC guide to run commands as root and refresh APT package indexes before installing dependencies.

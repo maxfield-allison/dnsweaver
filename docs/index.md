@@ -216,6 +216,9 @@ flowchart LR
       --set config.providers.internal-dns.domains="*.home.example.com"
     ```
 
+    !!! note "Chart availability"
+        The first planned OCI chart release is v3.6.2. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+
 === "Kubernetes (Kustomize)"
 
     ```bash

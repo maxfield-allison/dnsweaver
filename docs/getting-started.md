@@ -45,6 +45,9 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
       --namespace dnsweaver --create-namespace
     ```
 
+    !!! note "Chart availability"
+        The first planned OCI chart release is v3.6.2. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+
     Or from the repository:
 
     ```bash

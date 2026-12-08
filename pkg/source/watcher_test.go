@@ -1,7 +1,12 @@
 package source
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -265,5 +270,40 @@ func TestFileWatcher_EmptyRegistry(t *testing.T) {
 
 	if called {
 		t.Error("callback should not be called with empty registry")
+	}
+}
+
+func TestFileWatcher_PendingDiscoveryLogsInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog string
+		forbid  string
+	}{
+		{name: "pending", err: fmt.Errorf("%w: upstream still starting", ErrDiscoveryPending),
+			wantLog: `level=INFO msg="discovery pending"`, forbid: "level=WARN"},
+		{name: "failure", err: errors.New("connection refused"), wantLog: `level=WARN msg="discovery failed"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			reg := NewRegistry(logger)
+			if err := reg.Register(&mockSource{name: "src", supportsDiscovery: true, discoverErr: tc.err}); err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			w := NewFileWatcher(reg, func(string, []Hostname) { called = true }, WithWatcherLogger(logger))
+			w.PollNow(context.Background())
+			if called {
+				t.Fatal("callback must not run when discovery returns an error")
+			}
+			out := buf.String()
+			if !strings.Contains(out, tc.wantLog) {
+				t.Fatalf("log does not contain %q:\n%s", tc.wantLog, out)
+			}
+			if tc.forbid != "" && strings.Contains(out, tc.forbid) {
+				t.Fatalf("log unexpectedly contains %q:\n%s", tc.forbid, out)
+			}
+		})
 	}
 }

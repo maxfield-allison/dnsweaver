@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -224,6 +225,14 @@ func (r *Registry) DiscoverAll(ctx context.Context) Hostnames {
 // DiscoverAllWithStatus is DiscoverAll plus a completeness signal. complete
 // is false when any discoverable source failed.
 func (r *Registry) DiscoverAllWithStatus(ctx context.Context) (hostnames Hostnames, complete bool) {
+	hostnames, complete, _ = r.DiscoverAllWithState(ctx)
+	return hostnames, complete
+}
+
+// DiscoverAllWithState is DiscoverAllWithStatus plus pendingOnly, which is
+// true when the snapshot is incomplete only because sources returned
+// ErrDiscoveryPending (an expected, temporary wait) rather than real failures.
+func (r *Registry) DiscoverAllWithState(ctx context.Context) (hostnames Hostnames, complete, pendingOnly bool) {
 	r.mu.RLock()
 	sources := make([]Source, len(r.sources))
 	copy(sources, r.sources)
@@ -231,6 +240,7 @@ func (r *Registry) DiscoverAllWithStatus(ctx context.Context) (hostnames Hostnam
 
 	var allHostnames Hostnames
 	complete = true
+	failed, pending := 0, 0
 
 	for _, src := range sources {
 		if !src.SupportsDiscovery() {
@@ -240,10 +250,19 @@ func (r *Registry) DiscoverAllWithStatus(ctx context.Context) (hostnames Hostnam
 		hostnames, err := src.Discover(ctx)
 		if err != nil {
 			complete = false
-			r.logger.Warn("source file discovery failed",
-				slog.String("source", src.Name()),
-				slog.String("error", err.Error()),
-			)
+			if errors.Is(err, ErrDiscoveryPending) {
+				pending++
+				r.logger.Info("source discovery pending",
+					slog.String("source", src.Name()),
+					slog.String("reason", err.Error()),
+				)
+			} else {
+				failed++
+				r.logger.Warn("source file discovery failed",
+					slog.String("source", src.Name()),
+					slog.String("error", err.Error()),
+				)
+			}
 			continue
 		}
 
@@ -257,7 +276,7 @@ func (r *Registry) DiscoverAllWithStatus(ctx context.Context) (hostnames Hostnam
 		}
 	}
 
-	return allHostnames, complete
+	return allHostnames, complete, pending > 0 && failed == 0
 }
 
 // DiscoverableSources returns sources that have file discovery configured.

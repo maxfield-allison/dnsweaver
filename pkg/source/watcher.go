@@ -3,6 +3,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -136,10 +137,17 @@ func (w *FileWatcher) pollAll(ctx context.Context) {
 
 		hostnames, err := src.Discover(ctx)
 		if err != nil {
-			w.logger.Warn("discovery failed",
-				"source", name,
-				"error", err,
-			)
+			if errors.Is(err, ErrDiscoveryPending) {
+				w.logger.Info("discovery pending",
+					"source", name,
+					"reason", err.Error(),
+				)
+			} else {
+				w.logger.Warn("discovery failed",
+					"source", name,
+					"error", err,
+				)
+			}
 			continue
 		}
 

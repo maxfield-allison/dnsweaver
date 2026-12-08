@@ -9,6 +9,14 @@ import (
 var (
 	// ErrNoMatch indicates no source could extract hostnames from the labels.
 	ErrNoMatch = errors.New("no source matched the provided labels")
+
+	// ErrDiscoveryPending marks a Discover error that is expected and
+	// temporary: the source is deliberately withholding its snapshot, for
+	// example while waiting for an upstream system to finish starting.
+	// Callers treat it like any other discovery failure (the snapshot is
+	// incomplete, so removals are suppressed) but log it at INFO rather than
+	// WARN. Wrap it with fmt.Errorf("%w: ...", ErrDiscoveryPending).
+	ErrDiscoveryPending = errors.New("discovery pending")
 )
 
 // DuplicateSourceError indicates a source with the same name already exists.

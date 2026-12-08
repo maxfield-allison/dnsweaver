@@ -149,6 +149,7 @@ nav:
       - Docker Labels: sources/docker.md
       - Docker Swarm: sources/swarm.md
       - Traefik Files: sources/traefik-files.md
+      - Traefik API: sources/traefik-api.md
       - Caddy Labels: sources/caddy.md
       - Caddy Admin API: sources/caddy-api.md
       - nginx-proxy Labels: sources/nginx-proxy.md

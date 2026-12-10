@@ -59,7 +59,7 @@ workflow:
 
 validate:branch-name:
   stage: validate
-  image: alpine:3.21
+  image: alpine:3.21.10@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
   script:
     - |
       [ "$CI_COMMIT_BRANCH" = "main" ] && exit 0
@@ -71,7 +71,7 @@ validate:branch-name:
 
 validate:commit-message:
   stage: validate
-  image: alpine:3.21
+  image: alpine:3.21.10@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
   script:
     - |
       MSG=$(echo "$CI_COMMIT_MESSAGE" | head -1)
@@ -303,7 +303,7 @@ github:release:
     paths: [release/publication.json]
     expire_in: 1 year
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[1-9][0-9]*)?$/
       when: manual
       allow_failure: false
   tags: [docker]
@@ -332,7 +332,7 @@ github:chart:
     paths: [release/chart.json]
     expire_in: 1 year
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[1-9][0-9]*)?$/
   tags: [docker]
 
 # Sync the Docker Hub repository "Overview" (full_description) from docker/DOCKERHUB.md.
@@ -340,7 +340,7 @@ github:chart:
 # Reuses the existing $DOCKERHUB_USERNAME / $DOCKERHUB_TOKEN CI variables.
 github:dockerhub-description:
   stage: release
-  image: alpine:3.21
+  image: alpine:3.21.10@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
   before_script:
     - apk add --no-cache curl jq
   script:

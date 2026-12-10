@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // DefaultTTL is the default TTL for Cloudflare DNS records.
@@ -79,9 +81,12 @@ func LoadConfig(instanceName string) (*Config, error) {
 	}
 
 	// Parse optional PROXIED flag
-	if proxiedStr := getEnv(prefix + "PROXIED"); proxiedStr != "" {
-		config.Proxied = parseBool(proxiedStr)
+	proxiedVar := settings.Proxied.EnvName(prefix)
+	proxied, err := settings.Proxied.Read(proxiedVar, getEnv(proxiedVar), config.Proxied)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
+	config.Proxied = proxied
 
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
@@ -121,18 +126,6 @@ func getEnvOrFile(directKey, fileKey string) string {
 	return os.Getenv(directKey)
 }
 
-// parseBool parses a boolean string.
-// Accepts: true/false, 1/0, yes/no (case-insensitive).
-func parseBool(s string) bool {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "true", "1", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
 // LoadConfigFromMap creates a Config from a configuration map.
 // This is used by the Factory to parse provider-specific configuration.
 //
@@ -161,9 +154,11 @@ func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, 
 	}
 
 	// Parse optional PROXIED flag
-	if proxiedStr := config["PROXIED"]; proxiedStr != "" {
-		cfg.Proxied = parseBool(proxiedStr)
+	proxied, err := settings.Proxied.Read(settings.Proxied.Name, config[settings.Proxied.Name], cfg.Proxied)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
+	cfg.Proxied = proxied
 
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)

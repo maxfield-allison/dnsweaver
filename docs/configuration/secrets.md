@@ -29,7 +29,7 @@ secrets:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=internal-dns,cloudflare
 

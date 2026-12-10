@@ -12,6 +12,7 @@ import (
 	"github.com/maxfield-allison/dnsweaver/internal/config"
 	"github.com/maxfield-allison/dnsweaver/internal/docker"
 	k8s "github.com/maxfield-allison/dnsweaver/internal/kubernetes"
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 	"github.com/maxfield-allison/dnsweaver/pkg/source"
 	"github.com/maxfield-allison/dnsweaver/providers/adguard"
@@ -36,15 +37,18 @@ import (
 	"github.com/maxfield-allison/dnsweaver/sources/traefik"
 )
 
-// parseBoolEnv reads an environment variable and returns true if it's a truthy value.
-func parseBoolEnv(key string) bool {
-	v := os.Getenv(key)
-	switch strings.ToLower(v) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
+// validateOnlyFromEnv reads DNSWEAVER_VALIDATE_ONLY. dnsweaver 3.x reads only
+// "1", "true" and "yes" as true; the finding, when there is one, says what 4.0
+// will read instead.
+func validateOnlyFromEnv() (bool, []settings.Finding) {
+	spec := settings.ValidateOnly
+	raw := os.Getenv(spec.Name)
+	// ValidateOnly never rejects a value, so Read has no error to report.
+	value, _ := spec.Read(spec.Name, raw, false)
+	if f := spec.Audit(spec.Name, raw, false); f != nil {
+		return value, []settings.Finding{*f}
 	}
+	return value, nil
 }
 
 // boolPtr returns a pointer to a bool value.
@@ -139,7 +143,7 @@ func registerSources(registry *source.Registry, cfg *config.Config, logger *slog
 			)
 		case "caddy-api":
 			if cfg.CaddyAPIURL() == "" {
-				return fmt.Errorf("caddy-api source requires DNSWEAVER_CADDY_API_URL (e.g. http://localhost:2019)")
+				return fmt.Errorf("caddy-api source requires DNSWEAVER_CADDY_API_URL (e.g. http://localhost:2019 or unix:///run/caddy/admin.sock)")
 			}
 			src, err := caddyapi.New(cfg.CaddyAPIURL(), caddyapi.WithLogger(logger))
 			if err != nil {

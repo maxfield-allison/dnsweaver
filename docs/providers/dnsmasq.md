@@ -56,7 +56,7 @@ When managing a remote dnsmasq instance, add these variables to enable SSH mode:
 | `SSH_KEY_FILE` | No† | - | Path to SSH private key file |
 | `SSH_PASSWORD` | No† | - | SSH password |
 | `SSH_KNOWN_HOSTS_FILE` | Yes‡ | - | Path to an OpenSSH `known_hosts` file used to verify the server's host key |
-| `SSH_STRICT_HOST_KEY_CHECKING` | No | `true` | Verify the server host key against `SSH_KNOWN_HOSTS_FILE`. Set to `false` to disable verification (**insecure**) |
+| `SSH_STRICT_HOST_KEY_CHECKING` | No | `true` | Require a known-hosts file. With `false`, SSH can connect without verification if no file is supplied (**insecure**). |
 
 \* Required when SSH mode is enabled (any SSH variable is set).
 
@@ -79,12 +79,23 @@ cname=alias.home.example.com,target.home.example.com
 
 ## Ownership and Managed Mode
 
-!!! info "Target-Based Ownership Inference"
+!!! info "No TXT Support: Ownership Is Not Kept Across Restarts"
     dnsmasq is file-based and does not support TXT records, so dnsweaver cannot create
-    ownership TXT markers (`_dnsweaver.*`) for this provider. In **managed mode**, dnsweaver
-    uses **target-based ownership inference** instead: if a record's type and target match the
-    provider instance's configured `RECORD_TYPE` and `TARGET`, it is inferred as owned and
-    cleaned up when the source workload disappears. Records with different targets are preserved.
+    ownership TXT markers (`_dnsweaver.*`) for this provider. It remembers the records it
+    created or adopted only while it runs.
+
+    This provider loses ownership information on restart. If no source declares the name after
+    restart, its old record stays in DNS. If the workload still declares it, authoritative mode
+    remembers the matching record and can delete it when the workload later disappears. In
+    managed mode with ownership tracking enabled, turn on adoption while the workload is still
+    declared if you want dnsweaver to clean it up later.
+
+    To clean up records for workloads that are already gone, remove their lines from the managed
+    file (`CONFIG_FILE` in `CONFIG_DIR`) and reload dnsmasq. For workloads that are still running,
+    set `DNSWEAVER_ADOPT_EXISTING=true` and restart dnsweaver. In managed mode with ownership tracking
+    enabled, adoption can claim a matching record or replace a conflicting CNAME. An old, unowned
+    A address beside the declared A address stays in DNS. Remove that address by hand.
+    See [Records Left Behind by a Restart](../configuration/multi-instance.md#records-left-behind-by-a-restart).
 
     See [Operational Modes](../configuration/modes.md) for details.
 
@@ -244,7 +255,7 @@ secrets:
 If the remote host key changes (rotation, reinstall, or an actual MITM), the connection fails fast at startup with a clear error rather than silently trusting the new key. Update the `known_hosts` file once you have confirmed the new key is legitimate.
 
 !!! warning "Disabling verification"
-    Setting `SSH_STRICT_HOST_KEY_CHECKING=false` skips host key verification entirely. This is **insecure** and should only be used on fully trusted networks where you accept the MITM risk. When disabled, dnsweaver logs a warning on every connection.
+    SSH verifies the host key whenever you supply a known-hosts file. Setting `SSH_STRICT_HOST_KEY_CHECKING=false` without a file allows unverified connections. dnsweaver logs a warning when it skips verification.
 
 ### Docker Compose with SSH
 
@@ -253,7 +264,7 @@ Complete example managing a remote router:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=router
       - DNSWEAVER_ROUTER_TYPE=dnsmasq
@@ -285,7 +296,7 @@ When running dnsweaver with dnsmasq in Docker:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_DNSMASQ_CONFIG_DIR=/etc/dnsmasq.d
     volumes:

@@ -130,6 +130,7 @@ nav:
       - Secrets Management: configuration/secrets.md
       - Multi-Instance: configuration/multi-instance.md
       - Ownership Storage: configuration/ownership.md
+      - Boolean Settings: configuration/boolean-settings.md
   - Providers:
       - providers/index.md
       - Technitium: providers/technitium.md
@@ -164,6 +165,8 @@ nav:
       - Proxmox VE LXC: deployment/proxmox-lxc.md
       - Split-Horizon DNS: deployment/split-horizon.md
       - Dual-Stack (IPv4/IPv6): deployment/dual-stack.md
+  - Upgrading:
+      - Upgrading to 4.0: upgrading/4.0.md
   - Observability: observability.md
   - FAQ: faq.md
   - Testing:

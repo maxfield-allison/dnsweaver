@@ -1,8 +1,9 @@
 // Package proxmox provides a Source implementation for extracting hostnames
 // from Proxmox VE workloads (VMs and LXC containers).
 //
-// This source constructs DNS A records mapping each running Proxmox resource
-// to its resolved IP address. Two hostname strategies are supported:
+// This source constructs DNS A records mapping each Proxmox resource the
+// adapter lists (running by default; any status with the state filter set to
+// "all") to its resolved IP address. Two hostname strategies are supported:
 //
 //  1. Domain suffix (recommended): Set a domain via WithDomain("home.example.com").
 //     Each resource is registered as "<vm-name>.<domain>" (e.g., webserver.home.example.com).

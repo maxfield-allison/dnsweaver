@@ -27,6 +27,8 @@ func loadFromFile(path string) (*GlobalConfig, []*ProviderInstanceConfig, *Sourc
 
 	var errs []*ConfigError
 
+	errs = append(errs, fileCfg.healthTimingFileErrors()...)
+
 	// Resolve globals before providers inherit the default TTL.
 	global, globalErrs := mergeGlobalConfig(fileCfg.ToGlobalConfig())
 	errs = append(errs, globalErrs...)

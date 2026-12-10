@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
@@ -72,6 +73,10 @@ type ProviderInstanceConfig struct {
 	// ProviderConfig holds provider-specific settings.
 	// Keys are setting names (e.g., "URL", "TOKEN", "ZONE").
 	ProviderConfig map[string]string
+
+	// SettingFindings lists the provider boolean values that dnsweaver 4.0 will
+	// read differently or refuse. Startup logs one warning for each.
+	SettingFindings []settings.Finding
 }
 
 // ToProviderConfig converts this config to the provider package's config type.
@@ -221,7 +226,7 @@ func applyProviderEnv(cfg *ProviderInstanceConfig) []*ConfigError {
 
 	// ADOPT_EXISTING (optional) overrides the global setting for this instance.
 	if value := getEnv(prefix + "ADOPT_EXISTING"); value != "" {
-		if parsed, ok := parseBoolValue(value); ok {
+		if parsed, err := settings.InstanceAdoptExisting.Read(prefix+"ADOPT_EXISTING", value, false); err == nil {
 			cfg.AdoptExisting = &parsed
 		} else {
 			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING", fmt.Sprintf("invalid boolean %q", value), "Use true or false", prefix+"ADOPT_EXISTING=false"))
@@ -231,7 +236,7 @@ func applyProviderEnv(cfg *ProviderInstanceConfig) []*ConfigError {
 	// Workload labels may only elevate adoption when the operator explicitly
 	// enables that capability for this provider instance.
 	if value := getEnv(prefix + "ADOPT_EXISTING_ALLOW_OVERRIDES"); value != "" {
-		if parsed, ok := parseBoolValue(value); ok {
+		if parsed, err := settings.AdoptExistingAllowOverrides.Read(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", value, false); err == nil {
 			cfg.AdoptExistingAllowOverrides = parsed
 		} else {
 			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", fmt.Sprintf("invalid boolean %q", value), "Use true or false", prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES=false"))
@@ -319,7 +324,37 @@ func validateProviderRequired(cfg *ProviderInstanceConfig) []*ConfigError {
 	if len(cfg.Domains) == 0 && len(cfg.DomainsRegex) == 0 {
 		errs = append(errs, configErrFull(prefix+"DOMAINS", "required but not set", fmt.Sprintf("Provider %q needs at least one domain pattern to match", cfg.Name), prefix+"DOMAINS=*.example.com"))
 	}
+	cfg.SettingFindings = auditProviderBooleans(cfg)
 	return errs
+}
+
+// auditProviderBooleans checks every cataloged per-instance boolean in the
+// merged provider configuration (file and environment) and reports the values
+// that dnsweaver 4.0 will read differently. A setting read only by another
+// provider type is reported when 4.0 would refuse the value, not when it would
+// merely read it differently, because the running provider ignores it.
+func auditProviderBooleans(cfg *ProviderInstanceConfig) []settings.Finding {
+	var findings []settings.Finding
+	prefix := envPrefix(cfg.Name)
+	for _, spec := range settings.All() {
+		if spec.Scope != settings.ScopeInstance {
+			continue
+		}
+		raw, ok := cfg.ProviderConfig[spec.Name]
+		if !ok {
+			continue
+		}
+		variable := spec.EnvName(prefix)
+		if getEnv(variable) == "" {
+			variable = fmt.Sprintf("providers[%s].config.%s", cfg.Name, strings.ToLower(spec.Name))
+		}
+		f := spec.Audit(variable, raw, spec.Default)
+		if f == nil || (!f.Unrecognized && !spec.AppliesToType(cfg.TypeName)) {
+			continue
+		}
+		findings = append(findings, *f)
+	}
+	return findings
 }
 
 // resolveLegacyTLSSkipVerify migrates DNSWEAVER_{NAME}_INSECURE_SKIP_VERIFY

@@ -270,7 +270,7 @@ Both hostnames will be processed (if both sources are enabled).
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_SOURCES=dnsweaver  # Only native labels
       - DNSWEAVER_INSTANCES=internal

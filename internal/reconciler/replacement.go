@@ -57,7 +57,7 @@ func (r *Reconciler) reconcileCrossTypeSet(ctx context.Context, set *desiredReco
 	}
 	// The conflicts are absent from the updated snapshot. Normal exact-member
 	// creation now handles the desired set without recursively replacing it.
-	nextActions, managed := r.reconcileDesiredSetWithState(ctx, set, cache, previous, allowRemovals)
+	nextActions, managed := r.reconcileDesiredSetWithState(ctx, set, cache, previous, true, allowRemovals)
 	actions = append(actions, nextActions...)
 	failed := false
 	for _, action := range nextActions {
@@ -166,7 +166,7 @@ func (r *Reconciler) restoreReplacement(ctx context.Context, cache *recordCache,
 // Recovery precedes normal desired-state work and blocks that backend/name
 // for the entire cycle, including orphan sets for the old record type.
 // Recovery at a held name stays pending without writing.
-func (r *Reconciler) retryReplacements(ctx context.Context, cache *recordCache, result *Result, held map[replacementKey]struct{}) map[replacementKey]bool {
+func (r *Reconciler) retryReplacements(ctx context.Context, cache *recordCache, result *Result, held map[replacementKey]struct{}, complete bool) map[replacementKey]bool {
 	blocked := make(map[replacementKey]bool)
 	r.mu.Lock()
 	pending := make(map[replacementKey]replacementRecovery, len(r.pendingReplacements))
@@ -187,6 +187,10 @@ func (r *Reconciler) retryReplacements(ctx context.Context, cache *recordCache, 
 		}
 		if !cache.providerAvailable(recovery.Instance.Name()) {
 			result.AddAction(memberAction(ActionCreate, StatusFailed, recovery.Instance, recovery.Removed[0], "provider record snapshot unavailable; replacement recovery pending"))
+			continue
+		}
+		if !complete {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, recovery.Instance, recovery.Removed[0], "replacement recovery pending until discovery is complete"))
 			continue
 		}
 		actions, ok := r.restoreReplacement(ctx, cache, recovery)

@@ -26,6 +26,7 @@ import (
 	"github.com/maxfield-allison/dnsweaver/internal/metrics"
 	proxmoxclient "github.com/maxfield-allison/dnsweaver/internal/proxmox"
 	"github.com/maxfield-allison/dnsweaver/internal/reconciler"
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/internal/watcher"
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -41,12 +42,22 @@ var (
 )
 
 func main() {
+	// "dnsweaver config check" is a subcommand with its own flags.
+	if len(os.Args) > 1 && os.Args[1] == "config" {
+		os.Exit(runConfigCommand(os.Args[2:], os.Environ(), os.Stdout, os.Stderr))
+	}
+
 	// Parse command-line flags
 	configPath := flag.String("config", "", "Path to YAML configuration file")
 	showVersion := flag.Bool("version", false, "Show version and exit")
 	validateOnly := flag.Bool("validate", false, "Validate configuration and exit")
 	healthcheckOnly := flag.Bool("healthcheck", false, "Probe the running health endpoint and exit")
 	readycheckOnly := flag.Bool("readycheck", false, "Probe the running readiness endpoint and exit")
+	flag.Usage = func() {
+		// A failed write of the usage text has nowhere to be reported.
+		_, _ = fmt.Fprintf(flag.CommandLine.Output(), "Usage: dnsweaver [flags]\n       dnsweaver config check [flags]\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {
@@ -85,12 +96,13 @@ func main() {
 	config.WarnOnMisspelledEnvPrefixes(slog.Default())
 
 	// Also check DNSWEAVER_VALIDATE_ONLY env var for container-based validation
-	if parseBoolEnv("DNSWEAVER_VALIDATE_ONLY") {
+	validateEnv, validateFindings := validateOnlyFromEnv()
+	if validateEnv {
 		validateOnly = boolPtr(true)
 	}
 
 	if *validateOnly {
-		if err := runValidate(); err != nil {
+		if err := runValidate(validateFindings); err != nil {
 			fmt.Fprintf(os.Stderr, "Configuration validation failed:\n%s\n", err)
 			os.Exit(1)
 		}
@@ -98,15 +110,17 @@ func main() {
 		os.Exit(0)
 	}
 
-	if err := run(); err != nil {
+	if err := run(validateFindings); err != nil {
 		slog.Error("fatal error", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 }
 
 // runValidate loads and validates the configuration, printing a summary.
+// Settings that dnsweaver 4.0 will read differently are listed after it, with
+// the early findings already collected from the process environment.
 // Returns nil if configuration is valid, or an error with details.
-func runValidate() error {
+func runValidate(early []settings.Finding) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -139,10 +153,17 @@ func runValidate() error {
 		}
 	}
 
+	if findings := append(append([]settings.Finding(nil), early...), cfg.SettingFindings()...); len(findings) > 0 {
+		fmt.Println("Warnings (settings dnsweaver 4.0 will read differently):")
+		for i := range findings {
+			fmt.Printf("  - %s\n", findings[i].Message())
+		}
+	}
+
 	return nil
 }
 
-func run() error {
+func run(early []settings.Finding) error {
 	// Load configuration first (fail fast per DECISIONS.md)
 	cfg, err := config.Load()
 	if err != nil {
@@ -182,6 +203,10 @@ func run() error {
 			)
 		}
 	}
+
+	// Tell the operator about every boolean value that dnsweaver 4.0 will read
+	// differently, once per setting, while 3.x still reads them as before.
+	settings.LogFindings(logger, append(append([]settings.Finding(nil), early...), cfg.SettingFindings()...))
 
 	// Create context with cancellation for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
@@ -568,6 +593,8 @@ func run() error {
 	healthServer := health.New(cfg.HealthPort(),
 		health.WithLogger(logger),
 		health.WithAddress(cfg.HealthAddress()),
+		health.WithTimeout(cfg.HealthTimeout()),
+		health.WithCheckInterval(cfg.HealthInterval()),
 	)
 
 	// Register provider health checkers for /ready endpoint

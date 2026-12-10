@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // Global configuration defaults.
@@ -31,6 +33,8 @@ const (
 	DefaultHealthPort           = 8080
 	DefaultHealthAddress        = "127.0.0.1"
 	DefaultHealthAllowNetwork   = false
+	DefaultHealthTimeout        = 5 * time.Second
+	DefaultHealthInterval       = 30 * time.Second
 	DefaultDockerHost           = "unix:///var/run/docker.sock"
 	DefaultDockerMode           = "auto"
 	DefaultDockerConnectTimeout = 30 * time.Second
@@ -69,6 +73,12 @@ type GlobalConfig struct {
 	HealthPort         int           // Port for health/metrics endpoints
 	HealthAddress      string        // IP address for the management listener
 	HealthAllowNetwork bool          // Explicit opt-in for non-loopback management binding
+	HealthTimeout      time.Duration // Per-component timeout for each readiness check
+	HealthInterval     time.Duration // How often readiness checks run in the background
+
+	// healthTimingFileInvalid records that server.timeout or server.interval
+	// in the YAML file was unusable and fell back to its default.
+	healthTimingFileInvalid bool
 
 	// Platform selection
 	Platform string // docker, kubernetes, both
@@ -115,7 +125,7 @@ type GlobalConfig struct {
 	ProxmoxTLSMinVersion string
 
 	// Caddy admin API source settings
-	CaddyAPIURL string // Caddy admin API base URL for the caddy-api source (e.g., http://localhost:2019)
+	CaddyAPIURL string // Caddy admin API base URL or unix:// socket for the caddy-api source (e.g., http://localhost:2019)
 
 	// Incus settings
 	IncusURL          string   // Remote Incus API base URL (e.g., https://incus.example.com:8443)
@@ -147,6 +157,11 @@ type GlobalConfig struct {
 
 	// Multi-instance coordination
 	InstanceID string // Unique identifier for this dnsweaver instance (for shared zone management)
+
+	// SettingFindings lists the boolean values from the environment that
+	// dnsweaver 4.0 will read differently or refuse. Startup logs one warning
+	// for each.
+	SettingFindings []settings.Finding
 }
 
 // normalizePlatform lowercases the platform value and maps recognized aliases
@@ -173,6 +188,24 @@ func loadGlobalConfig() (*GlobalConfig, []*ConfigError) {
 // configurations. Unset variables retain the supplied file values or defaults.
 func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	var errs []*ConfigError
+
+	// readBool resolves a boolean setting from its variable. An unset or empty
+	// variable returns current. Values that dnsweaver 4.0 will read differently
+	// are collected as findings; values the setting rejects are config errors.
+	var findings []settings.Finding
+	readBool := func(spec *settings.Spec, raw string, current bool) bool {
+		if f := spec.Audit(spec.Name, raw, current); f != nil {
+			findings = append(findings, *f)
+		}
+		value, err := boolSetting(spec, spec.Name, raw, current)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		return value
+	}
+	setBool := func(dst *bool, spec *settings.Spec) {
+		*dst = readBool(spec, getEnv(spec.Name), *dst)
+	}
 	for key, dst := range map[string]*string{
 		"DNSWEAVER_LOG_LEVEL":   &cfg.LogLevel,
 		"DNSWEAVER_LOG_FORMAT":  &cfg.LogFormat,
@@ -267,9 +300,7 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 		}
 	}
 
-	if compressStr := getEnv("DNSWEAVER_LOG_COMPRESS"); compressStr != "" {
-		cfg.LogCompress = parseBool(compressStr, cfg.LogCompress)
-	}
+	setBool(&cfg.LogCompress, settings.LogCompress)
 
 	// Validate Docker mode
 	cfg.DockerMode = strings.ToLower(cfg.DockerMode)
@@ -281,24 +312,16 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	}
 
 	// Parse DRY_RUN
-	if dryRunStr := getEnv("DNSWEAVER_DRY_RUN"); dryRunStr != "" {
-		cfg.DryRun = parseBool(dryRunStr, cfg.DryRun)
-	}
+	setBool(&cfg.DryRun, settings.DryRun)
 
 	// Parse CLEANUP_ORPHANS
-	if cleanupStr := getEnv("DNSWEAVER_CLEANUP_ORPHANS"); cleanupStr != "" {
-		cfg.CleanupOrphans = parseBool(cleanupStr, cfg.CleanupOrphans)
-	}
+	setBool(&cfg.CleanupOrphans, settings.CleanupOrphans)
 
 	// Parse CLEANUP_ON_STOP
-	if cleanupOnStopStr := getEnv("DNSWEAVER_CLEANUP_ON_STOP"); cleanupOnStopStr != "" {
-		cfg.CleanupOnStop = parseBool(cleanupOnStopStr, cfg.CleanupOnStop)
-	}
+	setBool(&cfg.CleanupOnStop, settings.CleanupOnStop)
 
 	// Parse OWNERSHIP_TRACKING
-	if ownershipStr := getEnv("DNSWEAVER_OWNERSHIP_TRACKING"); ownershipStr != "" {
-		cfg.OwnershipTracking = parseBool(ownershipStr, cfg.OwnershipTracking)
-	}
+	setBool(&cfg.OwnershipTracking, settings.OwnershipTracking)
 
 	if value := getEnv("DNSWEAVER_OWNERSHIP_STORAGE"); value != "" {
 		cfg.OwnershipStorage = value
@@ -311,9 +334,7 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	}
 
 	// Parse ADOPT_EXISTING
-	if adoptStr := getEnv("DNSWEAVER_ADOPT_EXISTING"); adoptStr != "" {
-		cfg.AdoptExisting = parseBool(adoptStr, cfg.AdoptExisting)
-	}
+	setBool(&cfg.AdoptExisting, settings.AdoptExisting)
 
 	// Parse DEFAULT_TTL
 	if ttlStr := getEnv("DNSWEAVER_DEFAULT_TTL"); ttlStr != "" {
@@ -370,6 +391,7 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 
 	// Parse HEALTH_PORT
 	var healthPortErr *ConfigError
+	var healthTimingErrs []*ConfigError
 	cfg.HealthPort, healthPortErr = healthPortFromEnvironment(cfg.HealthPort)
 	if healthPortErr != nil {
 		errs = append(errs, healthPortErr)
@@ -378,6 +400,12 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.HealthAddress = healthAddress
 	cfg.HealthAllowNetwork = healthAllowNetwork
 	errs = append(errs, healthListenerErrs...)
+	// A bad YAML value already has its own error. Compare the pair only when
+	// the environment supplies both values or the file value was usable.
+	comparePair := !cfg.healthTimingFileInvalid ||
+		(getEnv("DNSWEAVER_HEALTH_TIMEOUT") != "" && getEnv("DNSWEAVER_HEALTH_INTERVAL") != "")
+	cfg.HealthTimeout, cfg.HealthInterval, healthTimingErrs = healthTimingFromEnvironmentChecked(cfg.HealthTimeout, cfg.HealthInterval, comparePair)
+	errs = append(errs, healthTimingErrs...)
 
 	// Parse INSTANCE_ID
 	if instanceID := getEnv("DNSWEAVER_INSTANCE_ID"); instanceID != "" {
@@ -403,18 +431,10 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	}
 
 	// K8s boolean settings with defaults matching kubernetes.DefaultConfig()
-	if v := getEnv("DNSWEAVER_K8S_WATCH_INGRESS"); v != "" {
-		cfg.K8sWatchIngress = parseBool(v, cfg.K8sWatchIngress)
-	}
-	if v := getEnv("DNSWEAVER_K8S_WATCH_INGRESSROUTE"); v != "" {
-		cfg.K8sWatchIngressRoute = parseBool(v, cfg.K8sWatchIngressRoute)
-	}
-	if v := getEnv("DNSWEAVER_K8S_WATCH_HTTPROUTE"); v != "" {
-		cfg.K8sWatchHTTPRoute = parseBool(v, cfg.K8sWatchHTTPRoute)
-	}
-	if v := getEnv("DNSWEAVER_K8S_WATCH_SERVICES"); v != "" {
-		cfg.K8sWatchServices = parseBool(v, cfg.K8sWatchServices)
-	}
+	setBool(&cfg.K8sWatchIngress, settings.K8sWatchIngress)
+	setBool(&cfg.K8sWatchIngressRoute, settings.K8sWatchIngressRoute)
+	setBool(&cfg.K8sWatchHTTPRoute, settings.K8sWatchHTTPRoute)
+	setBool(&cfg.K8sWatchServices, settings.K8sWatchServices)
 
 	// Proxmox VE settings
 	cfg.ProxmoxURL = getEnv("DNSWEAVER_PROXMOX_URL")
@@ -471,18 +491,18 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.ProxmoxTLSServerName = getEnv("DNSWEAVER_PROXMOX_TLS_SERVER_NAME")
 	cfg.ProxmoxTLSMinVersion = getEnv("DNSWEAVER_PROXMOX_TLS_MIN_VERSION")
 
-	skipNew, hasNew := os.LookupEnv("DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY")
-	verifyLegacy, hasLegacy := os.LookupEnv("DNSWEAVER_PROXMOX_VERIFY_TLS")
+	skipNew, hasNew := os.LookupEnv(settings.ProxmoxTLSSkipVerify.Name)
+	verifyLegacy, hasLegacy := os.LookupEnv(settings.ProxmoxVerifyTLS.Name)
 	switch {
 	case hasNew && hasLegacy:
 		slog.Warn("both DNSWEAVER_PROXMOX_VERIFY_TLS (deprecated) and DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY are set; the new TLS_SKIP_VERIFY value wins. Remove VERIFY_TLS — it will be removed in a future major release.")
-		cfg.ProxmoxTLSSkipVerify = parseBool(skipNew, false)
+		cfg.ProxmoxTLSSkipVerify = readBool(settings.ProxmoxTLSSkipVerify, skipNew, false)
 	case hasNew:
-		cfg.ProxmoxTLSSkipVerify = parseBool(skipNew, false)
+		cfg.ProxmoxTLSSkipVerify = readBool(settings.ProxmoxTLSSkipVerify, skipNew, false)
 	case hasLegacy:
 		slog.Warn("DNSWEAVER_PROXMOX_VERIFY_TLS is deprecated; use DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY instead (legacy alias will be removed in a future major release)")
 		// Only an explicit false value disables verification.
-		cfg.ProxmoxTLSSkipVerify = !parseBool(verifyLegacy, true)
+		cfg.ProxmoxTLSSkipVerify = !readBool(settings.ProxmoxVerifyTLS, verifyLegacy, true)
 	}
 
 	// Caddy admin API source settings
@@ -493,7 +513,7 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.IncusSocketPath = getEnv("DNSWEAVER_INCUS_SOCKET_PATH")
 	cfg.IncusProject = getEnv("DNSWEAVER_INCUS_PROJECT")
 	cfg.IncusProjects = splitCommaList(getEnv("DNSWEAVER_INCUS_PROJECTS"))
-	cfg.IncusAllProjects = parseBool(getEnv("DNSWEAVER_INCUS_ALL_PROJECTS"), false)
+	cfg.IncusAllProjects = readBool(settings.IncusAllProjects, getEnv(settings.IncusAllProjects.Name), false)
 	cfg.IncusStateFilter = getEnv("DNSWEAVER_INCUS_STATE_FILTER")
 	cfg.IncusDomainSuffix = getEnv("DNSWEAVER_INCUS_DOMAIN_SUFFIX")
 	cfg.IncusTargetMode = getEnv("DNSWEAVER_INCUS_TARGET_MODE")
@@ -527,14 +547,13 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.IncusTLSServerName = getEnv("DNSWEAVER_INCUS_TLS_SERVER_NAME")
 	cfg.IncusTLSMinVersion = getEnv("DNSWEAVER_INCUS_TLS_MIN_VERSION")
 	cfg.IncusTLSPinSHA256 = getEnv("DNSWEAVER_INCUS_TLS_PIN_SHA256")
-	if v := getEnv("DNSWEAVER_INCUS_TLS_SKIP_VERIFY"); v != "" {
-		cfg.IncusTLSSkipVerify = parseBool(v, false)
-	}
+	setBool(&cfg.IncusTLSSkipVerify, settings.IncusTLSSkipVerify)
 
 	// Incus trust-token enrollment (#134).
 	cfg.IncusTrustToken = getEnv("DNSWEAVER_INCUS_TRUST_TOKEN")
 	cfg.IncusCertStore = getEnv("DNSWEAVER_INCUS_CERT_STORE")
 
+	cfg.SettingFindings = findings
 	return errs
 }
 
@@ -546,9 +565,9 @@ func healthListenerFromEnvironment(fallbackAddress string, fallbackAllowNetwork 
 	if configured := strings.TrimSpace(getEnv("DNSWEAVER_HEALTH_ADDRESS")); configured != "" {
 		address = configured
 	}
-	if configured := getEnv("DNSWEAVER_HEALTH_ALLOW_NETWORK"); configured != "" {
-		parsed, ok := parseBoolValue(configured)
-		if !ok {
+	if configured := getEnv(settings.HealthAllowNetwork.Name); configured != "" {
+		parsed, err := settings.HealthAllowNetwork.Read(settings.HealthAllowNetwork.Name, configured, allowNetwork)
+		if err != nil {
 			errs = append(errs, configErrFull(
 				"DNSWEAVER_HEALTH_ALLOW_NETWORK",
 				fmt.Sprintf("invalid boolean %q", configured),

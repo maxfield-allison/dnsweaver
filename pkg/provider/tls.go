@@ -2,8 +2,8 @@ package provider
 
 import (
 	"fmt"
-	"strings"
 
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
@@ -48,8 +48,8 @@ func extractTLSConfig(cfgMap map[string]string, instance string) (*httputil.TLSC
 	}
 
 	if v, ok := cfgMap[tlsKeySkipVerify]; ok && v != "" {
-		parsed, valid := parseBoolishValue(v)
-		if !valid {
+		parsed, err := settings.TLSSkipVerify.Read(tlsKeySkipVerify, v, false)
+		if err != nil {
 			return nil, fmt.Errorf("TLS_SKIP_VERIFY for instance %q has invalid boolean %q", instance, v)
 		}
 		tls.InsecureSkip = parsed
@@ -67,22 +67,4 @@ func extractTLSConfig(cfgMap map[string]string, instance string) (*httputil.TLSC
 		return nil, nil
 	}
 	return &tls, nil
-}
-
-// parseBoolish accepts the same truthy values as internal/config.parseBool so
-// the registry does not need to import internal packages.
-func parseBoolish(s string) bool {
-	value, _ := parseBoolishValue(s)
-	return value
-}
-
-func parseBoolishValue(s string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "true", "1", "yes", "on":
-		return true, true
-	case "false", "0", "no", "off":
-		return false, true
-	default:
-		return false, false
-	}
 }

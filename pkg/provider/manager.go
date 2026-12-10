@@ -11,6 +11,14 @@ import (
 	"github.com/maxfield-allison/dnsweaver/internal/metrics"
 )
 
+// Startup warning for providers that cannot store ownership TXT records. Such a
+// provider remembers the records it wrote only while the process runs, so a record
+// written before a restart is not cleaned up when its workload goes away.
+const (
+	noOwnershipTXTWarning = "provider does not support TXT records; records left behind across a restart are not cleaned up"
+	noOwnershipTXTDocs    = "https://maxfield-allison.github.io/dnsweaver/configuration/multi-instance/#records-left-behind-by-a-restart"
+)
+
 // ManagerConfig holds configuration for the provider manager.
 type ManagerConfig struct {
 	// InitialRetryInterval is the initial interval between retry attempts for failed providers.
@@ -147,9 +155,10 @@ func (m *Manager) InitializeProvider(cfg ProviderInstanceConfig) error {
 				// Warn if provider cannot store ownership TXT records
 				caps := inst.Provider.Capabilities()
 				if !caps.SupportsOwnershipTXT {
-					m.logger.Warn("provider does not support TXT records; managed mode will use target-based ownership inference",
+					m.logger.Warn(noOwnershipTXTWarning,
 						slog.String("provider", cfg.Name),
 						slog.String("type", cfg.TypeName),
+						slog.String("docs", noOwnershipTXTDocs),
 					)
 				}
 
@@ -319,9 +328,10 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 		if inst, ok := m.registry.Get(cfg.Name); ok {
 			caps := inst.Provider.Capabilities()
 			if !caps.SupportsOwnershipTXT {
-				m.logger.Warn("provider does not support TXT records; managed mode will use target-based ownership inference",
+				m.logger.Warn(noOwnershipTXTWarning,
 					slog.String("provider", cfg.Name),
 					slog.String("type", cfg.TypeName),
+					slog.String("docs", noOwnershipTXTDocs),
 				)
 			}
 		}

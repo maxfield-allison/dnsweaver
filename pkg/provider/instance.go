@@ -255,6 +255,22 @@ func (pi *ProviderInstance) DeleteRecord(ctx context.Context, hostname string) e
 	return err
 }
 
+// CanUpdateInPlace reports whether updating this record type avoids a
+// delete-and-create fallback.
+func (pi *ProviderInstance) CanUpdateInPlace(recordType RecordType) bool {
+	return canUpdateInPlace(pi.Provider, recordType)
+}
+
+func canUpdateInPlace(p Provider, recordType RecordType) bool {
+	if _, ok := p.(Updater); !ok || !p.Capabilities().SupportsNativeUpdate {
+		return false
+	}
+	if typed, ok := p.(interface{ CanUpdateInPlace(RecordType) bool }); ok {
+		return typed.CanUpdateInPlace(recordType)
+	}
+	return true
+}
+
 // UpdateRecord updates an existing DNS record in place if the provider supports
 // native updates. If the provider doesn't implement the Updater interface, this
 // method falls back to delete+create.

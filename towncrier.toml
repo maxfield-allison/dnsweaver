@@ -6,7 +6,20 @@ start_string = "<!-- towncrier release notes start -->\n"
 title_format = "## [{version}] - {project_date}"
 underlines = ["", "", ""]
 wrap = false
+template = "ci/changelog-template.md"
 issue_format = "[#{issue}](https://github.com/maxfield-allison/dnsweaver/issues/{issue})"
+
+# Highlights and Migration notes come first and render as prose (ci/changelog-template.md).
+# scripts/release.py check_release_notes requires them on a minor or major release.
+[[tool.towncrier.type]]
+directory = "highlights"
+name = "Highlights"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "migration"
+name = "Migration notes"
+showcontent = true
 
 [[tool.towncrier.type]]
 directory = "added"

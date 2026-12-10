@@ -59,17 +59,22 @@ func TestExtractTLSConfig_InvalidMinVersionRejected(t *testing.T) {
 	}
 }
 
-func TestParseBoolish(t *testing.T) {
-	truthy := []string{"true", "TRUE", "True", "1", "yes", "YES", "on", "ON"}
-	for _, v := range truthy {
-		if !parseBoolish(v) {
-			t.Errorf("parseBoolish(%q) = false, want true", v)
+func TestExtractTLSConfig_SkipVerifySpellings(t *testing.T) {
+	for _, v := range []string{"true", "TRUE", "True", "1", "yes", "YES", "on", "ON"} {
+		cfg, err := extractTLSConfig(map[string]string{"TLS_SKIP_VERIFY": v}, "test")
+		if err != nil || cfg == nil || !cfg.InsecureSkip {
+			t.Errorf("TLS_SKIP_VERIFY=%q: got (%+v, %v), want InsecureSkip", v, cfg, err)
 		}
 	}
-	falsy := []string{"", "false", "FALSE", "0", "no", "off", "random"}
-	for _, v := range falsy {
-		if parseBoolish(v) {
-			t.Errorf("parseBoolish(%q) = true, want false", v)
+	for _, v := range []string{"false", "FALSE", "0", "no", "off"} {
+		cfg, err := extractTLSConfig(map[string]string{"TLS_SKIP_VERIFY": v}, "test")
+		if err != nil || cfg != nil {
+			t.Errorf("TLS_SKIP_VERIFY=%q: got (%+v, %v), want no TLS config", v, cfg, err)
+		}
+	}
+	for _, v := range []string{"random", "ture"} {
+		if _, err := extractTLSConfig(map[string]string{"TLS_SKIP_VERIFY": v}, "test"); err == nil {
+			t.Errorf("TLS_SKIP_VERIFY=%q: want an error for an unrecognized value", v)
 		}
 	}
 }

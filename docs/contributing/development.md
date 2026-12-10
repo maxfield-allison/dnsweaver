@@ -281,6 +281,22 @@ func TestClient_CreateRecord(t *testing.T) {
 }
 ```
 
+## Adding a Boolean Setting
+
+Every true/false `DNSWEAVER_*` setting is described once, in `internal/settings/catalog.go`: its
+variable name, default, one-line description and how dnsweaver 3.x reads it. To add one:
+
+1. Add a `define(Spec{...})` entry to the catalog.
+2. Read a global setting through `setBool` in `applyGlobalEnv`, which checks the value for a
+   migration warning before parsing it. For a per-provider setting, make sure the loader puts
+   the value in `ProviderConfig` and read it through `spec.Read`.
+   `TestNoBooleanParsingOutsideTheCatalog` catches common hand-written parsers.
+3. Regenerate the reference table with
+   `go test ./internal/settings -run TestDocsTableIsCurrent -update`. Without that step the
+   same test fails because `docs/configuration/boolean-settings.md` is out of date.
+
+`dnsweaver config check` looks up global and per-provider settings in the catalog.
+
 ## Debugging
 
 ### Enable Debug Logging

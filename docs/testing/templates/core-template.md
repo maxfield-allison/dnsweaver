@@ -33,7 +33,7 @@ Standardized test checklist for reconciler and core engine components. These tes
 | # | Test | Description | Priority |
 |---|------|-------------|----------|
 | O1 | Managed mode | Orphan with ownership → deleted | Required |
-| O2 | Authoritative mode | All orphans deleted regardless of ownership | Required |
+| O2 | Authoritative mode | Orphans deleted regardless of ownership; records at names no source declares and dnsweaver never wrote are left alone | Required |
 | O3 | Additive mode | Orphans never deleted | Required |
 | O4 | Circuit breaker | >50% orphan ratio (with count >1) → abort deletion | Required |
 | O5 | No false positives | Active hostnames are never orphaned | Required |

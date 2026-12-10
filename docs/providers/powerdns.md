@@ -41,7 +41,7 @@ variables — see [Environment Variables](../configuration/environment.md).
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       DNSWEAVER_INSTANCES: pdns
       DNSWEAVER_PDNS_TYPE: powerdns

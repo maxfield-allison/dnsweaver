@@ -75,29 +75,36 @@ Points hostnames to another hostname:
 
 ## Capabilities and Limitations
 
-!!! info "No TXT Record Support — Target-Based Ownership Inference"
+!!! info "No TXT Record Support: Ownership Is Not Kept Across Restarts"
     AdGuard Home's DNS Rewrite API does not support TXT records. This means dnsweaver
-    **cannot create ownership TXT records** (`_dnsweaver.*`) for this provider.
+    **cannot create ownership TXT records** (`_dnsweaver.*`) for this provider, and it remembers
+    the rewrites it created or adopted only while it runs.
 
-    Instead, dnsweaver uses **target-based ownership inference** for orphan cleanup in managed mode.
-    When a record's type and target value match the provider instance's configured `RECORD_TYPE` and
-    `TARGET`, dnsweaver infers that it created the record and will delete it during orphan cleanup.
-    Records with different targets are preserved.
+    This provider loses ownership information on restart. If no source declares the name after
+    restart, its old rewrite stays in DNS. If the workload still declares it, authoritative mode
+    remembers the matching rewrite and can delete it when the workload later disappears. In
+    managed mode with ownership tracking enabled, turn on adoption while the workload is still
+    declared if you want dnsweaver to clean it up later.
+
+    To clean up rewrites for workloads that are already gone, delete them in AdGuard Home
+    (Filters, then DNS rewrites). For workloads that are still running, set
+    `DNSWEAVER_ADOPT_EXISTING=true` and restart dnsweaver. In managed mode with ownership tracking
+    enabled, adoption can claim a matching record or replace a conflicting CNAME. An old, unowned
+    A address beside the declared A address stays in DNS. Remove that address by hand. See
+    [Records Left Behind by a Restart](../configuration/multi-instance.md#records-left-behind-by-a-restart).
 
     **How each mode works:**
 
-    - In **managed mode** (default), orphan cleanup uses target-based inference. Records matching
-      your configured type+target are cleaned up; records with different targets (e.g., manually-created
-      rewrites pointing elsewhere) are left untouched.
-    - In **authoritative mode**, dnsweaver deletes any record in scope regardless of ownership.
-      Orphan cleanup works fully, but any manually-created rewrites in matching domains will also be deleted.
+    - In **managed mode** (default), dnsweaver deletes the rewrites that the running process created or
+      adopted when their workloads go away. With ownership tracking enabled, dnsweaver leaves
+      other rewrites untouched until it adopts them.
+    - In **authoritative mode**, dnsweaver deletes records of the same type at a name it manages
+      regardless of ownership, so a manually-created rewrite beside a declared one is removed.
+      dnsweaver reads the full rewrite list. It leaves a rewrite alone if no workload declares its
+      name and dnsweaver has no record of managing it. After a restart, a rewrite for a workload
+      that no longer exists stays until you remove it (see
+      [Operational Modes](../configuration/modes.md#authoritative-mode)).
     - In **additive mode**, dnsweaver only creates records and never deletes. No ownership needed.
-
-    !!! warning "Edge Case"
-        If you manually create a rewrite in AdGuard Home with the **exact same domain, record type,
-        and target** as a dnsweaver-managed record, dnsweaver will treat it as its own and may delete
-        it during orphan cleanup. This scenario is narrow — it requires an exact match on all three fields
-        within dnsweaver's configured domain patterns.
 
 ### Other Provider Differences
 
@@ -110,7 +117,7 @@ Points hostnames to another hostname:
 | TXT records | ❌ | Not supported by rewrite API |
 | Per-record TTL | ❌ | Rewrites use the global DNS cache TTL; the `TTL` config is tracked for consistency but not sent to AdGuard |
 | Native update | ✅ | Records are updated in-place via `PUT /control/rewrite/update` |
-| Ownership tracking | ⚡ | Target-based inference (see above) |
+| Ownership tracking | ⚡ | In memory only, lost on restart (see above) |
 
 !!! note "Duplicate Rewrites"
     AdGuard Home allows creating multiple rewrites with the same domain and answer.
@@ -120,7 +127,7 @@ Points hostnames to another hostname:
 ## Recommended Mode Configuration
 
 ```yaml
-# Default — managed mode with target-based ownership inference
+# Default is managed mode. Ownership is remembered in memory only.
 - DNSWEAVER_ADGUARD_MODE=managed
 
 # Write-only — no deletions, no ownership tracking needed
@@ -139,7 +146,7 @@ See [Operational Modes](../configuration/modes.md) for details on each mode.
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=adguard
       - DNSWEAVER_ADGUARD_TYPE=adguard
@@ -173,9 +180,9 @@ networks:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
-      - DNSWEAVER_ADGUARD_URL=http://192.168.1.100:3000
+      - DNSWEAVER_ADGUARD_URL=http://192.0.2.100:3000
       - DNSWEAVER_ADGUARD_USERNAME=admin
       - DNSWEAVER_ADGUARD_PASSWORD=your-password
 ```
@@ -226,6 +233,6 @@ If you see duplicate rewrites in AdGuard Home:
 
 ### Records Persist After Container Stops
 
-This is expected in `additive` mode. In `managed` mode, records may persist after restart because
-AdGuard Home doesn't support ownership TXT records — dnsweaver can't verify it created them.
-See [Capabilities and Limitations](#capabilities-and-limitations) above.
+This is expected in `additive` mode. In `managed` mode with ownership tracking enabled, dnsweaver
+needs to adopt rewrites from before a restart before it can remove them.
+See [Capabilities and Limitations](#capabilities-and-limitations) above for how to remove them.

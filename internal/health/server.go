@@ -218,26 +218,26 @@ func (s *Server) refreshReadiness(parent context.Context) {
 	}
 	s.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(parent, s.timeout)
-	defer cancel()
-
 	allHealthy := true
 	hasDegraded := false
 
-	// Run health checkers
+	// Each checker gets its own deadline, so a slow component cannot consume
+	// the budget of the ones that run after it.
 	for name, checker := range checkers {
-		if err := checker(ctx); err != nil {
+		start := time.Now()
+		if err := s.runChecker(parent, checker); err != nil {
 			allHealthy = false
 			s.logger.Warn("health check failed",
 				slog.String("component", name),
 				slog.String("error", err.Error()),
+				slog.Duration("elapsed", time.Since(start)),
+				slog.Duration("timeout", s.timeout),
 			)
 		}
 	}
 
-	// Run degraded checkers
 	for name, checker := range degradedCheckers {
-		if degraded, message := checker(ctx); degraded {
+		if degraded, message := s.runDegradedChecker(parent, checker); degraded {
 			hasDegraded = true
 			s.logger.Debug("degraded state detected",
 				slog.String("component", name),
@@ -259,6 +259,21 @@ func (s *Server) refreshReadiness(parent context.Context) {
 	} else {
 		s.readiness.Store(readinessReady)
 	}
+}
+
+// runChecker calls checker with a context that expires after the server's
+// check timeout, measured from this call and independent of any other checker.
+func (s *Server) runChecker(parent context.Context, checker HealthChecker) error {
+	ctx, cancel := context.WithTimeout(parent, s.timeout)
+	defer cancel()
+	return checker(ctx)
+}
+
+// runDegradedChecker is runChecker for degraded-state checkers.
+func (s *Server) runDegradedChecker(parent context.Context, checker DegradedChecker) (bool, string) {
+	ctx, cancel := context.WithTimeout(parent, s.timeout)
+	defer cancel()
+	return checker(ctx)
 }
 
 func (s *Server) runChecks(ctx context.Context) {

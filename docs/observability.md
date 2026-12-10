@@ -35,6 +35,8 @@ curl http://localhost:8080/ready
 
 Returns `200 OK` when ready to process events, `503` otherwise.
 
+Readiness is refreshed in the background every `DNSWEAVER_HEALTH_INTERVAL` (default `30s`), and each provider check gets its own `DNSWEAVER_HEALTH_TIMEOUT` (default `5s`). A failed check logs `health check failed` with the `elapsed` time and the `timeout`; raise the timeout when `elapsed` sits near it on a slow provider.
+
 ### Network access
 
 Remote scraping or an HTTP probe from outside the container requires an explicit non-loopback listener. For example:

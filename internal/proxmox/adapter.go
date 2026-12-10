@@ -2,6 +2,7 @@ package proxmox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,6 +16,10 @@ const (
 	tagLabelValue    = "true"
 
 	stateRunning = "running"
+
+	// StateFilterAll disables state filtering so every guest is listed,
+	// whatever its status.
+	StateFilterAll = "all"
 )
 
 // Metadata/log field keys shared between logging and the toWorkload metadata map.
@@ -82,6 +87,10 @@ type AdapterConfig struct {
 
 	// StateFilter restricts listing to resources in the given state.
 	// Typical values: "running", "stopped". Defaults to "running" if empty.
+	// StateFilterAll ("all", case-insensitive) lists every guest regardless of
+	// status. A guest that is not running resolves its address from static
+	// configuration only (LXC netN ip=, QEMU cloud-init ipconfigN ip=); a
+	// guest without one is skipped.
 	StateFilter string
 
 	// InterfacePreference selects a specific guest interface name to use for IP resolution.
@@ -141,6 +150,7 @@ func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.W
 	}
 
 	var result []workload.Workload
+	var incomplete error
 
 	for _, r := range resources {
 		if !a.matchesFilters(r) {
@@ -148,21 +158,41 @@ func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.W
 		}
 
 		interfacePreference := parseInterfacePreferenceFromTags(r.Tags, a.cfg.InterfacePreference)
+		// Only a running guest has a live address to query. Any other status
+		// resolves from static configuration alone.
+		staticOnly := r.Status != stateRunning
 		ips, err := ResolveIPs(ctx, a.client, r, a.logger, ResolveOptions{
 			InterfacePreference: interfacePreference,
 			AllowedInterfaces:   a.cfg.AllowedInterfaces,
 			WantV6:              a.cfg.IPVersion.wantsV6(),
+			SkipV4:              !a.cfg.IPVersion.wantsV4(),
+			StaticOnly:          staticOnly,
 		})
 		if err != nil {
-			// A successful partial list would turn an unavailable guest into an
-			// orphan. Let reconciliation preserve the last complete snapshot.
-			return nil, fmt.Errorf("resolving IP for proxmox resource %s/%d: %w", r.Node, r.VMID, err)
+			var configErr *vmConfigReadError
+			if !errors.As(err, &configErr) || isPermissionDenied(err) || ctx.Err() != nil {
+				return nil, fmt.Errorf("resolving IP for proxmox resource %s/%d: %w", r.Node, r.VMID, err)
+			}
+			incomplete = errors.Join(incomplete, err)
+			continue
+		}
+
+		if staticOnly && ips.IsEmpty() {
+			a.logger.Debug("proxmox guest is not running and has no static IP in its configuration; it will be skipped",
+				slog.String(metaKeyNode, r.Node),
+				slog.Int(metaKeyVMID, r.VMID),
+				slog.String("name", r.Name),
+				slog.String(metaKeyStatus, r.Status),
+			)
 		}
 
 		w := toWorkload(r, ips, a.cfg.IPVersion)
 		result = append(result, w)
 	}
 
+	if incomplete != nil {
+		return result, fmt.Errorf("%w: %w", workload.ErrIncompleteListing, incomplete)
+	}
 	return result, nil
 }
 
@@ -173,7 +203,12 @@ func (a *WorkloadListerAdapter) Platform() workload.Platform {
 
 // matchesFilters returns true if the given resource passes all configured filters.
 func (a *WorkloadListerAdapter) matchesFilters(r ClusterResource) bool {
-	if a.cfg.StateFilter != "" && r.Status != a.cfg.StateFilter {
+	// A template is a disk image to clone, not a guest. It is always stopped, so
+	// a state filter that admits stopped guests would otherwise publish it.
+	if bool(r.Template) {
+		return false
+	}
+	if !a.matchesState(r) {
 		return false
 	}
 	if a.cfg.NodeFilter != "" && r.Node != a.cfg.NodeFilter {
@@ -183,6 +218,14 @@ func (a *WorkloadListerAdapter) matchesFilters(r ClusterResource) bool {
 		return false
 	}
 	return true
+}
+
+// matchesState reports whether the resource's status passes the state filter.
+func (a *WorkloadListerAdapter) matchesState(r ClusterResource) bool {
+	if a.cfg.StateFilter == "" || strings.EqualFold(a.cfg.StateFilter, StateFilterAll) {
+		return true
+	}
+	return r.Status == a.cfg.StateFilter
 }
 
 // toWorkload converts a ClusterResource and its resolved addresses into a

@@ -45,7 +45,7 @@ services:
   # DNSWEAVER - Main Application Under Test
   # ===========================================================================
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     ports:
       - target: 8080
         published: 8089

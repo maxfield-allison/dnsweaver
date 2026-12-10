@@ -1,13 +1,17 @@
 package health
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -153,6 +157,61 @@ func TestServer_handleReady_Timeout(t *testing.T) {
 
 	if resp.Status != "not_ready" {
 		t.Errorf("expected status 'not_ready', got %q", resp.Status)
+	}
+}
+
+func TestServer_refreshReadiness_SlowCheckerDoesNotStarveOthers(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	s := New(0, WithTimeout(50*time.Millisecond), WithLogger(logger))
+
+	s.RegisterChecker("provider:slow", func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	// Checkers run in map order, so register enough fast ones that the slow
+	// checker almost never runs last; each must still get a live context.
+	var starved atomic.Int32
+	for i := range 10 {
+		s.RegisterChecker("provider:fast-"+strconv.Itoa(i), func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				starved.Add(1)
+				return err
+			}
+			return nil
+		})
+	}
+
+	s.refreshReadiness(t.Context())
+
+	if n := starved.Load(); n != 0 {
+		t.Errorf("%d fast checkers received an expired context", n)
+	}
+	logs := buf.String()
+	if got := strings.Count(logs, "health check failed"); got != 1 {
+		t.Errorf("expected exactly one failure log (the slow checker), got %d:\n%s", got, logs)
+	}
+	if !strings.Contains(logs, "component=provider:slow") {
+		t.Errorf("failure log does not name the slow checker:\n%s", logs)
+	}
+}
+
+func TestServer_refreshReadiness_FailureLogCarriesElapsed(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	s := New(0, WithTimeout(20*time.Millisecond), WithLogger(logger))
+	s.RegisterChecker("provider:slow", func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	s.refreshReadiness(t.Context())
+
+	logs := buf.String()
+	for _, want := range []string{"elapsed=", "timeout=20ms"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("failure log missing %q:\n%s", want, logs)
+		}
 	}
 }
 

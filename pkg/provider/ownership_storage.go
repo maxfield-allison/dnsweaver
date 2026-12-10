@@ -297,6 +297,11 @@ func (p *CompactOwnershipProvider) Delete(ctx context.Context, record Record) er
 	return p.Provider.Delete(ctx, record)
 }
 
+// CanUpdateInPlace reports whether the wrapped provider can update the record type in place.
+func (p *CompactOwnershipProvider) CanUpdateInPlace(recordType RecordType) bool {
+	return canUpdateInPlace(p.Provider, recordType)
+}
+
 // Update preserves provider-specific updates and rejects known foreign claims.
 func (p *CompactOwnershipProvider) Update(ctx context.Context, existing, desired Record) error {
 	if IsOwnershipStateRecord(existing.Hostname) || IsOwnershipStateRecord(desired.Hostname) {

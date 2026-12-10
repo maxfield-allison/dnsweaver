@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // DefaultTTL is the default TTL for Technitium DNS records.
@@ -104,9 +106,12 @@ func LoadConfig(instanceName string) (*Config, error) {
 
 	// Parse optional AutoHTTPSRecords (companion HTTPS record creation)
 	// Default is true for Technitium; only override if explicitly set
-	if autoHTTPS := getEnv(prefix + "AUTO_HTTPS_RECORDS"); autoHTTPS != "" {
-		config.AutoHTTPSRecords = strings.EqualFold(autoHTTPS, "true") || autoHTTPS == "1"
+	autoHTTPSVar := settings.AutoHTTPSRecords.EnvName(prefix)
+	autoHTTPS, err := settings.AutoHTTPSRecords.Read(autoHTTPSVar, getEnv(autoHTTPSVar), config.AutoHTTPSRecords)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
+	config.AutoHTTPSRecords = autoHTTPS
 
 	// Parse optional AutoHTTPSALPN (default: "h2")
 	config.AutoHTTPSALPN = DefaultHTTPSALPN
@@ -194,9 +199,11 @@ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Confi
 
 	// Parse optional AutoHTTPSRecords
 	// Default is true for Technitium; only override if explicitly set
-	if autoHTTPS, ok := configMap["AUTO_HTTPS_RECORDS"]; ok && autoHTTPS != "" {
-		config.AutoHTTPSRecords = strings.EqualFold(autoHTTPS, "true") || autoHTTPS == "1"
+	autoHTTPS, err := settings.AutoHTTPSRecords.Read(settings.AutoHTTPSRecords.Name, configMap[settings.AutoHTTPSRecords.Name], config.AutoHTTPSRecords)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
+	config.AutoHTTPSRecords = autoHTTPS
 
 	// Parse optional AutoHTTPSALPN (default: "h2")
 	config.AutoHTTPSALPN = DefaultHTTPSALPN

@@ -3,10 +3,12 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -242,5 +244,85 @@ func kubernetesDiscoveryLifecycle(ctx context.Context, t *testing.T) discoveryLi
 			w.Stop()
 			start()
 		},
+	}
+}
+
+func TestReconcile_PersistentVMConfigFailureDoesNotStallHealthyGuest(t *testing.T) {
+	ctx := context.Background()
+	var cycle atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var data string
+		switch req.URL.Path {
+		case "/api2/json/cluster/resources":
+			data = `[{"vmid":100,"name":"unreadable","node":"node","type":"qemu","status":"running"},{"vmid":101,"name":"healthy","node":"node","type":"qemu","status":"running"}]`
+		case "/api2/json/nodes/node/qemu/100/agent/network-get-interfaces",
+			"/api2/json/nodes/node/qemu/101/agent/network-get-interfaces":
+			http.Error(w, `{"message":"QEMU guest agent is not running"}`, http.StatusInternalServerError)
+			return
+		case "/api2/json/nodes/node/qemu/100/config":
+			if cycle.Load() != 0 {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			data = `{"ipconfig0":"ip=10.0.0.100/24"}`
+		case "/api2/json/nodes/node/qemu/101/config":
+			data = fmt.Sprintf(`{"ipconfig0":"ip=10.0.0.%d/24"}`, 101+cycle.Load())
+		default:
+			t.Errorf("unexpected Proxmox request: %s", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":%s}`, data)
+	}))
+	t.Cleanup(server.Close)
+	client, err := proxmoxclient.NewClient(proxmoxclient.ClientConfig{
+		BaseURL: server.URL, TokenID: "fixture@pve!dns", TokenSecret: "fixture",
+		TLS: &httputil.TLSConfig{}, Logger: quietLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, backend := discoveryLifecycleReconciler(t, proxmoxclient.NewWorkloadListerAdapter(client, proxmoxclient.AdapterConfig{}, quietLogger()))
+	r.sources = source.NewRegistry(quietLogger())
+	for _, src := range []source.Source{
+		proxmoxsource.New(proxmoxsource.WithDomain("example.com")),
+		dnsweaversource.New(dnsweaversource.WithLogger(quietLogger())),
+		kubernetessource.New(kubernetessource.WithLogger(quietLogger())),
+	} {
+		if err := r.sources.Register(src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	docker := newTestMockWorkloadLister(workload.PlatformDocker)
+	kube := newTestMockWorkloadLister(workload.PlatformKubernetes)
+	r.listers = append(r.listers, docker, kube)
+	for step := int32(0); step < 3; step++ {
+		cycle.Store(step)
+		dockerName := fmt.Sprintf("docker-%d.example.com", step)
+		kubeName := fmt.Sprintf("kube-%d.example.com", step)
+		docker.AddWorkload(dockerName, map[string]string{"dnsweaver.hostname": dockerName})
+		kube.workloads = []workload.Workload{{
+			Name: "ingress", Platform: workload.PlatformKubernetes, Kind: workload.KindIngress, Hostnames: []string{kubeName},
+		}}
+		if _, err := r.Reconcile(ctx); err != nil {
+			t.Fatalf("cycle %d: %v", step, err)
+		}
+		records, err := backend.List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, target := range map[string]string{
+			"unreadable.example.com": "10.0.0.100",
+			"healthy.example.com":    fmt.Sprintf("10.0.0.%d", 101+step),
+			dockerName:               "192.0.2.1",
+			kubeName:                 "192.0.2.1",
+		} {
+			if !slices.ContainsFunc(records, func(record provider.Record) bool {
+				return record.Hostname == name && record.Type == provider.RecordTypeA && record.Target == target
+			}) {
+				t.Errorf("cycle %d: missing %s at %s", step, name, target)
+			}
+		}
 	}
 }

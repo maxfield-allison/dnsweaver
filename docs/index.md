@@ -181,7 +181,7 @@ flowchart LR
     ```yaml
     services:
       dnsweaver:
-        image: maxamill/dnsweaver:latest
+        image: maxamill/dnsweaver:v3
         environment:
           - DNSWEAVER_INSTANCES=internal-dns # (1)!
           - DNSWEAVER_INTERNAL_DNS_TYPE=technitium # (2)!
@@ -217,7 +217,7 @@ flowchart LR
     ```
 
     !!! note "Chart availability"
-        The first planned OCI chart release is v3.6.2. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+        The first planned OCI chart release is v3.7.0. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
 
 === "Kubernetes (Kustomize)"
 

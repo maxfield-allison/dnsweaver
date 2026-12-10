@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 func TestGetEnv(t *testing.T) {
@@ -108,7 +110,9 @@ func TestGetEnvOrFile_NonexistentFile(t *testing.T) {
 	}
 }
 
-func TestParseBool(t *testing.T) {
+// TestGlobalBooleanReading pins the 3.x reading of the global boolean settings:
+// the common spellings, and a value nobody recognizes keeps the default.
+func TestGlobalBooleanReading(t *testing.T) {
 	tests := []struct {
 		input    string
 		defVal   bool
@@ -135,9 +139,12 @@ func TestParseBool(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		got := parseBool(tc.input, tc.defVal)
+		got, err := settings.DryRun.Read("DNSWEAVER_DRY_RUN", tc.input, tc.defVal)
+		if err != nil {
+			t.Errorf("Read(%q, %v) error = %v", tc.input, tc.defVal, err)
+		}
 		if got != tc.expected {
-			t.Errorf("parseBool(%q, %v) = %v, want %v", tc.input, tc.defVal, got, tc.expected)
+			t.Errorf("Read(%q, %v) = %v, want %v", tc.input, tc.defVal, got, tc.expected)
 		}
 	}
 }

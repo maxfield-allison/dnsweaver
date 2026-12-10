@@ -9,6 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [3.7.0] - 2026-12-10
+
+### Highlights
+
+3.7.0 keeps the 3.x behavior for true/false settings. When configuration loads, it warns about values that 4.0.0 will read differently or reject. Run `dnsweaver config check` before upgrading. For `.env` and Compose files, `--write` can replace affected values and save a backup. See the [4.0 upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/).
+
+The Proxmox source can now publish stopped guests from their static configuration. When Proxmox reports that a running VM's guest agent is missing or stopped, dnsweaver can use static cloud-init addresses that cover every requested IP family. The Caddy source accepts a Unix-socket admin endpoint. Readiness checks give each component its own timeout, so one slow provider doesn't fail the others anymore. The examples now use `v3`, which follows stable 3.x releases.
+
+### Migration notes
+
+You don't need to change anything to run 3.7.0. When Proxmox reports that a running VM's guest agent is missing or stopped, dnsweaver can now publish its static cloud-init `ipconfigN` addresses if they cover every IP family you publish.
+
+Before 4.0.0:
+
+- If you run the `latest` image tag, switch to `v3` or an exact version such as `v3.7.0`. `latest` moves to 4.0.0 when it ships, and `v3` stays on 3.x.
+- Run `dnsweaver config check` on 3.7.0. For each finding, set the value to `true` or `false` according to what you want the setting to do.
+- If you use Pi-hole v5 API mode, upgrade Pi-hole to v6 and set `API_VERSION=auto` or `v6`, or switch the instance to file mode.
+
+Pull the exact `v4.0.0-rc.N` tag to test a 4.0.0 candidate. The highest published version can move `rc` in a registry if the tag is absent or the version behind it is older. `latest` and `v3` stay on stable releases.
+
+### Added
+
+- Added `DNSWEAVER_HEALTH_INTERVAL` and `DNSWEAVER_HEALTH_TIMEOUT` (YAML `server.interval` and `server.timeout`) to set how often readiness checks run and how long each component check may take. Defaults stay at 30s and 5s. The `health check failed` log now records how long the check ran.
+- Run `dnsweaver config check` to find true/false settings that 4.0 will read differently or refuse. It checks the process environment and any `.env` or Compose files you name. With `--write`, it backs up each file it changes and rewrites values whose 3.x behavior it can preserve. On Unix, each backup has owner-only permissions. The checker leaves a finding for you when it needs a decision, for example when `DNSWEAVER_DRY_RUN=ture` leaves a YAML setting in effect or Compose may convert a non-string value before passing it to the container. Exit status is `0` when no findings or reviews remain, `1` when a finding or review still needs attention, and `2` for an argument or file error.
+- Set `DNSWEAVER_PROXMOX_STATE_FILTER=all` to include stopped guests in discovery. dnsweaver skips templates and stopped guests without a usable static address. For a stopped guest, dnsweaver reads `ip=` or `ip6=` from LXC `netN` or QEMU cloud-init `ipconfigN`. In `guest-ip` mode, two guests with the same hostname and different addresses publish both addresses. Rename the stopped copy or exclude it with the tag filter to publish only the running guest's address. The default is `running`.
+- The [upgrade guide for 4.0](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/) lists the true/false settings whose meaning changes in 4.0, the typos that become startup errors and the removal of Pi-hole v5 API mode. The guide shows how to check a running container or pod, rewrite named `.env` and Compose files, test a release candidate and pin an image.
+- The `caddy-api` source accepts a Unix-socket admin endpoint in `DNSWEAVER_CADDY_API_URL`, for example `unix:///run/caddy/admin.sock`, so Caddy's admin API can stay off a TCP port.
+
+### Changed
+
+- A running Proxmox VM whose QEMU guest agent is not running or not configured now keeps its DNS record when its cloud-init `ipconfigN` holds a static address for every family `DNSWEAVER_PROXMOX_IP_VERSION` asks for: IPv4 for `ipv4`, IPv6 for `ipv6` and both for `dual`. dnsweaver reads that address from the VM configuration, the same way it does for a stopped guest, and uses it until the agent answers again. In 3.6.1, dnsweaver skipped the VM when its guest agent was unavailable. Orphan cleanup could then remove its DNS record. A static address that covers only some of the wanted families is not used, so a `dual` VM with only an IPv4 `ipconfigN` behaves as before. Any other guest agent failure, such as a permission error or a timeout, still fails the whole listing so the reconciler keeps its previous records. The token needs `VM.Audit` to read the VM configuration, which the documented role already grants.
+- The documentation, the README, the Docker Hub description, the Docker Compose and Swarm examples and the Kustomize base now use the `v3` image tag instead of `latest`. `v3` follows the newest 3.x release and stays on 3.x after 4.0.0 ships, while `latest` moves to 4.0.0. For production, pin an exact version tag such as `v3.7.0` or its digest; the Helm chart already runs the image tagged with its `appVersion`.
+
+### Deprecated
+
+- Four true/false settings will mean something different in v4.0.0, and v4.0.0 will refuse true/false values it does not recognize. When configuration loads successfully, 3.7.0 warns about values that 4.0 will read differently or reject. Errors that prevent configuration loading fail both startup and `--validate`. An invalid effective value for `TLS_SKIP_VERIFY` produces a validation warning and prevents that provider from starting. `TLS_SKIP_VERIFY` takes precedence when present in the merged provider configuration. An empty environment variable leaves the YAML setting in effect. If neither supplies the canonical setting, dnsweaver uses `INSECURE_SKIP_VERIFY`. `dnsweaver config check` can report either case. Behavior is unchanged until v4.0.0. Today `AUTO_HTTPS_RECORDS=yes` or `on` (Technitium) and `USE_TCP=yes` or `on` (RFC 2136) read as false, `SSH_STRICT_HOST_KEY_CHECKING=no`, `off` or `0` (dnsmasq) keep requiring a known-hosts file, and `DNSWEAVER_VALIDATE_ONLY=on` does not validate. v4.0.0 reads each of them as the word says. A mistyped value such as `DNSWEAVER_DRY_RUN=ture` is ignored today and will stop startup in v4.0.0. Run `dnsweaver config check` to find these values in your configuration before you upgrade.
+- Pi-hole v5 API mode is deprecated and will be removed in v4.0.0. Pi-hole v5 is end of life. dnsweaver now logs a warning at startup when a Pi-hole instance uses v5 API mode, whether you set `API_VERSION=v5` or dnsweaver detects a v5 server. Behavior is unchanged until v4.0.0. To move off it, upgrade Pi-hole to v6 and keep `API_VERSION` at `auto` or set it to `v6`, or switch the instance to file mode.
+
+### Fixed
+
+- Readiness checks now give each component its own timeout instead of one shared 5s budget, so with several providers configured one slow provider no longer makes the providers checked after it fail with `context deadline exceeded`.
+- Release builds can publish the Helm chart to `oci://ghcr.io/maxfield-allison/charts/dnsweaver` and upload repository metadata for Artifact Hub.
+- The Operational Modes page, the AdGuard Home page and the website no longer say authoritative mode deletes every record it does not recognize. dnsweaver reconciles names that a source declares or that it has a record of managing. At a managed name, authoritative mode can remove an undeclared non-TXT record of the managed type, including one you added by hand. On providers with shared ownership, dnsweaver keeps the answer while another instance still has a claim on it. Deleting a TXT value requires proof that dnsweaver owns that value. A record at any other name is left alone. The AdGuard Home, Pi-hole and dnsmasq pages no longer describe a target-based ownership inference that dnsweaver does not perform. These providers lose ownership information on restart. If no source declares the name after restart, its old record stays in DNS. If the workload still declares it, authoritative mode remembers the matching record and can delete it when the workload later disappears. In managed mode with ownership tracking enabled, turn on adoption while the workload is still declared if you want dnsweaver to clean it up later. On providers without ownership TXT records, 3.7.0 also remembers records it creates during incomplete discovery, so it can clean them up after discovery completes.
+- The startup warning for providers without ownership TXT records (AdGuard Home, Pi-hole, dnsmasq) no longer says managed mode infers ownership from the configured target, which dnsweaver does not do. It now says that records left behind across a restart are not cleaned up, and links to the "Records Left Behind by a Restart" section of the multi-instance guide, which explains how to remove them.
+- `make build` and the other Makefile build targets now stamp the binary with the requested `VERSION` and a build date. Earlier Makefile builds set the wrong variable, so `--version` reported `dnsweaver dev (built unknown)`. Release images were not affected because the Dockerfile already used the right names.
+
+
 ## [3.6.1] - 2026-12-05
 
 ### Fixed

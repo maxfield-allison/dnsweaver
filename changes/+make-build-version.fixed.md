@@ -1,1 +1,0 @@
-`make build` and the other Makefile build targets now stamp the binary with the requested `VERSION` and a build date. Earlier Makefile builds set the wrong variable, so `--version` reported `dnsweaver dev (built unknown)`. Release images were not affected because the Dockerfile already used the right names.

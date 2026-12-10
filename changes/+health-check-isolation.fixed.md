@@ -1,1 +1,0 @@
-Readiness checks now give each component its own timeout instead of one shared 5s budget, so with several providers configured one slow provider no longer makes the providers checked after it fail with `context deadline exceeded`.

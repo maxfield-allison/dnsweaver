@@ -2,8 +2,8 @@ apiVersion: v2
 name: dnsweaver
 description: Automatic DNS records for containers, VMs and clusters
 type: application
-version: 3.6.1
-appVersion: "v3.6.1"
+version: 3.7.0
+appVersion: "v3.7.0"
 home: https://github.com/maxfield-allison/dnsweaver
 sources:
   - https://github.com/maxfield-allison/dnsweaver
@@ -44,25 +44,58 @@ annotations:
     - name: Changelog
       url: https://github.com/maxfield-allison/dnsweaver/blob/main/CHANGELOG.md
     - name: Release notes
-      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.6.1
+      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
     - name: support
       url: https://github.com/maxfield-allison/dnsweaver/issues
   artifacthub.io/images: |
     - name: dnsweaver
-      image: docker.io/maxamill/dnsweaver:v3.6.1
+      image: docker.io/maxamill/dnsweaver:v3.7.0
       platforms:
         - linux/amd64
         - linux/arm64
     - name: dnsweaver-ghcr
-      image: ghcr.io/maxfield-allison/dnsweaver:v3.6.1
+      image: ghcr.io/maxfield-allison/dnsweaver:v3.7.0
       platforms:
         - linux/amd64
         - linux/arm64
   artifacthub.io/changes: |
-    - kind: security
-      description: The Proxmox source now verifies API certificates by default. Set DNSWEAVER_PROXMOX_TLS_CA_FILE to a PEM bundle for a private CA before upgrading, or set DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY=true to disable verification deliberately.
+    - kind: added
+      description: Run dnsweaver config check to find true/false settings that 4.0 will read differently or refuse, and rewrite .env and Compose files with --write.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.6.1
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
+    - kind: added
+      description: Set DNSWEAVER_PROXMOX_STATE_FILTER=all to include stopped guests in discovery, using their static addresses.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
+    - kind: added
+      description: DNSWEAVER_HEALTH_INTERVAL and DNSWEAVER_HEALTH_TIMEOUT set how often readiness checks run and how long each component check may take.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
+    - kind: added
+      description: The caddy-api source accepts a Unix-socket admin endpoint in DNSWEAVER_CADDY_API_URL.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
+    - kind: changed
+      description: When Proxmox reports that a running VM's guest agent is stopped or missing, dnsweaver uses static cloud-init addresses if its token can read the VM configuration and the addresses cover every requested IP family.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
+    - kind: deprecated
+      description: Four true/false settings will mean something different in v4.0.0, and v4.0.0 will refuse values it does not recognize. 3.7.0 warns about them; behavior is unchanged until v4.0.0.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
+    - kind: deprecated
+      description: Pi-hole v5 API mode is deprecated and will be removed in v4.0.0.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0
     - kind: fixed
-      description: Update the Proxmox VE Debian LXC guide to run commands as root and refresh APT package indexes before installing dependencies.
+      description: Readiness checks give each component its own timeout, so one slow provider no longer fails the others.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.0

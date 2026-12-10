@@ -1,1 +1,0 @@
-Added `DNSWEAVER_HEALTH_INTERVAL` and `DNSWEAVER_HEALTH_TIMEOUT` (YAML `server.interval` and `server.timeout`) to set how often readiness checks run and how long each component check may take. Defaults stay at 30s and 5s. The `health check failed` log now records how long the check ran.

@@ -1,1 +1,0 @@
-The [upgrade guide for 4.0](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/) lists the true/false settings whose meaning changes in 4.0, the typos that become startup errors and the removal of Pi-hole v5 API mode. The guide shows how to check a running container or pod, rewrite named `.env` and Compose files, test a release candidate and pin an image.

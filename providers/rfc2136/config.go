@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 )
 
@@ -145,9 +146,12 @@ func LoadConfig(instanceName string) (*Config, error) {
 	}
 
 	// Parse use_tcp
-	if tcpStr := getEnv(prefix + "USE_TCP"); tcpStr != "" {
-		config.UseTCP = strings.EqualFold(tcpStr, "true") || tcpStr == "1"
+	useTCPVar := settings.UseTCP.EnvName(prefix)
+	useTCP, err := settings.UseTCP.Read(useTCPVar, getEnv(useTCPVar), config.UseTCP)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
+	config.UseTCP = useTCP
 
 	// Parse TTL
 	if ttlStr := getEnv(prefix + "TTL"); ttlStr != "" {
@@ -192,9 +196,11 @@ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Confi
 	}
 
 	// Parse use_tcp
-	if tcpStr, ok := configMap["USE_TCP"]; ok && tcpStr != "" {
-		config.UseTCP = strings.EqualFold(tcpStr, "true") || tcpStr == "1"
+	useTCP, err := settings.UseTCP.Read(settings.UseTCP.Name, configMap[settings.UseTCP.Name], config.UseTCP)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
+	config.UseTCP = useTCP
 
 	// Parse TTL
 	if ttlStr, ok := configMap["TTL"]; ok && ttlStr != "" {

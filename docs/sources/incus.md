@@ -401,7 +401,7 @@ Each Incus instance is mapped to a workload with the following metadata:
 ```yaml
 services:
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
       DNSWEAVER_SOURCES: incus
       DNSWEAVER_INCUS_SOCKET_PATH: /var/lib/incus/unix.socket
@@ -416,7 +416,7 @@ services:
 ```yaml
 services:
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
       DNSWEAVER_SOURCES: incus
       DNSWEAVER_INCUS_URL: https://incus-host.home.example.com:8443

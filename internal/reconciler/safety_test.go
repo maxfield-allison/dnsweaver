@@ -101,7 +101,7 @@ func TestSafetyNoTXTComparerUsesLiveMemory(t *testing.T) {
 			if live {
 				previous = []provider.Record{a, b}
 			}
-			_, managed := r.reconcileDesiredSetWithState(context.Background(), set, newRecordCache(context.Background(), reg, quietLogger()), previous, true)
+			_, managed := r.reconcileDesiredSetWithState(context.Background(), set, newRecordCache(context.Background(), reg, quietLogger()), previous, true, true)
 			if live {
 				if len(m.Updated()) != 2 || len(managed) != 2 {
 					t.Fatalf("updates=%v managed=%v", m.Updated(), managed)
@@ -312,6 +312,14 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 			}
 			m.createFn = nil
 			m.deleteFn = nil
+			incomplete := newTestMockWorkloadLister(workload.PlatformProxmox)
+			incomplete.SetListError(workload.ErrIncompleteListing)
+			r.listers = append(r.listers, incomplete)
+			safetyReconcile(t, r)
+			if got := len(m.GetCreated()) + len(m.GetDeleted()); got != writes || len(r.pendingReplacements) != 1 {
+				t.Fatalf("partial discovery ran pending recovery: writes %d -> %d, pending %d", writes, got, len(r.pendingReplacements))
+			}
+			incomplete.SetListError(nil)
 			result, err = r.Reconcile(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -339,6 +347,69 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 			safetyRecords(t, m, want...)
 		})
 	}
+}
+
+func TestSafetyPartialDiscoveryDefersCNAMEFallbackUpdate(t *testing.T) {
+	old := safetyClaim("CNAME", "old.example.com")
+	next := safetyClaim("CNAME", "new.example.com")
+	src := newTestMockSource("native", *old)
+	r, backend, _ := liveSetHarness(t, setTestCapabilities(false, false), src, []workload.Workload{{ID: "one", Platform: workload.PlatformDocker}})
+	incomplete := newTestMockWorkloadLister(workload.PlatformProxmox)
+	r.listers = append(r.listers, incomplete)
+
+	safetyReconcile(t, r)
+	incomplete.SetListError(workload.ErrIncompleteListing)
+	src.hostnames = []source.Hostname{*next}
+	safetyReconcile(t, r)
+
+	if got := backend.GetDeleted(); len(got) != 0 {
+		t.Errorf("partial discovery deleted records: %+v", got)
+	}
+	safetyRecords(t, backend, provider.Record{
+		Hostname: old.Name, Type: provider.RecordTypeCNAME, Target: old.RecordHints.Target, TTL: 300,
+	})
+
+	incomplete.SetListError(nil)
+	safetyReconcile(t, r)
+	safetyRecords(t, backend, provider.Record{
+		Hostname: next.Name, Type: provider.RecordTypeCNAME, Target: next.RecordHints.Target, TTL: 300,
+	})
+}
+
+func TestSafetyPartialDiscoveryAllowsNativeCNAMEUpdate(t *testing.T) {
+	claim := safetyClaim("CNAME", "new.example.com")
+	old := provider.Record{Hostname: claim.Name, Type: provider.RecordTypeCNAME, Target: "old.example.com", TTL: 300}
+	r, backend, set, cache := setTestHarness(t, provider.ModeManaged, setTestCapabilities(false, true), []provider.Record{old}, claim)
+	native := &stateMockProvider{testMockProvider: backend}
+	set.Instance.Provider = native
+
+	r.reconcileDesiredSetWithState(context.Background(), set, cache, []provider.Record{old}, false, false)
+
+	if len(native.Updated()) != 1 || len(backend.GetDeleted()) != 0 {
+		t.Fatalf("native updates = %v, deletes = %v; want one update and zero deletes", native.Updated(), backend.GetDeleted())
+	}
+}
+
+func TestSafetyPartialDiscoveryTracksNewMembersWithoutOwnershipTXT(t *testing.T) {
+	steady := hintedA("steady.example.com", "192.0.2.10")
+	temporary := hintedA("temporary.example.com", "192.0.2.11")
+	src := newTestMockSource("native", *steady)
+	r, backend, _ := liveSetHarness(t, setTestCapabilities(false, false), src, []workload.Workload{{ID: "one", Platform: workload.PlatformDocker}})
+	incomplete := newTestMockWorkloadLister(workload.PlatformProxmox)
+	r.listers = append(r.listers, incomplete)
+
+	safetyReconcile(t, r)
+	incomplete.SetListError(workload.ErrIncompleteListing)
+	src.hostnames = []source.Hostname{*temporary}
+	safetyReconcile(t, r)
+	oldRecord := provider.Record{Hostname: steady.Name, Type: provider.RecordTypeA, Target: steady.RecordHints.Target, TTL: 300}
+	newRecord := provider.Record{Hostname: temporary.Name, Type: provider.RecordTypeA, Target: temporary.RecordHints.Target, TTL: 300}
+	safetyRecords(t, backend, oldRecord, newRecord)
+
+	incomplete.SetListError(nil)
+	src.hostnames = []source.Hostname{*steady}
+	safetyReconcile(t, r)
+	safetyRecords(t, backend, oldRecord)
 }
 
 func TestSafetyIncompleteAndUnavailableSnapshots(t *testing.T) {

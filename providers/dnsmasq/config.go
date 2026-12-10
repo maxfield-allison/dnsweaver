@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // DefaultTTL is the default TTL for dnsmasq DNS records.
@@ -134,8 +136,14 @@ func LoadConfig(instanceName string) (*Config, error) {
 		SSHKeyFile:        getEnvOrFile(prefix+"SSH_KEY_FILE", prefix+"SSH_KEY_FILE_FILE"),
 		SSHPassword:       getEnvOrFile(prefix+"SSH_PASSWORD", prefix+"SSH_PASSWORD_FILE"),
 		SSHKnownHostsFile: getEnvOrFile(prefix+"SSH_KNOWN_HOSTS_FILE", prefix+"SSH_KNOWN_HOSTS_FILE_FILE"),
-		SSHStrictHostKey:  parseBoolEnvDefault(prefix+"SSH_STRICT_HOST_KEY_CHECKING", DefaultSSHStrictHostKey),
 	}
+
+	strictVar := settings.SSHStrictHostKeyChecking.EnvName(prefix)
+	strictHostKey, err := settings.SSHStrictHostKeyChecking.Read(strictVar, getEnv(strictVar), DefaultSSHStrictHostKey)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
+	}
+	config.SSHStrictHostKey = strictHostKey
 
 	// Parse optional TTL
 	if ttlStr := getEnv(prefix + "TTL"); ttlStr != "" {
@@ -183,8 +191,13 @@ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Confi
 		SSHKeyFile:        configMap["SSH_KEY_FILE"],
 		SSHPassword:       configMap["SSH_PASSWORD"],
 		SSHKnownHostsFile: configMap["SSH_KNOWN_HOSTS_FILE"],
-		SSHStrictHostKey:  parseBoolValueDefault(configMap["SSH_STRICT_HOST_KEY_CHECKING"], DefaultSSHStrictHostKey),
 	}
+
+	strictHostKey, err := settings.SSHStrictHostKeyChecking.Read(settings.SSHStrictHostKeyChecking.Name, configMap[settings.SSHStrictHostKeyChecking.Name], DefaultSSHStrictHostKey)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
+	}
+	config.SSHStrictHostKey = strictHostKey
 
 	// Parse optional TTL
 	if ttlStr, ok := configMap["TTL"]; ok && ttlStr != "" {
@@ -258,24 +271,4 @@ func getEnvOrFile(directKey, fileKey string) string {
 	}
 
 	return os.Getenv(directKey)
-}
-
-// parseBoolEnvDefault reads an environment variable and parses it as a boolean,
-// returning def when the variable is unset or empty.
-func parseBoolEnvDefault(key string, def bool) bool {
-	return parseBoolValueDefault(os.Getenv(key), def)
-}
-
-// parseBoolValueDefault parses a string as a boolean, returning def when the
-// value is unset or empty. Recognizes "true"/"false" (case-insensitive); any
-// other non-empty value falls back to def.
-func parseBoolValueDefault(value string, def bool) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "true":
-		return true
-	case "false":
-		return false
-	default:
-		return def
-	}
 }

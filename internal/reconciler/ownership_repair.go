@@ -37,7 +37,7 @@ func (r *Reconciler) rememberMemberOwnershipRepair(instance *provider.ProviderIn
 }
 
 // Repair at a held name stays pending without writing.
-func (r *Reconciler) retryMemberOwnership(ctx context.Context, cache *recordCache, result *Result, held map[replacementKey]struct{}) map[replacementKey]bool {
+func (r *Reconciler) retryMemberOwnership(ctx context.Context, cache *recordCache, result *Result, held map[replacementKey]struct{}, complete bool) map[replacementKey]bool {
 	blocked := make(map[replacementKey]bool)
 	r.mu.Lock()
 	pending := maps.Clone(r.pendingMemberOwnership)
@@ -59,6 +59,11 @@ func (r *Reconciler) retryMemberOwnership(ctx context.Context, cache *recordCach
 		if !cache.providerAvailable(instance.Name()) {
 			blocked[route] = true
 			result.AddAction(memberAction(ActionCreate, StatusFailed, instance, record, "provider record snapshot unavailable; member ownership repair pending"))
+			continue
+		}
+		if !complete {
+			blocked[route] = true
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, instance, record, "member ownership repair pending until discovery is complete"))
 			continue
 		}
 		records, _ := cache.getExistingRecords(instance.Name(), record.Hostname, record.Type)
@@ -89,7 +94,7 @@ func (r *Reconciler) retryMemberOwnership(ctx context.Context, cache *recordCach
 			_, err = sharing.CanShareOwnership(ctx, records[index], record)
 		}
 		if err == nil {
-			err = r.ensureMemberOwnership(ctx, instance, record, cache)
+			err = r.ensureMemberOwnership(ctx, instance, record, cache, true)
 		}
 		if err != nil {
 			blocked[route] = true

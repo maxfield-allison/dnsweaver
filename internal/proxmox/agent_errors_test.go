@@ -61,6 +61,9 @@ func TestAdapterKeepsOtherGuestsWhenAgentDisabled(t *testing.T) {
 		case "/api2/json/nodes/node/qemu/101/agent/network-get-interfaces":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = fmt.Fprint(w, `{"data":null,"message":"No QEMU guest agent configured\n"}`)
+		case "/api2/json/nodes/node/qemu/101/config":
+			// With its agent absent, the VM is asked for a static ipconfig and has none.
+			_, _ = fmt.Fprint(w, `{"data":{"name":"no-agent"}}`)
 		case "/api2/json/nodes/node/lxc/102/config":
 			_, _ = fmt.Fprint(w, `{"data":{"net0":"name=eth0,ip=10.0.0.5/24"}}`)
 		case "/api2/json/nodes/node/qemu/103/agent/network-get-interfaces":

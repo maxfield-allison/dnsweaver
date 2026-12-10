@@ -50,8 +50,11 @@ Enable any combination with `DNSWEAVER_SOURCES`.
 
 ## Tags
 
-- `latest` — latest stable release
-- `vX.Y.Z` — specific release (recommended for production)
+- `vX.Y.Z` pins an exact release. Use this tag or its digest in production.
+- `vX.Y` follows the newest stable patch in a minor line such as `v3.7`.
+- `vX` follows the newest stable release in a major line such as `v3`.
+- `latest` follows the newest stable release across major versions.
+- `rc` can point to a beta, release candidate or stable release. Pull the exact `vX.Y.Z-rc.N` tag to test a particular candidate.
 
 Multi-arch images are published for `linux/amd64` and `linux/arm64`.
 
@@ -62,7 +65,7 @@ Also available on GitHub Container Registry: `ghcr.io/maxfield-allison/dnsweaver
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     restart: unless-stopped
     environment:
       - DNSWEAVER_INSTANCES=internal-dns

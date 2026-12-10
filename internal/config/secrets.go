@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // getEnv retrieves an environment variable value.
@@ -35,28 +37,23 @@ func getEnvWithFileFallback(prefix, key string) (string, bool, error) {
 	return readEnvOrFile(prefix+key, prefix+key+"_FILE")
 }
 
-// parseBool parses a boolean string, returning defaultValue on parse failure.
-// Accepts: true/false, 1/0, yes/no, on/off (case-insensitive).
-func parseBool(s string, defaultValue bool) bool {
-	if value, ok := parseBoolValue(s); ok {
-		return value
+// boolSetting resolves the boolean setting described by spec from the value of
+// the variable called variable. An empty value keeps current; the catalog says
+// how an unrecognized value is read, and a ConfigError is returned only for the
+// settings whose reading rejects it. Every boolean read goes through here or
+// through spec.Read directly, so the catalog stays the one place that knows
+// each setting's spellings.
+func boolSetting(spec *settings.Spec, variable, value string, current bool) (bool, *ConfigError) {
+	parsed, err := spec.Read(variable, value, current)
+	if err != nil {
+		return current, configErrFull(
+			variable,
+			fmt.Sprintf("invalid boolean %q", value),
+			"Use one of: true, false, 1, 0, yes, no, on, off",
+			variable+"=false",
+		)
 	}
-	return defaultValue
-}
-
-// parseBoolValue parses the accepted boolean spellings and reports whether
-// the input was valid. Callers for new safety-sensitive settings use the ok
-// result to fail fast instead of silently falling back.
-func parseBoolValue(s string) (bool, bool) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "true", "1", "yes", "on":
-		return true, true
-	case "false", "0", "no", "off":
-		return false, true
-	default:
-		return false, false
-	}
+	return parsed, nil
 }
 
 // splitCommaList splits a comma-separated string into a trimmed, non-empty

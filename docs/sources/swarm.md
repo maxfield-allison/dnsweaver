@@ -78,7 +78,7 @@ version: "3.8"
 
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=internal
       - DNSWEAVER_INTERNAL_TYPE=technitium
@@ -174,12 +174,12 @@ services:
       - "traefik.http.routers.myapp.entrypoints=webA,webB"
 
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=lan,vpn
-      # LAN instance answers only routers bound to webA -> 10.0.0.10
+      # LAN instance answers only routers bound to webA -> 192.0.2.10
       - DNSWEAVER_LAN_TYPE=technitium
-      - DNSWEAVER_LAN_TARGET=10.0.0.10
+      - DNSWEAVER_LAN_TARGET=192.0.2.10
       - DNSWEAVER_LAN_DOMAINS=*.example.com
       - DNSWEAVER_LAN_ENTRYPOINTS=webA
       # VPN instance answers only routers bound to webB -> 10.99.0.10

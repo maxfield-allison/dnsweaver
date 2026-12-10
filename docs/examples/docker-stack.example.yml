@@ -24,7 +24,7 @@ version: "3.8"
 
 services:
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
       # Point to the config file
       DNSWEAVER_CONFIG: "/config/config.yml"

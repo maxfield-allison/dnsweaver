@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // Default configuration values.
@@ -207,9 +209,12 @@ func LoadConfig(prefix string) (*Config, error) {
 	}
 
 	// Parse use_tcp
-	if tcpStr := getEnv(prefix + "USE_TCP"); tcpStr != "" {
-		config.UseTCP = strings.EqualFold(tcpStr, "true") || tcpStr == "1"
+	useTCPVar := settings.UseTCP.EnvName(prefix)
+	useTCP, err := settings.UseTCP.Read(useTCPVar, getEnv(useTCPVar), config.UseTCP)
+	if err != nil {
+		return nil, err
 	}
+	config.UseTCP = useTCP
 
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -243,9 +248,11 @@ func LoadConfigFromMap(configMap map[string]string) (*Config, error) {
 	}
 
 	// Parse use_tcp
-	if tcpStr, ok := configMap["USE_TCP"]; ok && tcpStr != "" {
-		config.UseTCP = strings.EqualFold(tcpStr, "true") || tcpStr == "1"
+	useTCP, err := settings.UseTCP.Read(settings.UseTCP.Name, configMap[settings.UseTCP.Name], config.UseTCP)
+	if err != nil {
+		return nil, err
 	}
+	config.UseTCP = useTCP
 
 	if err := config.Validate(); err != nil {
 		return nil, err

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
@@ -127,9 +128,11 @@ func NewFromMap(name string, config map[string]string) (*Provider, error) {
 	}
 
 	// Parse PROXIED if provided
-	if proxiedStr, ok := config["PROXIED"]; ok && proxiedStr != "" {
-		cfg.Proxied = parseBool(proxiedStr)
+	proxied, err := settings.Proxied.Read(settings.Proxied.Name, config[settings.Proxied.Name], cfg.Proxied)
+	if err != nil {
+		return nil, fmt.Errorf("configuration for %s: %w", name, err)
 	}
+	cfg.Proxied = proxied
 
 	return New(name, cfg)
 }

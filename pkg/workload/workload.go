@@ -33,7 +33,10 @@
 //	}
 package workload
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // Platform identifies the workload's origin platform.
 type Platform string
@@ -240,11 +243,17 @@ func (w Workload) IsKubernetes() bool {
 	return w.Platform == PlatformKubernetes
 }
 
+// ErrIncompleteListing marks a listing with usable workloads but missing
+// information. Callers can apply the returned workloads but cannot infer
+// removals from this listing.
+var ErrIncompleteListing = errors.New("workload listing incomplete")
+
 // Lister is the interface for listing workloads from a platform.
 // Each platform (Docker, Kubernetes, static) implements this interface.
 // The reconciler aggregates workloads from all registered listers.
 type Lister interface {
-	// ListWorkloads returns all workloads from this platform.
+	// ListWorkloads returns all workloads from this platform. An error wrapping
+	// ErrIncompleteListing permits using the returned workloads as a partial list.
 	ListWorkloads(ctx context.Context) ([]Workload, error)
 
 	// Platform returns the platform this lister covers.

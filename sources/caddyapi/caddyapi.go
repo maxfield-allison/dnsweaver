@@ -6,6 +6,9 @@
 // "handle" blocks). Because Caddy adapts Caddyfiles to the same JSON model,
 // this works for Caddyfile and JSON configurations alike.
 //
+// The admin endpoint is either a TCP base URL such as http://localhost:2019 or
+// a Unix socket such as unix:///run/caddy/admin.sock.
+//
 // Unlike the label-based "caddy" source, this source does not read workloads:
 // Extract is a no-op and all hostnames come from Discover.
 package caddyapi
@@ -18,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -31,6 +35,18 @@ const sourceName = "caddy-api"
 
 // requestTimeout bounds a single GET against the Caddy admin API.
 const requestTimeout = 10 * time.Second
+
+// socketDialTimeout bounds connecting to the admin socket.
+const socketDialTimeout = 5 * time.Second
+
+// unixScheme is the URL scheme of a Unix-socket admin endpoint.
+const unixScheme = "unix"
+
+// socketHost is the Host header sent on socket requests. A Unix socket has no
+// host name of its own, and Caddy does not apply its admin host check to one
+// (verified against caddy:2 with "origins localhost" set and a foreign Host),
+// so the value is a placeholder that matches Caddy's loopback default.
+const socketHost = "localhost"
 
 // CaddyAPI implements source.Source by reading the Caddy admin API.
 type CaddyAPI struct {
@@ -49,21 +65,25 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// New creates a Caddy admin API source for the given base URL
-// (e.g. "http://localhost:2019").
+// New creates a Caddy admin API source for the given endpoint: a base URL
+// (e.g. "http://localhost:2019") or a Unix socket
+// (e.g. "unix:///run/caddy/admin.sock").
 func New(rawURL string, opts ...Option) (*CaddyAPI, error) {
 	base, err := ParseURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
 
-	c := &CaddyAPI{
-		configURL: base.String() + "/config/",
-		logger:    slog.Default(),
-	}
+	c := &CaddyAPI{logger: slog.Default()}
 	for _, opt := range opts {
 		opt(c)
 	}
+	if base.Scheme == unixScheme {
+		c.configURL = "http://" + socketHost + "/config/"
+		c.http = newSocketClient(base.Path)
+		return c, nil
+	}
+	c.configURL = base.String() + "/config/"
 	c.http = httputil.NewClient(&httputil.ClientConfig{
 		Timeout: requestTimeout,
 		Logger:  c.logger,
@@ -71,18 +91,56 @@ func New(rawURL string, opts ...Option) (*CaddyAPI, error) {
 	return c, nil
 }
 
-// ParseURL validates a Caddy admin API base URL.
+// newSocketClient returns an HTTP client that sends every request to the Unix
+// socket at path, whatever the request URL names.
 //
-// Only http and https URLs with a host are accepted. Any path, query,
+// The transport is not cloned from http.DefaultTransport: its proxy and
+// HTTP/2 settings do not apply to a local socket, and a proxy environment
+// variable must not capture a request that never leaves the host.
+func newSocketClient(path string) *http.Client {
+	dialer := &net.Dialer{Timeout: socketDialTimeout}
+	return &http.Client{
+		Timeout: requestTimeout,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "unix", path)
+			},
+			MaxIdleConns:    1,
+			IdleConnTimeout: 30 * time.Second,
+		},
+	}
+}
+
+// ParseURL validates a Caddy admin API endpoint.
+//
+// Two forms are accepted. An http or https URL needs a host; any path, query,
 // fragment, or userinfo is rejected because the source always requests
-// "/config/" itself.
+// "/config/" itself. A Unix socket is written unix:///absolute/path, or in
+// Caddy's own admin address form unix//absolute/path, optionally followed by
+// Caddy's "|0660" mode suffix, which is ignored; the returned URL has scheme
+// "unix" and the socket path in Path.
 func ParseURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	// Caddy writes a socket address as "unix//path", without the colon.
+	if strings.HasPrefix(trimmed, unixScheme+"//") {
+		trimmed = unixScheme + ":/" + strings.TrimPrefix(trimmed, unixScheme)
+	}
+	if strings.HasPrefix(trimmed, unixScheme+":") {
+		var err error
+		if trimmed, err = stripSocketMode(raw, trimmed); err != nil {
+			return nil, err
+		}
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("invalid caddy admin URL %q: %w", raw, err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: scheme must be http or https", raw)
+	switch u.Scheme {
+	case unixScheme:
+		return parseSocketURL(raw, u)
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("invalid caddy admin URL %q: scheme must be http, https or unix", raw)
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("invalid caddy admin URL %q: missing host", raw)
@@ -91,6 +149,40 @@ func ParseURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid caddy admin URL %q: must be a bare base URL such as http://localhost:2019", raw)
 	}
 	u.Path = ""
+	return u, nil
+}
+
+// socketModePattern matches the octal file mode Caddy accepts after a socket
+// address, as in "unix//run/caddy/admin.sock|0660".
+var socketModePattern = regexp.MustCompile(`^[0-7]{3,4}$`)
+
+// stripSocketMode removes the "|mode" suffix Caddy allows on a unix admin
+// address, so the value can be copied from Caddy's own configuration. The mode
+// only matters to the process that creates the socket; dnsweaver connects to
+// an existing one. A suffix that is not a single octal mode is rejected rather
+// than read as part of the path.
+func stripSocketMode(raw, addr string) (string, error) {
+	i := strings.LastIndex(addr, "|")
+	if i < 0 {
+		return addr, nil
+	}
+	if !socketModePattern.MatchString(addr[i+1:]) || strings.Contains(addr[:i], "|") {
+		return "", fmt.Errorf("invalid caddy admin URL %q: a socket mode suffix must be octal, as in unix//run/caddy/admin.sock|0660", raw)
+	}
+	return addr[:i], nil
+}
+
+// parseSocketURL validates a unix:// admin endpoint already split by url.Parse.
+func parseSocketURL(raw string, u *url.URL) (*url.URL, error) {
+	if u.Host != "" {
+		return nil, fmt.Errorf("invalid caddy admin URL %q: a socket path must be absolute, as in unix:///run/caddy/admin.sock", raw)
+	}
+	if u.Path == "" || strings.HasSuffix(u.Path, "/") {
+		return nil, fmt.Errorf("invalid caddy admin URL %q: missing socket path", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("invalid caddy admin URL %q: a socket URL takes only a path such as unix:///run/caddy/admin.sock", raw)
+	}
 	return u, nil
 }
 
@@ -167,6 +259,7 @@ func (c *CaddyAPI) fetchConfig(ctx context.Context) (*caddyConfig, error) {
 		return nil, fmt.Errorf("building caddy admin request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", httputil.DefaultUserAgent)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

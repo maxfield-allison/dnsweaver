@@ -10,7 +10,7 @@ import (
 )
 
 func (r *Reconciler) reconcileDesiredSet(ctx context.Context, set *desiredRecordSet, cache *recordCache, previous []provider.Record) []Action {
-	actions, _ := r.reconcileDesiredSetWithState(ctx, set, cache, previous, true)
+	actions, _ := r.reconcileDesiredSetWithState(ctx, set, cache, previous, true, true)
 	return actions
 }
 
@@ -18,7 +18,7 @@ func (r *Reconciler) reconcileDesiredSet(ctx context.Context, set *desiredRecord
 // still prove it manages. That state is the fallback for providers that
 // cannot persist ownership TXT records; it must describe successful writes
 // and adopted records, not merely whatever appeared in desired state.
-func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desiredRecordSet, cache *recordCache, previous []provider.Record, allowRemovals bool) ([]Action, []provider.Record) {
+func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desiredRecordSet, cache *recordCache, previous []provider.Record, complete, allowRemovals bool) ([]Action, []provider.Record) {
 	instance := set.Instance
 	managed := append([]provider.Record(nil), previous...)
 	if !instance.Provider.Capabilities().SupportsRecordType(set.Key.RecordType) {
@@ -90,7 +90,7 @@ func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desi
 	// trying to create a second member first. Ambiguity was rejected above.
 	if set.Key.RecordType == provider.RecordTypeCNAME {
 		if len(set.Members) == 1 && len(sameType) == 1 && !provider.SameRecordMember(sameType[0], set.Members[0].Record) {
-			return r.updateSingleValueMember(ctx, set, sameType[0], cache, previous, actions, managed, hasLegacyOwnership)
+			return r.updateSingleValueMember(ctx, set, sameType[0], cache, previous, actions, managed, hasLegacyOwnership, complete)
 		}
 	}
 
@@ -118,7 +118,7 @@ func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desi
 			} else {
 				managed = rememberRecordMember(managed, record)
 				cache.addRecord(instance.Name(), record)
-				if err := r.ensureMemberOwnership(ctx, instance, record, cache); err != nil {
+				if err := r.ensureMemberOwnership(ctx, instance, record, cache, complete); err != nil {
 					r.rememberMemberOwnershipRepair(instance, record)
 					action.Status = StatusFailed
 					action.Error = fmt.Sprintf("creating member ownership: %v", err)
@@ -172,6 +172,10 @@ func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desi
 				legacyUpgradeComplete = false
 				continue
 			}
+			if !complete && !instance.CanUpdateInPlace(record.Type) {
+				actions = append(actions, memberAction(ActionSkip, StatusSkipped, instance, record, errUpdatePendingDiscovery))
+				continue
+			}
 
 			action := memberAction(ActionUpdate, StatusSuccess, instance, record, "")
 			if !r.isDryRun() {
@@ -180,7 +184,7 @@ func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desi
 					action.Error = err.Error()
 					legacyUpgradeComplete = false
 					desiredWritesSucceeded = false
-				} else if err := r.ensureMemberOwnership(ctx, instance, record, cache); err != nil {
+				} else if err := r.ensureMemberOwnership(ctx, instance, record, cache, complete); err != nil {
 					r.rememberMemberOwnershipRepair(instance, record)
 					action.Status = StatusFailed
 					action.Error = fmt.Sprintf("creating member ownership: %v", err)
@@ -202,7 +206,7 @@ func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desi
 
 		action := memberAction(ActionSkip, StatusSkipped, instance, record, errRecordAlreadyExists)
 		if mayManage && !r.isDryRun() {
-			if err := r.ensureMemberOwnership(ctx, instance, record, cache); err != nil {
+			if err := r.ensureMemberOwnership(ctx, instance, record, cache, complete); err != nil {
 				action.Status = StatusFailed
 				action.Error = fmt.Sprintf("creating member ownership: %v", err)
 				desiredWritesSucceeded = false
@@ -234,7 +238,7 @@ func (r *Reconciler) reconcileDesiredSetWithState(ctx context.Context, set *desi
 		actions = append(actions, r.cleanupAbsentMemberClaims(ctx, set, cache)...)
 	}
 
-	if legacyUpgradeComplete && !r.isDryRun() {
+	if complete && legacyUpgradeComplete && !r.isDryRun() {
 		legacy, found := cache.legacyOwnershipRecord(instance.Name(), set.Key.Hostname, instance.InstanceID)
 		if found {
 			if err := instance.DeleteMember(ctx, legacy); err != nil {
@@ -381,13 +385,13 @@ func (r *Reconciler) deleteSetMember(ctx context.Context, instance *provider.Pro
 	return action, true
 }
 
-func (r *Reconciler) ensureMemberOwnership(ctx context.Context, instance *provider.ProviderInstance, record provider.Record, cache *recordCache) error {
+func (r *Reconciler) ensureMemberOwnership(ctx context.Context, instance *provider.ProviderInstance, record provider.Record, cache *recordCache, complete bool) error {
 	if !r.config.OwnershipTracking || !instance.Provider.Capabilities().SupportsOwnershipTXT {
 		return nil
 	}
 	desired := provider.MemberOwnershipRecord(record.Hostname, instance.TTL, instance.InstanceID, record, record.Metadata)
 	existing, found := cache.memberOwnershipRecord(instance.Name(), record, instance.InstanceID)
-	if found && existing.Target == desired.Target {
+	if found && (!complete || existing.Target == desired.Target) {
 		return nil
 	}
 	if err := instance.CreateMemberOwnershipRecord(ctx, record, record.Metadata); err != nil {
@@ -423,6 +427,8 @@ func setAllowsAdoption(r *Reconciler, set *desiredRecordSet) bool {
 	return false
 }
 
+const errUpdatePendingDiscovery = "update that can delete a record deferred until discovery is complete"
+
 func (r *Reconciler) updateSingleValueMember(
 	ctx context.Context,
 	set *desiredRecordSet,
@@ -431,7 +437,7 @@ func (r *Reconciler) updateSingleValueMember(
 	previous []provider.Record,
 	actions []Action,
 	managed []provider.Record,
-	hasLegacyOwnership bool,
+	hasLegacyOwnership, complete bool,
 ) ([]Action, []provider.Record) {
 	instance := set.Instance
 	desiredMember := set.Members[0]
@@ -445,6 +451,13 @@ func (r *Reconciler) updateSingleValueMember(
 	if !mayManage || (instance.Mode == provider.ModeAdditive && !instance.Provider.Capabilities().SupportsNativeUpdate) {
 		return append(actions, memberAction(ActionSkip, StatusSkipped, instance, desired, errRecordAlreadyExists)), managed
 	}
+	_, hasNewMarker := cache.memberOwnershipRecord(instance.Name(), desired, instance.InstanceID)
+	writesNewMarker := r.config.OwnershipTracking && instance.Provider.Capabilities().SupportsOwnershipTXT && !hasNewMarker
+	if !complete && (!instance.CanUpdateInPlace(desired.Type) || hasMemberOwnership || hasLegacyOwnership || writesNewMarker) {
+		// Even a native update can require removing the old ownership
+		// marker or rolling back a marker staged for the new target.
+		return append(actions, memberAction(ActionSkip, StatusSkipped, instance, desired, errUpdatePendingDiscovery)), managed
+	}
 
 	action := memberAction(ActionUpdate, StatusSuccess, instance, desired, "")
 	if r.isDryRun() {
@@ -453,16 +466,14 @@ func (r *Reconciler) updateSingleValueMember(
 
 	var newMarker provider.Record
 	markerCreated := false
-	if r.config.OwnershipTracking && instance.Provider.Capabilities().SupportsOwnershipTXT {
-		if _, exists := cache.memberOwnershipRecord(instance.Name(), desired, instance.InstanceID); !exists {
-			newMarker = provider.MemberOwnershipRecord(desired.Hostname, instance.TTL, instance.InstanceID, desired, desired.Metadata)
-			if err := instance.CreateMemberOwnershipRecord(ctx, desired, desired.Metadata); err != nil {
-				action.Status = StatusFailed
-				action.Error = fmt.Sprintf("creating replacement ownership marker: %v", err)
-				return append(actions, action), managed
-			}
-			markerCreated = true
+	if writesNewMarker {
+		newMarker = provider.MemberOwnershipRecord(desired.Hostname, instance.TTL, instance.InstanceID, desired, desired.Metadata)
+		if err := instance.CreateMemberOwnershipRecord(ctx, desired, desired.Metadata); err != nil {
+			action.Status = StatusFailed
+			action.Error = fmt.Sprintf("creating replacement ownership marker: %v", err)
+			return append(actions, action), managed
 		}
+		markerCreated = true
 	}
 
 	if err := instance.UpdateRecord(ctx, existing, desired); err != nil {

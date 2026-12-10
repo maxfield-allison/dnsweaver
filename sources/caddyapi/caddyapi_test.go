@@ -220,12 +220,17 @@ func TestParseURL(t *testing.T) {
 	invalid := []string{
 		"",
 		"localhost:2019",
-		"unix:///run/caddy/admin.sock",
 		"ftp://localhost:2019",
 		"http://",
 		"http://localhost:2019/config/",
 		"http://localhost:2019?x=1",
 		"http://user:pass@localhost:2019",
+		"unix://run/caddy/admin.sock",
+		"unix:///",
+		"unix:///run/caddy/",
+		"unix:///run/caddy/admin.sock?x=1",
+		"unix:///run/caddy/admin.sock#frag",
+		"unix:",
 	}
 	for _, in := range invalid {
 		if _, err := ParseURL(in); err == nil {

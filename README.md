@@ -18,6 +18,8 @@ dnsweaver reads hostnames from seven sources and writes records to twelve DNS pr
 
 [How dnsweaver works](https://workshop.probablyfine.dev/dnsweaver.html)
 
+> **Upgrading to 4.0?** Before upgrading to 4.0.0, run `dnsweaver config check` on 3.7.0 to find affected true/false values in your environment, `.env` files and Compose files. If you use a dnsweaver YAML file, run `dnsweaver --config PATH --validate` with the same file and environment as the service. Check the startup log for any Pi-hole instance using v5 API mode. See the [upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/).
+
 ## Why dnsweaver?
 
 Think of dnsweaver as **external-dns for the homelab**. Where most tools solve a slice of the problem, dnsweaver covers the parts self-hosters actually run into:
@@ -86,18 +88,20 @@ The same changes reject invalid TLS settings and unreadable credential files ins
 
 ```bash
 # Docker Hub
-docker pull maxamill/dnsweaver:latest
+docker pull maxamill/dnsweaver:v3
 
 # GitHub Container Registry
-docker pull ghcr.io/maxfield-allison/dnsweaver:latest
+docker pull ghcr.io/maxfield-allison/dnsweaver:v3
 ```
+
+**Pinning.** `v3` follows the newest stable 3.x release and stays on 3.x after 4.0 ships. `latest` moves to 4.0 when it is released. For production, pin an exact version tag such as `v3.7.0`, or its digest, and update on purpose. To test a particular release candidate, pull its exact tag. See [Pin the version](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/#pin-the-version).
 
 ### Basic Example
 
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     restart: unless-stopped
     environment:
       - DNSWEAVER_INSTANCES=internal-dns
@@ -108,6 +112,8 @@ services:
       - DNSWEAVER_INTERNAL_DNS_RECORD_TYPE=A
       - DNSWEAVER_INTERNAL_DNS_TARGET=192.0.2.100
       - DNSWEAVER_INTERNAL_DNS_DOMAINS=*.home.example.com
+      # Uncomment the next line to preview DNS changes on the first run.
+      # - DNSWEAVER_DRY_RUN=true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     secrets:
@@ -200,7 +206,7 @@ The Proxmox and Incus sources use the same keys under `DNSWEAVER_PROXMOX_TLS_*` 
 Deploy dnsweaver to watch Kubernetes resources for DNS management:
 
 ```bash
-# Using Kustomize
+# Using Kustomize (add ?ref=v3.7.0 to the URL to pin the manifests)
 kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
 
 # Using Helm

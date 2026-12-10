@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"strings"
 )
 
@@ -42,6 +43,23 @@ type ResolveOptions struct {
 	// WantV6 enables IPv6 resolution. When false the resolver skips the extra
 	// work and the LXC interfaces fallback is only consulted for a missing V4.
 	WantV6 bool
+
+	// SkipV4 reports that IPv4 is not wanted (IP_VERSION=ipv6). The resolver
+	// still reads an IPv4 address when it finds one; this only tells the
+	// static fallback for a running VM that an IPv6 address alone is a
+	// complete answer.
+	SkipV4 bool
+
+	// StaticOnly restricts resolution to addresses written in the guest
+	// configuration (LXC netN "ip=", QEMU cloud-init ipconfigN "ip="). It is
+	// for guests that are not running, which have no live address to query.
+	StaticOnly bool
+}
+
+// coversWantedFamilies reports whether resolved holds an address for every
+// family the options ask for: IPv4 unless SkipV4, and IPv6 when WantV6.
+func (o ResolveOptions) coversWantedFamilies(resolved ResolvedIPs) bool {
+	return (o.SkipV4 || resolved.V4 != "") && (!o.WantV6 || resolved.V6 != "")
 }
 
 // ResolveIP returns the primary IPv4 address for a Proxmox resource.
@@ -72,13 +90,20 @@ func ResolveIPWithInterfacePreferences(ctx context.Context, client *Client, reso
 // any family the config could not supply — which is how DHCP containers get
 // resolved at all. For QEMU VMs it queries the qemu-guest-agent.
 //
-// A VM with no running guest agent yields empty addresses and a nil error,
-// since that is a common and unremarkable homelab condition.
+// A running VM whose guest agent is absent falls back to the static cloud-init
+// ipconfigN address, when its config holds an address for every family the
+// options ask for. Any other guest-agent failure is returned as an error. With
+// no complete static answer, a VM whose guest agent is absent yields empty
+// addresses and a nil error, since that is a common and unremarkable homelab
+// condition.
 func ResolveIPs(ctx context.Context, client *Client, resource ClusterResource, logger *slog.Logger, opts ResolveOptions) (ResolvedIPs, error) {
 	switch resource.Type {
 	case resourceTypeLXC:
 		return resolveLXCIPs(ctx, client, resource, opts)
 	case resourceTypeQEMU:
+		if opts.StaticOnly {
+			return resolveVMStaticIPs(ctx, client, resource, opts)
+		}
 		return resolveVMIPs(ctx, client, resource, logger, opts)
 	default:
 		return ResolvedIPs{}, fmt.Errorf("proxmox: unsupported resource type %q", resource.Type)
@@ -94,7 +119,7 @@ func resolveLXCIPs(ctx context.Context, client *Client, resource ClusterResource
 	}
 
 	resolved := resolveLXCFromConfig(cfg, opts)
-	if !needsLiveLookup(resolved, opts) {
+	if opts.StaticOnly || !needsLiveLookup(resolved, opts) {
 		return resolved, nil
 	}
 
@@ -216,20 +241,110 @@ func addressesOf(iface LXCInterface) []string {
 	return out
 }
 
+// vmConfigReadError distinguishes an unreadable VM config from other guest
+// lookup failures. The adapter can omit this VM without treating it as gone.
+type vmConfigReadError struct{ error }
+
+func (e *vmConfigReadError) Unwrap() error { return e.error }
+
+// resolveVMStaticIPs resolves a VM's addresses from its cloud-init ipconfigN
+// entries alone. It is used for VMs that are not running, where the guest
+// agent cannot answer. A failed config fetch is an error, not an absence, so
+// the caller can keep the last complete snapshot rather than delete records.
+func resolveVMStaticIPs(ctx context.Context, client *Client, resource ClusterResource, opts ResolveOptions) (ResolvedIPs, error) {
+	cfg, err := client.GetVMConfig(ctx, resource.Node, resource.VMID)
+	if err != nil {
+		return ResolvedIPs{}, &vmConfigReadError{fmt.Errorf("fetching config for VM %d on %s: %w", resource.VMID, resource.Node, err)}
+	}
+	return resolveVMFromConfig(cfg, opts), nil
+}
+
+// resolveVMFromConfig extracts statically configured addresses from every
+// ipconfigN entry in index order. ipconfigN carries no interface name, so the
+// interface preference and allow-list do not apply. "dhcp" and "auto" yield
+// nothing, and the address family not selected by opts.WantV6 is ignored.
+func resolveVMFromConfig(cfg *VMConfig, opts ResolveOptions) ResolvedIPs {
+	var out ResolvedIPs
+	for _, key := range cfg.SortedIPConfigKeys() {
+		_, v4, v6 := parseLXCNetEntry(cfg.IPConfigs[key])
+		if out.V4 == "" && !isNonRoutableIP(v4) {
+			out.V4 = v4
+		}
+		if opts.WantV6 && out.V6 == "" && !isNonRoutableIP(v6) {
+			out.V6 = v6
+		}
+	}
+	return out
+}
+
+// resolveVMAgentFailure handles a running VM whose guest agent could not
+// answer. Only an absent agent (ErrAgentNotRunning) may fall back to the static
+// ipconfigN address, through the same resolveVMStaticIPs path a stopped VM uses,
+// and only when that address covers every family the options ask for: a partial
+// answer would turn a missing family into a deleted record.
+//
+// Every other agent failure, such as a permission error, a timeout or a server
+// fault, is returned so the caller keeps its last complete snapshot rather than
+// mistaking an unavailable guest for an absent one. When the static address is
+// missing or incomplete, an absent agent yields no address and no error, as it
+// did before the fallback existed. A config read the token is not permitted to
+// make (HTTP 403) is treated the same way, because tokens that predate this
+// fallback may lack the privilege to read it. Any other config read failure, such
+// as a timeout or a 5xx answer, is returned: the VM may hold a static address
+// that the outage hides, and an empty answer would let orphan cleanup delete its
+// record.
+func resolveVMAgentFailure(ctx context.Context, client *Client, resource ClusterResource, logger *slog.Logger, opts ResolveOptions, agentErr error) (ResolvedIPs, error) {
+	var notRunning *ErrAgentNotRunning
+	if !errors.As(agentErr, &notRunning) {
+		return ResolvedIPs{}, fmt.Errorf("querying guest agent for VM %d on %s: %w", resource.VMID, resource.Node, agentErr)
+	}
+
+	static, cfgErr := resolveVMStaticIPs(ctx, client, resource, opts)
+	switch {
+	case cfgErr != nil && !isPermissionDenied(cfgErr):
+		return ResolvedIPs{}, cfgErr
+	case cfgErr != nil:
+		logger.Debug("static ipconfig fallback unavailable",
+			slog.String("node", resource.Node),
+			slog.Int("vmid", resource.VMID),
+			slog.String("name", resource.Name),
+			slog.String("error", cfgErr.Error()),
+		)
+	case opts.coversWantedFamilies(static):
+		logger.Debug("qemu-guest-agent not running; using the static ipconfig address",
+			slog.String("node", resource.Node),
+			slog.Int("vmid", resource.VMID),
+			slog.String("name", resource.Name),
+		)
+		return static, nil
+	case !static.IsEmpty():
+		logger.Debug("static ipconfig does not cover every wanted address family; not using it",
+			slog.String("node", resource.Node),
+			slog.Int("vmid", resource.VMID),
+			slog.String("name", resource.Name),
+		)
+	}
+
+	logger.Warn("qemu-guest-agent not running; skipping IP resolution",
+		slog.String("node", resource.Node),
+		slog.Int("vmid", resource.VMID),
+		slog.String("name", resource.Name),
+	)
+	return ResolvedIPs{}, nil
+}
+
+// isPermissionDenied reports whether err is a Proxmox API answer of 403
+// Forbidden: a standing refusal, not an outage.
+func isPermissionDenied(err error) bool {
+	var apiErr *apiError
+	return errors.As(err, &apiErr) && apiErr.status == http.StatusForbidden
+}
+
 // resolveVMIPs queries the qemu-guest-agent for the VM's network interfaces.
 func resolveVMIPs(ctx context.Context, client *Client, resource ClusterResource, logger *slog.Logger, opts ResolveOptions) (ResolvedIPs, error) {
 	ifaces, err := client.GetVMAgentNetworks(ctx, resource.Node, resource.VMID)
 	if err != nil {
-		var agentErr *ErrAgentNotRunning
-		if errors.As(err, &agentErr) {
-			logger.Warn("qemu-guest-agent not running; skipping IP resolution",
-				slog.String("node", resource.Node),
-				slog.Int("vmid", resource.VMID),
-				slog.String("name", resource.Name),
-			)
-			return ResolvedIPs{}, nil
-		}
-		return ResolvedIPs{}, fmt.Errorf("querying guest agent for VM %d on %s: %w", resource.VMID, resource.Node, err)
+		return resolveVMAgentFailure(ctx, client, resource, logger, opts, err)
 	}
 
 	names := make([]string, 0, len(ifaces))
@@ -330,6 +445,10 @@ func interfaceOrder(names []string, opts ResolveOptions) []int {
 //
 // "dhcp", "auto", "manual", and empty values yield no address, since those
 // mean the real address only exists inside the running container.
+//
+// QEMU cloud-init ipconfigN values ("ip=192.0.2.50/24,gw=...,ip6=auto") use the
+// same ip and ip6 keys, so resolveVMFromConfig reuses this parser; their name is
+// always empty.
 func parseLXCNetEntry(entry string) (name, v4, v6 string) {
 	for _, part := range strings.Split(entry, ",") {
 		key, value, found := strings.Cut(part, "=")

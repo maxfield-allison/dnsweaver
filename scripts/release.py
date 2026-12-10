@@ -18,7 +18,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,8 +28,18 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "release"
 ARCHES = ("amd64", "arm64")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-STABLE_VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
-VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")
+# A release tag is vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N. Any other suffix is not a
+# release identity: it neither qualifies nor publishes.
+VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(beta|rc)\.([1-9][0-9]*))?\Z")
+IMAGE_VERSION = re.compile(
+    r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
+)
+OCI_VERSION = "org.opencontainers.image.version"
+# Releases from this version on must open their changelog entry with the sections
+# that check_release_notes requires.
+NOTES_FROM = (3, 7, 0)
 MISSING_MANIFEST = ("manifest unknown", "MANIFEST_UNKNOWN", "name unknown")
 # The only skopeo replies read as "this version is absent": one line, optionally in
 # skopeo's log wrapper, naming the reference and ending in a complete missing-resource
@@ -103,14 +113,55 @@ class Registry:
     def resolve(self, ref):
         return digest(self.raw(ref))
 
-    def optional_resolve(self, ref: str) -> str | None:
+    def optional_resolve(self, ref: str, *, strict: bool = False) -> str | None:
         """Return no digest only for an explicitly missing registry manifest."""
         result = run("skopeo", "inspect", "--raw", "docker://" + ref, check=False)
         if result.returncode == 0:
             return digest(result.stdout.encode())
-        if any(marker in result.stderr for marker in MISSING_MANIFEST):
+        missing = registry_reports_missing(result.stderr) if strict else any(
+            marker in result.stderr for marker in MISSING_MANIFEST)
+        if missing:
             return None
         raise RuntimeError("cannot establish whether alias exists")
+
+    def image_version(self, ref: str) -> str:
+        """Read version metadata from an immutable image reference."""
+        manifest = self.pinned_manifest(ref)
+        annotated = manifest.get("annotations", {}).get(OCI_VERSION)
+        if annotated is not None:
+            return annotated
+        if "manifests" not in manifest:
+            return self.config_version(ref, manifest)
+        repository = ref.split("@", 1)[0]
+        versions = []
+        for descriptor in manifest["manifests"]:
+            if descriptor.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest":
+                continue
+            child_ref = repository + "@" + descriptor["digest"]
+            versions.append(self.config_version(child_ref, self.pinned_manifest(child_ref)))
+        if not versions or any(image_version_key(v) != image_version_key(versions[0]) for v in versions):
+            raise ValueError("image index has no consistent version across its image manifests")
+        return versions[0]
+
+    def pinned_manifest(self, ref: str) -> dict[str, Any]:
+        """Verify the returned manifest matches the digest in the reference."""
+        expected = ref.rsplit("@", 1)[-1]
+        if not DIGEST.fullmatch(expected):
+            raise ValueError("invalid image manifest digest")
+        raw = self.raw(ref)
+        if digest(raw) != expected:
+            raise ValueError("image manifest does not match its digest")
+        return json.loads(raw)
+
+    def config_version(self, ref: str, manifest: dict[str, Any]) -> str:
+        """Read a manifest annotation or its digest-bound image config label."""
+        annotated = manifest.get("annotations", {}).get(OCI_VERSION)
+        if annotated is not None:
+            return annotated
+        raw = self.config(ref)
+        if digest(raw) != manifest["config"]["digest"]:
+            raise ValueError("image config does not match its digest")
+        return json.loads(raw)["config"]["Labels"][OCI_VERSION]
 
     def copy(self, source, destination):
         run("skopeo", "copy", "--all", "--preserve-digests", "docker://" + source, "docker://" + destination)
@@ -416,6 +467,9 @@ def assemble():
     sha, version = source_identity()
     if os.environ.get("CI_COMMIT_TAG"):
         check_release_chart(version)
+        # Refuse a minor or major release without Highlights here, before any image is
+        # promoted, rather than at the manual publication job.
+        check_release_notes(version, changelog_entry(version, (ROOT / "CHANGELOG.md").read_text()))
     records = qualification(OUT, sha, version)
     refs = [r["image"] for r in records]
     tag = f"{env('CI_REGISTRY_IMAGE')}:candidate-{sha}-{env('CI_PIPELINE_ID')}"
@@ -501,6 +555,30 @@ def chart_annotations(text: str) -> dict[str, str]:
     return values
 
 
+CHART_IMAGE_LINE = re.compile(r"^[ \t]*(?:-[ \t]+)?image:(.*)$", re.M)
+# One image reference, plain or quoted, then an optional YAML comment, which
+# starts at a `#` that follows whitespace.
+CHART_IMAGE_VALUE = re.compile(r"""[ \t]*(?:"([^"\s]+)"|'([^'\s]+)'|([^\s"'#]\S*))(?:[ \t]+#.*)?""")
+
+
+def chart_images(block: str) -> list[str]:
+    """List the image references in the artifacthub.io/images annotation.
+
+    A trailing YAML comment is not part of the reference. A line that names an
+    `image:` key this reader cannot parse is an error: skipping it would let a
+    stale image through the release check unseen.
+    """
+    images = []
+    for line in CHART_IMAGE_LINE.finditer(block):
+        value = CHART_IMAGE_VALUE.fullmatch(line[1])
+        if value is None:
+            raise ValueError(f"Chart.yaml artifacthub.io/images has an image line this check cannot read: {line[0].strip()!r}")
+        images.append(next(group for group in value.groups() if group))
+    if len(re.findall(r"\bimage:", block)) != len(images):
+        raise ValueError("Chart.yaml artifacthub.io/images names an image in a form this check cannot read; write each as `image: <reference>` on its own line")
+    return images
+
+
 def check_chart(version: str, text: str) -> None:
     """Fail unless Chart.yaml and its Artifact Hub annotations describe this tag.
 
@@ -518,7 +596,7 @@ def check_chart(version: str, text: str) -> None:
     prerelease = "true" if "-" in version else "false"
     if annotations.get("artifacthub.io/prerelease") != prerelease:
         raise ValueError(f"Chart.yaml artifacthub.io/prerelease must be {prerelease}")
-    images = re.findall(r"^\s*(?:-\s+)?image:\s*(\S+)\s*$", annotations.get("artifacthub.io/images", ""), re.M)
+    images = chart_images(annotations.get("artifacthub.io/images", ""))
     if not images or any(not image.endswith(":" + version) for image in images):
         raise ValueError(f"Chart.yaml artifacthub.io/images must list only {version} images")
     changes = annotations.get("artifacthub.io/changes", "")
@@ -758,16 +836,23 @@ class GitHub:
         if release["draft"]:
             raise RuntimeError("release is still draft")
 
-    def published_stable_versions(self) -> list[str]:
-        """Enumerate published stable releases, stopping rather than truncating."""
+    def published_versions(self) -> list["PublishedVersion"]:
+        """Enumerate published versions, stopping rather than truncating.
+
+        Every supported, non-draft tag is returned, whatever GitHub's prerelease flag
+        says, so the `rc` comparison sees the whole history. The flag travels with the
+        tag for the stable streams to read.
+        """
         versions = []
         for page in range(1, 101):
             batch = self.request(f"/releases?per_page=100&page={page}")
             if not isinstance(batch, list):
                 raise TypeError("invalid GitHub releases response")
             for release in batch:
-                if not release["draft"] and not release["prerelease"] and STABLE_VERSION.fullmatch(release["tag_name"]):
-                    versions.append(release["tag_name"])
+                tag = release["tag_name"]
+                # Skip drafts and tags that are not release identities.
+                if not release["draft"] and VERSION.fullmatch(tag):
+                    versions.append(PublishedVersion(tag, bool(release["prerelease"])))
             if len(batch) < 100:
                 return versions
         raise ValueError("GitHub release enumeration exceeded 100 pages")
@@ -781,28 +866,91 @@ class GitHub:
             raise RuntimeError("GitHub latest release did not update")
 
 
-def release_aliases(version: str, published: list[str]) -> list[str]:
-    """Select channels whose newest published stable version is this candidate."""
-    match = STABLE_VERSION.fullmatch(version)
+class PublishedVersion(NamedTuple):
+    """A published release tag and whether GitHub flags the release as a prerelease."""
+
+    tag: str
+    prerelease: bool
+
+
+def version_key(tag: str) -> tuple[int, int, int, int, int]:
+    """Order release tags by SemVer precedence: beta.N < rc.N < the stable version."""
+    match = VERSION.fullmatch(tag)
     if match is None:
-        if not VERSION.fullmatch(version) or "-" not in version:
-            raise ValueError("release tag must be a semantic version")
-        return []
-    candidate = tuple(map(int, match.groups()))
-    versions = [candidate]
-    for tag in published:
-        stable = STABLE_VERSION.fullmatch(tag)
-        if stable is None:
-            raise ValueError("published stable version is invalid")
-        versions.append(tuple(map(int, stable.groups())))
-    major, minor, _ = candidate
+        raise ValueError("release tag must be a semantic version")
+    major, minor, patch, stage, number = match.groups()
+    rank = {"beta": 0, "rc": 1, None: 2}[stage]
+    return int(major), int(minor), int(patch), rank, int(number or 0)
+
+
+def image_version_key(version: str) -> tuple[int, int, int, bool, tuple[tuple[int, int | str], ...]]:
+    """Compare OCI version strings by SemVer precedence, ignoring build metadata."""
+    match = IMAGE_VERSION.fullmatch(version) if isinstance(version, str) else None
+    if match is None:
+        raise ValueError("image version metadata is missing or invalid")
+    major, minor, patch, prerelease = match.groups()
+    identifiers: list[tuple[int, int | str]] = []
+    for part in prerelease.split(".") if prerelease else ():
+        if part.isdecimal():
+            if len(part) > 1 and part.startswith("0"):
+                raise ValueError("image version metadata has an invalid numeric prerelease identifier")
+            identifiers.append((0, int(part)))
+        else:
+            identifiers.append((1, part))
+    return int(major), int(minor), int(patch), prerelease is None, tuple(identifiers)
+
+
+def rc_alias_digest(registry: Registry, repository: str, candidate: str) -> tuple[bool, str | None]:
+    """Decide whether rc can advance and return the digest used for rollback."""
+    ref = repository + ":rc"
+    try:
+        previous = registry.optional_resolve(ref, strict=True)
+        if previous is None:
+            return True, None
+        current = registry.image_version(repository + "@" + previous)
+        advances = image_version_key(candidate) > image_version_key(current)
+    except (AttributeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"cannot establish the current version behind {ref}; rc promotion refused") from exc
+    if not advances:
+        print(f"Keeping {ref} at {current}; {candidate} does not advance it.")
+    return advances, previous
+
+
+def release_aliases(version: str, published: list[PublishedVersion | str]) -> list[str]:
+    """Select the moving aliases for which this candidate is the newest published version.
+
+    `vX.Y`, `vX` and `latest` follow stable versions only, so a prerelease never moves
+    them. `rc` follows the newest version of any kind, so it also moves for a stable
+    release that is the newest, and never for an older line's patch.
+
+    The `rc` comparison counts every published tag, even a stable-shaped one that GitHub
+    flags as a prerelease. The registry version also gates each actual `rc` move.
+    The flag only keeps the tag out of the stable streams. A bare tag string counts
+    as unflagged.
+    """
+    candidate = version_key(version)
+    keys = [candidate]
+    stable = [candidate] if candidate[3] == 2 else []
+    for item in published:
+        tag, flagged = (item.tag, item.prerelease) if isinstance(item, PublishedVersion) else (item, False)
+        try:
+            key = version_key(tag)
+        except ValueError as exc:
+            raise ValueError("published version is invalid") from exc
+        keys.append(key)
+        if key[3] == 2 and not flagged:
+            stable.append(key)
     aliases = []
-    if candidate == max(v for v in versions if v[:2] == candidate[:2]):
-        aliases.append(f"v{major}.{minor}")
-    if candidate == max(v for v in versions if v[0] == major):
-        aliases.append(f"v{major}")
-    if candidate == max(versions):
-        aliases.append("latest")
+    if "-" not in version:
+        major, minor = candidate[:2]
+        if candidate == max(key for key in stable if key[:2] == candidate[:2]):
+            aliases.append(f"v{major}.{minor}")
+        if candidate == max(key for key in stable if key[0] == major):
+            aliases.append(f"v{major}")
+        if candidate == max(stable):
+            aliases.append("latest")
+    if candidate == max(keys):
+        aliases.append("rc")
     return aliases
 
 
@@ -817,12 +965,16 @@ def promote(plan, registries, github, registry, notes, assets, journal):
         existing = registry.optional_resolve(repository + ":" + plan["version"])
         if existing is not None and existing != plan["digest"]:
             raise ValueError("immutable destination tag already has different content")
-    stable = "-" not in plan["version"]
-    aliases = release_aliases(plan["version"], github.published_stable_versions() if stable else [])
+    aliases = release_aliases(plan["version"], github.published_versions())
     previous = {}
     for repository in registries:
         for alias in aliases:
             ref = repository + ":" + alias
+            if alias == "rc":
+                advances, current = rc_alias_digest(registry, repository, plan["version"])
+                if advances:
+                    previous[ref] = current
+                continue
             # Existing latest is still required: first-ever bootstrap remains
             # an explicit operator action outside ordinary promotion.
             previous[ref] = registry.resolve(ref) if alias == "latest" else registry.optional_resolve(ref)
@@ -875,6 +1027,44 @@ def promote(plan, registries, github, registry, notes, assets, journal):
     write_json(journal, {**state, "phase": "complete"})
 
 
+def changelog_entry(version: str, changelog: str) -> str:
+    """Return the body of the `## [X.Y.Z]` changelog entry for a release tag."""
+    match = re.search(r"^## \[" + re.escape(version[1:]) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
+    if not match or not match[1].strip():
+        raise ValueError("release has no versioned changelog entry")
+    return match[1]
+
+
+def check_release_notes(version: str, entry: str) -> None:
+    """Fail unless a minor or major release's changelog entry opens as the format requires.
+
+    From NOTES_FROM on, a release whose patch number is 0 (every minor and major, and
+    each of their release candidates) opens with a non-empty `### Highlights` section.
+    A major also needs a non-empty `### Migration notes` section straight after it;
+    on a minor it is optional, but when present it must not be empty. Patch releases
+    are exempt. The generated sections (`### Added` and the rest) follow both.
+    """
+    key = version_key(version)
+    if key[:3] < NOTES_FROM or key[2] != 0:
+        return
+    sections = re.split(r"^### +(.*?) *$", entry, flags=re.M)
+    # re.split returns [preamble, title, body, title, body, ...].
+    if sections[0].strip():
+        raise ValueError(f"{version} changelog entry has text before its first section")
+    titles = sections[1::2]
+    bodies = {title: body.strip() for title, body in zip(titles, sections[2::2])}
+    if not titles or titles[0] != "Highlights" or not bodies["Highlights"]:
+        raise ValueError(f"{version} changelog entry must open with a non-empty Highlights section")
+    major = key[1] == 0
+    if "Migration notes" in titles:
+        if titles[1] != "Migration notes":
+            raise ValueError(f"{version} changelog entry must place Migration notes straight after Highlights")
+        if not bodies["Migration notes"]:
+            raise ValueError(f"{version} changelog entry has an empty Migration notes section")
+    elif major:
+        raise ValueError(f"{version} is a major release and its changelog entry needs a Migration notes section")
+
+
 def publish():
     if env("RELEASE_PUBLISH") != "yes":
         raise ValueError("publication requires RELEASE_PUBLISH=yes")
@@ -890,12 +1080,10 @@ def publish():
     evidence = release_assets(records)
     if (OUT / "SHA256SUMS").read_text() != checksums(evidence):
         raise ValueError("release checksums differ from qualification")
-    changelog = (ROOT / "CHANGELOG.md").read_text()
-    match = re.search(r"^## \[" + re.escape(version[1:]) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.M | re.S)
-    if not match or not match[1].strip():
-        raise ValueError("release has no versioned changelog entry")
+    entry = changelog_entry(version, (ROOT / "CHANGELOG.md").read_text())
+    check_release_notes(version, entry)
     repositories = ["ghcr.io/" + env("GITHUB_REPO"), "docker.io/" + env("DOCKERHUB_USERNAME") + "/dnsweaver"]
-    notes = match[1].strip() + "\n\n## Container images\n\n" + "\n".join(f"- `{r}:{version}`" for r in repositories)
+    notes = entry.strip() + "\n\n## Container images\n\n" + "\n".join(f"- `{r}:{version}`" for r in repositories)
     notes += "\n\nImage index: `" + plan["digest"] + "`. Qualification evidence and SBOMs are attached.\n"
     notes += "\n## Standalone Linux\n\n"
     notes += "\n".join(f"- `{record['native_archive']['file']}`" for record in records)

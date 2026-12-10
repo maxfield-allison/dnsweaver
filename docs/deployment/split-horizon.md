@@ -153,7 +153,7 @@ Full Docker Compose with split-horizon:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_LOG_LEVEL=info
       - DNSWEAVER_INSTANCES=internal,external

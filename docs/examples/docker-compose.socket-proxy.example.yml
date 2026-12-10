@@ -50,7 +50,7 @@ services:
   # dnsweaver — talks to the proxy over TCP, runs unprivileged (uid 1000).
   # -------------------------------------------------------------------------
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     restart: unless-stopped
     depends_on:
       - socket-proxy

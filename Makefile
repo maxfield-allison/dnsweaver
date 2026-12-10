@@ -27,7 +27,9 @@ DOCKER_TAG := dev
 
 # Build flags
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-LDFLAGS := -ldflags "-s -w -X main.version=$(VERSION)"
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+# main.Version and main.BuildDate (cmd/dnsweaver/main.go); the Dockerfile sets the same two.
+LDFLAGS := -ldflags "-s -w -X main.Version=$(VERSION) -X main.BuildDate=$(BUILD_DATE)"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Development

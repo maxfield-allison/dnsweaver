@@ -29,14 +29,21 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
     ### Docker Hub
 
     ```bash
-    docker pull maxamill/dnsweaver:latest
+    docker pull maxamill/dnsweaver:v3
     ```
 
     ### GitHub Container Registry
 
     ```bash
-    docker pull ghcr.io/maxfield-allison/dnsweaver:latest
+    docker pull ghcr.io/maxfield-allison/dnsweaver:v3
     ```
+
+    !!! tip "Pin the version"
+        `v3` follows the newest 3.x release and stays on 3.x after dnsweaver 4.0 ships, while
+        `latest` moves to 4.0. For production, pin an exact version tag such as `v3.7.0`, or its
+        digest, and update on purpose. To test a particular release
+        candidate, pull its exact tag, such as `v4.0.0-rc.1`. See
+        [Pin the version](upgrading/4.0.md#pin-the-version).
 
 === "Kubernetes (Helm)"
 
@@ -46,7 +53,11 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
     ```
 
     !!! note "Chart availability"
-        The first planned OCI chart release is v3.6.2. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+        The first planned OCI chart release is v3.7.0. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+
+    Pin the chart with `--version`, for example `--version 3.7.0`. The chart runs the image tagged with
+    its own `appVersion`, an exact release, so leave `image.tag` empty. See
+    [Pin the version](upgrading/4.0.md#pin-the-version).
 
     Or from the repository:
 
@@ -61,6 +72,9 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
     ```bash
     kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
     ```
+
+    Add `?ref=v3.7.0` to the URL to pin the manifests to one release. See
+    [Pin the version](upgrading/4.0.md#pin-the-version).
 
 ### Supported Architectures
 
@@ -82,7 +96,7 @@ dnsweaver is configured via environment variables (Docker) or a combination of e
     ```yaml
     services:
       dnsweaver:
-        image: maxamill/dnsweaver:latest
+        image: maxamill/dnsweaver:v3
         restart: unless-stopped
         environment:
           # Define your instance name
@@ -96,6 +110,9 @@ dnsweaver is configured via environment variables (Docker) or a combination of e
           - DNSWEAVER_MY_DNS_RECORD_TYPE=A
           - DNSWEAVER_MY_DNS_TARGET=192.0.2.100
           - DNSWEAVER_MY_DNS_DOMAINS=*.example.com
+
+          # Uncomment the next line to preview DNS changes on the first run.
+          # - DNSWEAVER_DRY_RUN=true
         volumes:
           - /var/run/docker.sock:/var/run/docker.sock:ro
     ```
@@ -141,7 +158,7 @@ dnsweaver is configured via environment variables (Docker) or a combination of e
           serviceAccountName: dnsweaver
           containers:
             - name: dnsweaver
-              image: maxamill/dnsweaver:latest
+              image: maxamill/dnsweaver:v3
               env:
                 - name: DNSWEAVER_INSTANCES
                   value: "my-dns"
@@ -188,7 +205,7 @@ For production deployments, avoid passing credentials as plain environment varia
     ```yaml
     services:
       dnsweaver:
-        image: maxamill/dnsweaver:latest
+        image: maxamill/dnsweaver:v3
         environment:
           - DNSWEAVER_INSTANCES=internal-dns
           - DNSWEAVER_INTERNAL_DNS_TYPE=technitium

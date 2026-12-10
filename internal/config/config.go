@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
@@ -142,6 +143,17 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+// SettingFindings returns the boolean values that dnsweaver 4.0 will read
+// differently or refuse: the global settings first, then each provider instance
+// in configuration order.
+func (c *Config) SettingFindings() []settings.Finding {
+	findings := append([]settings.Finding(nil), c.Global.SettingFindings...)
+	for _, inst := range c.ProviderInstances {
+		findings = append(findings, inst.SettingFindings...)
+	}
+	return findings
+}
+
 // LogLevel returns the configured log level.
 func (c *Config) LogLevel() string {
 	return c.Global.LogLevel
@@ -218,6 +230,16 @@ func (c *Config) ShutdownTimeout() time.Duration {
 // HealthPort returns the health server port.
 func (c *Config) HealthPort() int {
 	return c.Global.HealthPort
+}
+
+// HealthTimeout returns the timeout applied to each readiness check.
+func (c *Config) HealthTimeout() time.Duration {
+	return c.Global.HealthTimeout
+}
+
+// HealthInterval returns how often readiness checks run in the background.
+func (c *Config) HealthInterval() time.Duration {
+	return c.Global.HealthInterval
 }
 
 // HealthAddress returns the management listener IP address.

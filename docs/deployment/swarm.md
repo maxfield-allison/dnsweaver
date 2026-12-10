@@ -14,7 +14,7 @@ version: "3.8"
 
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=internal
       - DNSWEAVER_INTERNAL_TYPE=technitium
@@ -99,7 +99,7 @@ services:
           memory: 64M
 
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_DOCKER_HOST=tcp://socket-proxy:2375
       - DNSWEAVER_LOG_LEVEL=info
@@ -168,7 +168,7 @@ docker service ls | grep dnsweaver
 docker service logs dnsweaver_dnsweaver --follow
 
 # Update the service
-docker service update --image maxamill/dnsweaver:latest dnsweaver_dnsweaver
+docker service update --image maxamill/dnsweaver:v3 dnsweaver_dnsweaver
 
 # Remove the stack
 docker stack rm dnsweaver
@@ -183,7 +183,7 @@ version: "3.8"
 
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_DOCKER_HOST=tcp://socket-proxy:2375
       - DNSWEAVER_INSTANCES=internal,external

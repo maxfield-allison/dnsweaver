@@ -137,6 +137,25 @@ type ClusterResource struct {
 	// it is not pooled. Populated by /cluster/resources when the token holds
 	// Pool.Audit (which dnsweaver already requires).
 	Pool string `json:"pool"`
+
+	// Template is set for a VM or container that is a template. PVE reports it
+	// as 1 on templates and omits it elsewhere.
+	Template pveFlag `json:"template"`
+}
+
+// pveFlag is a PVE boolean, which the API sends as 0 or 1 and some versions
+// send as true or false. An absent or unrecognized value reads as false.
+type pveFlag bool
+
+// UnmarshalJSON accepts 0, 1, true, false and their quoted forms.
+func (f *pveFlag) UnmarshalJSON(data []byte) error {
+	switch strings.Trim(string(data), `"`) {
+	case "1", "true":
+		*f = true
+	default:
+		*f = false
+	}
+	return nil
 }
 
 // LXCConfig holds the parsed configuration of a single LXC container.
@@ -192,6 +211,66 @@ func (c *LXCConfig) SortedNetKeys() []string {
 // lxcNetIndex extracts the numeric suffix of a netN key for ordering.
 func lxcNetIndex(key string) int {
 	m := lxcNetKeyPattern.FindStringSubmatch(key)
+	if m == nil {
+		return -1
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// VMConfig holds the parsed configuration of a single QEMU VM. Only fields
+// relevant to static IP resolution are populated.
+type VMConfig struct {
+	// IPConfigs holds every cloud-init ipconfigN entry keyed by its config key
+	// ("ipconfig0", "ipconfig1", ...). Values are the raw PVE config strings,
+	// e.g. "ip=192.0.2.50/24,gw=192.0.2.1,ip6=auto".
+	IPConfigs map[string]string
+}
+
+// vmIPConfigKeyPattern matches PVE QEMU cloud-init keys ("ipconfig0" ... "ipconfigN").
+var vmIPConfigKeyPattern = regexp.MustCompile(`^ipconfig(\d+)$`)
+
+// UnmarshalJSON collects every ipconfigN key from the raw QEMU config object.
+func (c *VMConfig) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	c.IPConfigs = make(map[string]string)
+	for key, value := range raw {
+		if !vmIPConfigKeyPattern.MatchString(key) {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(value, &s); err != nil {
+			// Skip a malformed entry rather than failing the whole fetch.
+			continue
+		}
+		c.IPConfigs[key] = s
+	}
+	return nil
+}
+
+// SortedIPConfigKeys returns the ipconfigN keys in numeric order so interface
+// iteration is deterministic rather than map-random.
+func (c *VMConfig) SortedIPConfigKeys() []string {
+	keys := make([]string, 0, len(c.IPConfigs))
+	for k := range c.IPConfigs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return vmIPConfigIndex(keys[i]) < vmIPConfigIndex(keys[j])
+	})
+	return keys
+}
+
+// vmIPConfigIndex extracts the numeric suffix of an ipconfigN key for ordering.
+func vmIPConfigIndex(key string) int {
+	m := vmIPConfigKeyPattern.FindStringSubmatch(key)
 	if m == nil {
 		return -1
 	}
@@ -271,6 +350,21 @@ func (c *Client) GetLXCConfig(ctx context.Context, node string, vmid int) (*LXCC
 	path := fmt.Sprintf("/api2/json/nodes/%s/lxc/%d/config", node, vmid)
 	if err := c.get(ctx, path, &result); err != nil {
 		return nil, fmt.Errorf("getting LXC config for %s/%d: %w", node, vmid, err)
+	}
+
+	return &result.Data, nil
+}
+
+// GetVMConfig returns the configuration of a QEMU VM, including its cloud-init
+// ipconfigN entries. It needs only VM.Audit, like GetLXCConfig.
+func (c *Client) GetVMConfig(ctx context.Context, node string, vmid int) (*VMConfig, error) {
+	var result struct {
+		Data VMConfig `json:"data"`
+	}
+
+	path := fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/config", node, vmid)
+	if err := c.get(ctx, path, &result); err != nil {
+		return nil, fmt.Errorf("getting VM config for %s/%d: %w", node, vmid, err)
 	}
 
 	return &result.Data, nil

@@ -161,7 +161,7 @@ Each provider instance targets one site. dnsweaver resolves `SITE` to the site's
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     environment:
       - DNSWEAVER_INSTANCES=unifi
       - DNSWEAVER_UNIFI_TYPE=unifi

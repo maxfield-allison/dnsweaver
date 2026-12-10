@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -105,4 +106,95 @@ func healthPortFromEnvironment(fallback int) (int, *ConfigError) {
 	}
 
 	return port, nil
+}
+
+// healthTimingFromEnvironment applies DNSWEAVER_HEALTH_TIMEOUT and
+// DNSWEAVER_HEALTH_INTERVAL over the supplied values, then checks that the
+// effective pair is usable: both positive and the timeout shorter than the
+// interval. Checks run one after another, so a round can take up to N×timeout
+// for N components, which may exceed the interval; rounds never overlap
+// because the ticker drops ticks the loop is too busy to receive.
+func healthTimingFromEnvironment(timeout, interval time.Duration) (time.Duration, time.Duration, []*ConfigError) {
+	return healthTimingFromEnvironmentChecked(timeout, interval, true)
+}
+
+// healthTimingFromEnvironmentChecked is healthTimingFromEnvironment with the
+// timeout-versus-interval comparison optional. The comparison is skipped when a
+// YAML value was unusable and fell back to its default: that value already has
+// its own error, and comparing against the stand-in would add a second,
+// misleading one.
+func healthTimingFromEnvironmentChecked(timeout, interval time.Duration, comparePair bool) (time.Duration, time.Duration, []*ConfigError) {
+	var errs []*ConfigError
+	timeout, err := healthDurationFromEnvironment("DNSWEAVER_HEALTH_TIMEOUT", timeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	interval, err = healthDurationFromEnvironment("DNSWEAVER_HEALTH_INTERVAL", interval)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 && comparePair {
+		if err := validateHealthTiming(timeout, interval); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return timeout, interval, errs
+}
+
+func healthDurationFromEnvironment(name string, fallback time.Duration) (time.Duration, *ConfigError) {
+	value := getEnv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return fallback, configErrFull(name, fmt.Sprintf("invalid duration %q", value), "Use Go duration format: 5s, 30s, 1m", name+"=5s")
+	}
+	if parsed <= 0 {
+		return fallback, configErrFull(name, "must be greater than 0", "Use Go duration format: 5s, 30s, 1m", name+"=5s")
+	}
+	return parsed, nil
+}
+
+// validateHealthTiming rejects a timeout or interval the checks cannot use.
+// The values may come from the environment or the YAML file, so errors name
+// both settings.
+func validateHealthTiming(timeout, interval time.Duration) *ConfigError {
+	const field = "DNSWEAVER_HEALTH_TIMEOUT / server.timeout"
+	if timeout <= 0 || interval <= 0 {
+		return configErrFull(field, "timeout and interval must be greater than 0", "Defaults are a 5s timeout and a 30s interval", "DNSWEAVER_HEALTH_TIMEOUT=5s")
+	}
+	if timeout >= interval {
+		return configErrFull(
+			field,
+			fmt.Sprintf("timeout %s must be shorter than interval %s (DNSWEAVER_HEALTH_INTERVAL / server.interval)", timeout, interval),
+			"Lower the timeout or raise the interval; set either in the environment or in the YAML server block",
+			"DNSWEAVER_HEALTH_TIMEOUT=5s DNSWEAVER_HEALTH_INTERVAL=30s",
+		)
+	}
+	return nil
+}
+
+// healthTimingFileErrors reports server.timeout and server.interval values in
+// the YAML file that cannot be used. The merged values are validated again
+// after environment overrides.
+func (c *FileConfig) healthTimingFileErrors() []*ConfigError {
+	if c.Server == nil {
+		return nil
+	}
+	var errs []*ConfigError
+	for _, setting := range []struct{ field, value string }{
+		{"server.timeout", c.Server.Timeout},
+		{"server.interval", c.Server.Interval},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		if parsed, err := time.ParseDuration(setting.value); err != nil {
+			errs = append(errs, configErrFull(setting.field, fmt.Sprintf("invalid duration %q", setting.value), "Use Go duration format: 5s, 30s, 1m", setting.field+": 5s"))
+		} else if parsed <= 0 {
+			errs = append(errs, configErrFull(setting.field, "must be greater than 0", "Use Go duration format: 5s, 30s, 1m", setting.field+": 5s"))
+		}
+	}
+	return errs
 }

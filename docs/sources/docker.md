@@ -106,7 +106,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
       - DNSWEAVER_DOCKER_HOST=tcp://socket-proxy:2375
     depends_on:
@@ -158,7 +158,7 @@ Starting with v3.2.2, use Docker's `--user UID:GID` or Compose's `user` setting 
 ```yaml
 services:
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     user: "1001:1001"
     group_add:
       - "999" # Replace with the group ID of your host's Docker socket.

@@ -128,6 +128,8 @@ type FileServerConfig struct {
 	Port         int    `yaml:"port,omitempty"`          // Port for health/metrics endpoints
 	Address      string `yaml:"address,omitempty"`       // Listener IP address
 	AllowNetwork *bool  `yaml:"allow_network,omitempty"` // Explicit opt-in for non-loopback binding
+	Timeout      string `yaml:"timeout,omitempty"`       // Per-component readiness check timeout (Go duration)
+	Interval     string `yaml:"interval,omitempty"`      // Background readiness check interval (Go duration)
 }
 
 // envVarPattern matches ${VAR} or ${VAR:-default} syntax.
@@ -161,6 +163,11 @@ func (c *FileConfig) interpolateEnvVars() {
 		c.Logging.Level = InterpolateEnvVars(c.Logging.Level)
 		c.Logging.Format = InterpolateEnvVars(c.Logging.Format)
 		c.Logging.File = InterpolateEnvVars(c.Logging.File)
+	}
+
+	if c.Server != nil {
+		c.Server.Timeout = InterpolateEnvVars(c.Server.Timeout)
+		c.Server.Interval = InterpolateEnvVars(c.Server.Interval)
 	}
 
 	if c.Reconciler != nil {
@@ -269,6 +276,8 @@ func (c *FileConfig) ToGlobalConfig() *GlobalConfig {
 		HealthPort:           DefaultHealthPort,
 		HealthAddress:        DefaultHealthAddress,
 		HealthAllowNetwork:   DefaultHealthAllowNetwork,
+		HealthTimeout:        DefaultHealthTimeout,
+		HealthInterval:       DefaultHealthInterval,
 		Platform:             DefaultPlatform,
 		DockerHost:           defaultDockerHost(),
 		DockerMode:           DefaultDockerMode,
@@ -400,6 +409,24 @@ func (c *FileConfig) ToGlobalConfig() *GlobalConfig {
 		}
 		if c.Server.AllowNetwork != nil {
 			cfg.HealthAllowNetwork = *c.Server.AllowNetwork
+		}
+		// Invalid values keep the default here; loadFromFile reports them
+		// through healthTimingFileErrors so the operator sees the typo, and
+		// healthTimingFileInvalid stops the default from being compared with
+		// the other setting.
+		if c.Server.Timeout != "" {
+			if timeout, err := time.ParseDuration(c.Server.Timeout); err == nil && timeout > 0 {
+				cfg.HealthTimeout = timeout
+			} else {
+				cfg.healthTimingFileInvalid = true
+			}
+		}
+		if c.Server.Interval != "" {
+			if interval, err := time.ParseDuration(c.Server.Interval); err == nil && interval > 0 {
+				cfg.HealthInterval = interval
+			} else {
+				cfg.healthTimingFileInvalid = true
+			}
 		}
 	}
 

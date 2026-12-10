@@ -6,7 +6,7 @@ icon: material/server
 
 # Proxmox VE Source
 
-The Proxmox VE source creates DNS A records for running VMs and LXC containers on your Proxmox cluster. It polls the PVE API to discover workloads and resolves each resource's IP address — via the QEMU guest agent (VMs) or the LXC network configuration — then registers an A record mapping `<vm-name>.<domain>` to that IP.
+By default, the Proxmox source discovers running VMs and LXC containers. In `guest-ip` mode it publishes A or AAAA records for their resolved addresses. In `instance` mode the matching provider supplies the record type and target. It polls the PVE API to discover workloads and resolves each resource's IP address, using the QEMU guest agent (VMs) or the LXC network configuration.
 
 !!! tip "Run it without Docker"
     The Proxmox source needs only the PVE API. To run dnsweaver without a container runtime, install the standalone Linux binary in an LXC: see [Proxmox VE LXC](../deployment/proxmox-lxc.md).
@@ -49,7 +49,7 @@ flowchart LR
 | `DNSWEAVER_PROXMOX_HOSTNAME_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<hostname>` used to override the discovered hostname. The first matching tag wins if multiple tags share the prefix. |
 | `DNSWEAVER_PROXMOX_INTERFACE_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<interface>` that selects a specific guest interface for IP resolution. A matching tag overrides the allow-list and can target an interface even if it is not otherwise allowed. |
 | `DNSWEAVER_PROXMOX_ALLOWED_INTERFACES` | No | — | Comma-separated allow-list of guest interface prefixes to consider when resolving IPs (for example `eth,ens`). Prefix matching is used, so `eth` matches `eth0` and `eth1`. If no allow-listed or tagged interface yields a usable IPv4 address, dnsweaver falls back to the first non-loopback IPv4 address instead of skipping the VM. |
-| `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | PVE resource status filter (`running`, `stopped`, etc.) |
+| `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | PVE resource status filter (`running`, `stopped`, etc.), or `all` to include every guest whatever its status. See [By State](#by-state). |
 | `DNSWEAVER_PROXMOX_IP_VERSION` | No | `ipv4` | Address families to resolve. `ipv4` emits A records, `ipv6` emits AAAA records, `dual` emits both for guests that have both. |
 | `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` | No | — | Domain suffix appended to VM names, e.g. `home.example.com` |
 | `DNSWEAVER_PROXMOX_TARGET_MODE` | No | `guest-ip` | Target resolution mode. `guest-ip` (default) emits an A record per VM IP. `instance` defers record type and target to the matching provider instance — useful for pointing all VMs at a reverse proxy via CNAME. |
@@ -95,10 +95,65 @@ IP resolution differs by resource type:
 
 | Type | Method | Notes |
 | :--- | :----- | :---- |
-| **VM (QEMU)** | QEMU guest agent (`/agent/network-get-interfaces`) | Requires `qemu-guest-agent` installed and running in the VM |
+| **VM (QEMU)** | QEMU guest agent (`/agent/network-get-interfaces`), then the static cloud-init `ipconfigN` address if the agent is absent | Install and run `qemu-guest-agent` in the VM; a fixed `ipconfigN` address keeps the VM resolved while the agent is absent |
 | **LXC container** | `netN` config fields, then the live interfaces API | Reads directly from the PVE API; no agent required |
 
-VMs without a running guest agent are skipped (a debug log entry is emitted). To include VMs, install and enable `qemu-guest-agent` inside the guest.
+A running VM whose guest agent is absent falls back to its static configuration (see [Running VMs without a working guest agent](#running-vms-without-a-working-guest-agent)). To resolve the live address, install and enable `qemu-guest-agent` inside the guest.
+
+### Running VMs without a working guest agent
+
+The guest agent is always asked first for a running VM, and an answer from it is used as it stands. If Proxmox reports that the agent is not running or not configured, dnsweaver reads the VM's `/nodes/{node}/qemu/{vmid}/config` and resolves the address from the cloud-init `ipconfigN` `ip=` entry (and `ip6=` when `IP_VERSION` wants IPv6) by the same rules as for a [stopped guest](#guests-that-are-not-running). It uses the static address only when that address covers every family `IP_VERSION` asks for: IPv4 for `ipv4`, IPv6 for `ipv6`, and both for `dual`. A static address that covers only some of them is ignored, because publishing it would remove the record for the missing family.
+
+| Agent state | Static `ipconfigN` address | Result |
+| :---------- | :------------------------- | :----- |
+| Answers | Either | The agent's address; the config is not read |
+| Not running or not configured | Covers every wanted family | The static address, with a debug log line |
+| Not running or not configured | Missing, covers only some requested families, or the config request returns HTTP 403 | dnsweaver skips the VM and logs a warning |
+| Not running or not configured | Config request fails for another reason, such as an API timeout or server error | Discovery is incomplete for this poll. Other workloads still publish. Orphan cleanup pauses, so records for the unreadable VM stay in DNS. |
+| Fails for any other reason (for example a permission error or a timeout) | Either; the config is not read | The whole listing fails, so the reconciler keeps its previous records instead of deleting them |
+
+For example, with `IP_VERSION=dual` a VM whose `ipconfig0` holds `ip=192.0.2.10/24,ip6=dhcp` has no complete static answer, so while its agent is absent it is skipped as it was before the fallback existed.
+
+The static address comes from the VM's configuration. If the VM reports a different address when
+the agent returns, dnsweaver uses the agent's address. As for a stopped guest, `ipconfigN` has no
+interface name, so the interface preference and allow-list do not apply.
+
+### Guests that are not running
+
+A guest that is not running has no live address to query. With
+`DNSWEAVER_PROXMOX_STATE_FILTER=all` (or `stopped`), dnsweaver resolves such a guest from
+its static configuration only, with no guest-agent or live-interfaces call:
+
+| Type | Source of the address |
+| :--- | :-------------------- |
+| **VM (QEMU)** | Cloud-init `ipconfigN` `ip=` (and `ip6=` when `IP_VERSION` wants IPv6), read from `/nodes/{node}/qemu/{vmid}/config` |
+| **LXC container** | `netN` `ip=` / `ip6=`, as for a running container |
+
+`dhcp`, `auto` and `manual` supply no static address for that family. dnsweaver skips a
+stopped guest if none of the requested families has a usable static address.
+`ipconfigN` has no interface name, so the interface
+preference and allow-list do not apply to a stopped VM. The lowest-numbered entry with a
+routable address wins. An HTTP 403 reading a stopped VM's config fails the listing, as does a
+config-read error for an LXC container. Other stopped VM config-read failures, such as an API
+timeout or server error, mark discovery incomplete for the poll. Other workloads still publish,
+and orphan cleanup pauses.
+
+A guest with a static address keeps the same record when it stops and starts, provided the
+address that the guest agent (or live interfaces) reports while running is the one in its
+config. In `guest-ip` mode, a stopped guest with DHCP for IPv4 and a static IPv6 address
+can still publish an AAAA record.
+
+Templates are never published. Proxmox marks a VM or container template with `template` in
+`/cluster/resources`, and dnsweaver skips it under every state filter, since a template is a
+disk image to clone and not a guest.
+
+!!! warning "Stopped guests that share a name add records"
+    In `guest-ip` mode, dnsweaver publishes a stopped guest's address under its name. When
+    a stopped guest has the same name as another guest, for example an old copy of a VM that
+    was cloned or restored, each guest with a different address adds one more A or AAAA record
+    at that hostname. The stopped copy's address then keeps answering until the copy is deleted,
+    renamed or filtered out with `DNSWEAVER_PROXMOX_TAG_FILTER`. Under the default `running`
+    filter the stopped copy is not listed, so it adds nothing.
 
 ### LXC containers
 
@@ -224,7 +279,7 @@ pveum user token add dnsweaver@pve dnsweaver --privsep=0
 
 | Privilege | Why it is required |
 | :-------- | :----------------- |
-| `VM.Audit` | List VMs and LXC containers via `/cluster/resources`, read LXC config, and query LXC live interfaces (`/lxc/{vmid}/interfaces`) |
+| `VM.Audit` | List VMs and LXC containers via `/cluster/resources`, read LXC config, query LXC live interfaces (`/lxc/{vmid}/interfaces`), and read the QEMU config of stopped VMs when `STATE_FILTER` includes them and of running VMs whose guest agent is absent |
 | `VM.GuestAgent.Audit` (PVE 9) or `VM.Monitor` (PVE 8) | Query the QEMU guest agent (`/agent/network-get-interfaces`) for VM IPs |
 | `Pool.Audit` | Required for `/cluster/resources` to enumerate pool-scoped resources and report each resource's pool |
 
@@ -266,7 +321,7 @@ DNS providers via provider label selectors (if supported by your provider config
 ```yaml
 services:
   dnsweaver:
-    image: ghcr.io/maxfield-allison/dnsweaver:latest
+    image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
       DNSWEAVER_SOURCES: proxmox
       DNSWEAVER_PROXMOX_URL: https://pve-00.home.example.com:8006
@@ -357,13 +412,22 @@ Only include resources in a specific state (default: `running`):
 DNSWEAVER_PROXMOX_STATE_FILTER=running
 ```
 
+Set `all` to include stopped guests in discovery. dnsweaver skips templates and stopped guests without a usable static address. Stopped guests resolve from
+static configuration only; see [Guests that are not running](#guests-that-are-not-running).
+
+```bash
+DNSWEAVER_PROXMOX_STATE_FILTER=all
+```
+
+Only environment variables configure the Proxmox source; there is no YAML file setting.
+
 ## Troubleshooting
 
 ### VM has no resolved IP
 
 - Ensure `qemu-guest-agent` is installed and running inside the VM
 - Check with: `pvesh get /nodes/<node>/qemu/<vmid>/agent/network-get-interfaces`
-- If the agent is not available, the VM is silently skipped (check debug logs)
+- If the agent is not running or not configured and the VM has a static cloud-init `ipconfigN` address for every family `IP_VERSION` asks for, that address is used and a debug log line says so; without one the VM is skipped with a warning
 
 ### LXC container has no resolved IP
 
@@ -414,7 +478,7 @@ still works but emits a deprecation warning and will be removed in a future majo
 1. Verify `DNSWEAVER_PROXMOX_URL` is reachable from dnsweaver
 2. Check the token's effective privileges against the [requirements for your PVE version](#pve-api-token):
    `pveum user token permissions dnsweaver@pve dnsweaver --path /`
-3. Check that VMs are in the `running` state (or adjust `DNSWEAVER_PROXMOX_STATE_FILTER`)
+3. Check that VMs are in the `running` state (or adjust `DNSWEAVER_PROXMOX_STATE_FILTER`; stopped guests also need a static IP in their config)
 4. Confirm `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` is set if VM names are not already FQDNs
 5. Enable debug logging: `DNSWEAVER_LOG_LEVEL=debug`
 

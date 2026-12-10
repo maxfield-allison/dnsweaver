@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // Default SSH client configuration values.
@@ -198,9 +200,12 @@ func LoadConfig(prefix string) (*Config, error) {
 	}
 
 	// Parse strict host key checking
-	if strictStr := getEnv(prefix + "STRICT_HOST_KEY_CHECKING"); strictStr != "" {
-		config.StrictHostKeyChecking = strings.EqualFold(strictStr, "true")
+	strictVar := settings.LibrarySSHStrictHostKeyChecking.EnvName(prefix)
+	strict, err := settings.LibrarySSHStrictHostKeyChecking.Read(strictVar, getEnv(strictVar), config.StrictHostKeyChecking)
+	if err != nil {
+		return nil, err
 	}
+	config.StrictHostKeyChecking = strict
 
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -256,9 +261,11 @@ func LoadConfigFromMap(configMap map[string]string) (*Config, error) {
 	}
 
 	// Parse strict host key checking
-	if strictStr, ok := configMap["STRICT_HOST_KEY_CHECKING"]; ok && strictStr != "" {
-		config.StrictHostKeyChecking = strings.EqualFold(strictStr, "true")
+	strict, err := settings.LibrarySSHStrictHostKeyChecking.Read(settings.LibrarySSHStrictHostKeyChecking.Name, configMap[settings.LibrarySSHStrictHostKeyChecking.Name], config.StrictHostKeyChecking)
+	if err != nil {
+		return nil, err
 	}
+	config.StrictHostKeyChecking = strict
 
 	if err := config.Validate(); err != nil {
 		return nil, err

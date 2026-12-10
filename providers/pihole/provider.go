@@ -111,6 +111,10 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 			// Create the appropriate client based on version
 			switch apiVersion {
 			case APIVersionV5:
+				p.logger.Warn("Pi-hole v5 API mode is deprecated and will be removed in v4.0.0; Pi-hole v5 is end of life. Use Pi-hole v6 API mode or file mode instead",
+					slog.String("provider", p.name),
+					slog.String("removal_version", "v4.0.0"),
+				)
 				apiOpts := []APIClientOption{WithAPILogger(p.logger)}
 				if p.httpClient != nil {
 					apiOpts = append(apiOpts, WithHTTPClient(p.httpClient))

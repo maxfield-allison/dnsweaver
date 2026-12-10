@@ -4,6 +4,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -229,10 +230,18 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 
 	// Step 1: List all workloads from all platform listers
 	var allWorkloads []workload.Workload
+	listingComplete := true
 	for _, lister := range r.listers {
 		workloads, err := lister.ListWorkloads(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("listing workloads from %s: %w", lister.Platform(), err)
+			if !errors.Is(err, workload.ErrIncompleteListing) {
+				return nil, fmt.Errorf("listing workloads from %s: %w", lister.Platform(), err)
+			}
+			listingComplete = false
+			r.logger.Warn("platform discovery incomplete",
+				slog.String("platform", string(lister.Platform())),
+				slog.String("error", err.Error()),
+			)
 		}
 		r.logger.Debug("scanned workloads from platform",
 			slog.String("platform", string(lister.Platform())),
@@ -250,10 +259,11 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		slog.Int("workloads", len(allWorkloads)),
 		slog.Int("hostnames", len(extracted.Unique)),
 		slog.Int("claims", len(extracted.Claims)),
-		slog.Bool("complete", extracted.Complete),
+		slog.Bool("complete", listingComplete && extracted.Complete),
 	)
 
-	if !dryRun && r.config.OwnershipTracking {
+	discoveryComplete := listingComplete && extracted.Complete
+	if discoveryComplete && !dryRun && r.config.OwnershipTracking {
 		for _, instance := range r.providers.All() {
 			if migrator, ok := instance.Provider.(provider.OwnershipMigrator); ok {
 				if err := migrator.MigrateOwnership(ctx); err != nil {
@@ -276,10 +286,16 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	for _, action := range compiled.Skipped {
 		result.AddAction(action)
 	}
+	complete := discoveryComplete && compiled.RoutingComplete
+	// A destination that could not be read cannot establish a safe route move.
+	// Preserve the old route until every provider snapshot is available.
+	for _, instance := range r.providers.All() {
+		complete = complete && cache.providerAvailable(instance.Name())
+	}
 	// A contradictory name keeps every record it has until its sources agree,
 	// so pending recovery and repair writes at that name wait as well.
-	blockedReplacements := r.retryReplacements(ctx, cache, result, compiled.RejectedNames)
-	for key := range r.retryMemberOwnership(ctx, cache, result, compiled.RejectedNames) {
+	blockedReplacements := r.retryReplacements(ctx, cache, result, compiled.RejectedNames, complete)
+	for key := range r.retryMemberOwnership(ctx, cache, result, compiled.RejectedNames, complete) {
 		blockedReplacements[key] = true
 	}
 	for name := range compiled.RejectedNames {
@@ -289,12 +305,6 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	nextPrevious := make(map[desiredSetKey]previousDesiredSet, len(previous)+len(compiled.Sets))
 	for key, prior := range previous {
 		nextPrevious[key] = prior
-	}
-	complete := extracted.Complete && compiled.RoutingComplete
-	// A destination that could not be read cannot establish a safe route move.
-	// Preserve the old route until every provider snapshot is available.
-	for _, instance := range r.providers.All() {
-		complete = complete && cache.providerAvailable(instance.Name())
 	}
 	allowRemovals := r.config.CleanupOrphans && complete
 	if allowRemovals {
@@ -324,7 +334,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		// routes. Preserve the old route if a destination write was rejected,
 		// including policy skips and failed ownership-marker creation.
 		setRemovals := allowRemovals && (len(set.Members) != 0 || !failedDestinations[set.Key.Hostname])
-		actions, managed := r.reconcileDesiredSetWithState(ctx, set, cache, priorRecords, setRemovals)
+		actions, managed := r.reconcileDesiredSetWithState(ctx, set, cache, priorRecords, complete, setRemovals)
 		for _, action := range actions {
 			if action.Status == StatusFailed || (action.Status == StatusSkipped && action.Error != "" && action.Error != errRecordAlreadyExists) {
 				failedDestinations[set.Key.Hostname] = true
@@ -353,6 +363,13 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 			result.AddAction(action)
 		}
 		if !dryRun {
+			if !complete {
+				// Partial discovery can prove new writes, but cannot retire
+				// ownership evidence from a previous cycle.
+				for _, prior := range previous[set.Key].Records {
+					managed = rememberRecordMember(managed, prior)
+				}
+			}
 			if len(managed) == 0 {
 				delete(nextPrevious, set.Key)
 			} else {
@@ -372,7 +389,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	}
 	r.hostnameProviders = compiled.HostnameProviders
 	r.mu.Unlock()
-	if complete && !dryRun {
+	if !dryRun {
 		r.rememberDesired(nextPrevious)
 	}
 

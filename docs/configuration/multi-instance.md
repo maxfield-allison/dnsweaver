@@ -169,9 +169,18 @@ This prevents one copy's orphan cleanup from deleting records managed by the oth
 
 ### Providers Without TXT Support
 
-Providers without ownership TXT support cannot recover proof of exact-member ownership from DNS after a restart. A running process can retain evidence of records it created or explicitly adopted and use that evidence for later changes and route cleanup. Matching the configured target alone does not grant authority over a pre-existing record.
+Providers without ownership TXT support cannot recover proof of exact-member ownership from DNS after a restart. A running process can retain evidence of records it created or explicitly adopted and use that evidence for later changes and route cleanup. In managed mode with ownership tracking enabled, matching the configured target alone does not grant authority over a pre-existing record.
 
-A restarted process leaves unowned records untouched unless adoption is explicitly enabled. `DNSWEAVER_INSTANCE_ID` cannot create durable ownership on these providers. Avoid overlapping scopes between independent dnsweaver processes, and review [Operational Modes](modes.md) before enabling adoption.
+`DNSWEAVER_INSTANCE_ID` cannot create durable ownership on these providers. Avoid overlapping scopes between independent dnsweaver processes, and review [Operational Modes](modes.md) before enabling adoption.
+
+#### Records Left Behind by a Restart
+
+AdGuard Home, Pi-hole and dnsmasq cannot store ownership markers. These providers lose ownership information on restart. If no source declares the name after restart, its old record stays in DNS. If the workload still declares it, authoritative mode remembers the matching record and can delete it when the workload later disappears. In managed mode with ownership tracking enabled, turn on adoption while the workload is still declared if you want dnsweaver to clean it up later.
+
+To clean up records left behind by a restart, use one of these options.
+
+- **By hand.** Delete the entry in the provider: the AdGuard Home DNS rewrite, the Pi-hole local DNS record, or the line in dnsmasq's managed file followed by a reload.
+- **With adoption, for workloads that are still running.** Restart dnsweaver with `DNSWEAVER_ADOPT_EXISTING=true`, or `DNSWEAVER_{NAME}_ADOPT_EXISTING=true` for one provider instance. Adoption applies only to names a source declares in that process. dnsweaver can remove a record it adopts when the workload goes away later. It cannot remove the record of a workload that is already gone, because no source declares that name. In managed mode with ownership tracking enabled, adoption can claim a matching record or replace a conflicting CNAME. An old, unowned A address beside the declared A address stays in DNS. Remove that address by hand. The evidence lives in memory, so the next restart without adoption leaves those records unowned again.
 
 ## Domain Overlap
 

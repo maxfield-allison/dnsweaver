@@ -7,7 +7,7 @@ Basic deployment with Docker Compose for standalone Docker hosts.
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     container_name: dnsweaver
     restart: unless-stopped
     environment:
@@ -51,7 +51,7 @@ services:
       - socket-proxy
 
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     container_name: dnsweaver
     restart: unless-stopped
     environment:
@@ -87,7 +87,7 @@ Managing internal and external DNS:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     container_name: dnsweaver
     restart: unless-stopped
     environment:
@@ -149,7 +149,7 @@ services:
       - "traefik.http.routers.traefik.rule=Host(`traefik.home.example.com`)"
 
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     container_name: dnsweaver
     environment:
       - DNSWEAVER_INSTANCES=internal
@@ -183,7 +183,7 @@ Add health check configuration:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     healthcheck:
       test: ["CMD", "/usr/local/bin/dnsweaver", "--healthcheck"]
       interval: 30s
@@ -199,7 +199,7 @@ For production deployments:
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:latest
+    image: maxamill/dnsweaver:v3
     deploy:
       resources:
         limits:

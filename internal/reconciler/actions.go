@@ -367,7 +367,7 @@ func (r *Reconciler) ensureRecordForProvider(ctx context.Context, hostname *sour
 			Key:     desiredSetKey{Identity: inst.Identity, Hostname: source.NormalizeHostname(hostname.Name), RecordType: recordType},
 			Members: []desiredRecordMember{{Record: desired, Claim: hostname, ClaimCount: 1}},
 		}
-		actions, _ := r.reconcileDesiredSetWithState(ctx, set, cache, nil, false)
+		actions, _ := r.reconcileDesiredSetWithState(ctx, set, cache, nil, true, false)
 		return actions
 	}
 

@@ -449,6 +449,16 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 	return nil
 }
 
+// CanUpdateInPlace reports which records Technitium updates without first deleting them.
+func (p *Provider) CanUpdateInPlace(recordType provider.RecordType) bool {
+	switch recordType {
+	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
+		return true
+	default:
+		return false
+	}
+}
+
 // extractALPN extracts the ALPN value from Technitium's svcParams format.
 // Input: "alpn|h2" or "alpn|h2,h3" → Output: "h2" or "h2,h3"
 // Returns empty string if no ALPN parameter found.

@@ -48,6 +48,32 @@ jobs:
         with:
           path: ./site
 
+  # Evaluates Zensical as a replacement for the MkDocs build above. It reads
+  # the same mkdocs.yml, publishes nothing and nothing waits on it: a failure
+  # shows as a warning and leaves the workflow green. Zensical is not pinned,
+  # so the job tracks upstream while it is being evaluated. Pin it and drop
+  # continue-on-error when Zensical becomes the documentation build.
+  zensical:
+    name: Zensical build (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.x"
+
+      - name: Install dependencies
+        run: pip install zensical
+
+      - name: Build documentation
+        run: zensical build
+
   deploy:
     environment:
       name: github-pages

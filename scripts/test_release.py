@@ -62,12 +62,18 @@ class FakeRegistry:
             self.values[repo + "@" + OLD] = OLD
         self.writes = []
         self.fail = None
+        self.versions = {}
 
     def resolve(self, ref):
         return self.values[ref]
 
-    def optional_resolve(self, ref):
+    def optional_resolve(self, ref, *, strict=False):
         return self.values.get(ref)
+
+    def image_version(self, ref):
+        if ref not in self.versions:
+            raise ValueError("image version metadata is missing")
+        return self.versions[ref]
 
     def copy(self, source, destination):
         self.values[destination] = self.resolve(source)
@@ -78,6 +84,8 @@ class FakeRegistry:
             raise RuntimeError("interrupted response")
 
     def immutable_copy(self, source, destination):
+        repository, version = destination.rsplit(":", 1)
+        self.versions[repository + "@" + self.resolve(source)] = version
         if destination in self.values:
             if self.values[destination] != self.resolve(source):
                 raise ValueError("conflicting immutable tag")
@@ -106,7 +114,7 @@ class FakeGitHub:
             raise RuntimeError("publish failed")
         release["draft"] = False
 
-    def published_stable_versions(self):
+    def published_versions(self):
         return self.versions
 
     def latest(self):
@@ -117,6 +125,45 @@ class FakeGitHub:
         if self.fail == "latest":
             self.fail = None
             raise RuntimeError("latest response failed")
+
+
+class RegistryImageVersionTests(unittest.TestCase):
+    def test_index_annotation_supplies_version(self):
+        registry = r.Registry()
+        raw = json.dumps({"manifests": [], "annotations": {r.OCI_VERSION: "4.0.0"}}).encode()
+        with patch.object(registry, "raw", return_value=raw), patch.object(registry, "config") as config:
+            self.assertEqual(registry.image_version(REPOS[0] + "@" + r.digest(raw)), "4.0.0")
+        config.assert_not_called()
+
+    def test_image_index_reads_digest_bound_configs_and_rejects_disagreement(self):
+        registry = r.Registry()
+        repo = REPOS[0] + "@"
+        for arm_version in ("v4.0.0-rc.10", "v4.0.0-rc.9"):
+            with self.subTest(arm_version=arm_version):
+                configs = {}
+                manifests = {}
+                for arch, version in zip(r.ARCHES, ("v4.0.0-rc.10", arm_version), strict=True):
+                    config = json.dumps({"architecture": arch, "config": {"Labels": {r.OCI_VERSION: version}}}).encode()
+                    raw = json.dumps({"config": {"digest": r.digest(config)}}).encode()
+                    configs[repo + r.digest(raw)] = config
+                    manifests[repo + r.digest(raw)] = raw
+                index = json.dumps({"manifests": [{"digest": ref.split("@")[1]} for ref in manifests]}).encode()
+                ref = repo + r.digest(index)
+                manifests[ref] = index
+                with (
+                    patch.object(registry, "raw", side_effect=manifests.__getitem__),
+                    patch.object(registry, "config", side_effect=configs.__getitem__),
+                ):
+                    if arm_version == "v4.0.0-rc.10":
+                        self.assertEqual(registry.image_version(ref), "v4.0.0-rc.10")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "no consistent version"):
+                            registry.image_version(ref)
+
+    def test_ambiguous_missing_manifest_error_is_not_absence_for_rc(self):
+        result = subprocess.CompletedProcess([], 1, "", "manifest unknown or access denied")
+        with patch.object(r, "run", return_value=result), self.assertRaisesRegex(RuntimeError, "rc promotion refused"):
+            r.rc_alias_digest(r.Registry(), REPOS[0], "v4.0.0")
 
 
 class PromotionTests(unittest.TestCase):
@@ -233,13 +280,16 @@ class PromotionTests(unittest.TestCase):
         for repo in REPOS:
             self.registry.values[repo + ":v3"] = OLD
             self.registry.values[repo + ":v3.0"] = other
+            self.registry.values[repo + ":rc"] = other
             self.registry.values[repo + "@" + other] = other
+            self.registry.versions[repo + "@" + other] = "v2.9.0"
         self.registry.fail = REPOS[1] + ":latest"
         with self.assertRaises(RuntimeError):
             self.promote()
         for repo in REPOS:
             self.assertEqual(self.registry.resolve(repo + ":v3"), OLD)
             self.assertEqual(self.registry.resolve(repo + ":v3.0"), other)
+            self.assertEqual(self.registry.resolve(repo + ":rc"), other)
         self.assertEqual(r.read_json(self.journal)["retained_new_aliases"], [])
 
     def test_partial_first_alias_write_is_retained_and_reported(self):
@@ -293,27 +343,101 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(self.registry.writes, [repo + ":v3.0.0" for repo in REPOS])
         self.assert_latest(OLD)
 
-    def test_prerelease_does_not_inspect_or_write_mutable_aliases(self):
-        self.plan["version"] = "v3.1.0-rc.1"
-        with patch.object(self.github, "published_stable_versions", side_effect=AssertionError("unexpected stable read")):
+    def alias_writes(self, version, published):
+        """Promote `version` and return the mutable aliases written on the first registry."""
+        self.plan["version"] = version
+        self.github.versions = published
+        self.registry.writes.clear()
+        self.promote()
+        prefix = REPOS[0] + ":"
+        return [w[len(prefix):] for w in self.registry.writes if w.startswith(prefix) and w != prefix + version]
+
+    def test_prerelease_moves_only_the_rc_alias(self):
+        self.assertEqual(self.alias_writes("v3.1.0-rc.1", ["v3.0.0"]), ["rc"])
+        for repo in REPOS:
+            self.assertEqual(self.registry.resolve(repo + ":rc"), NEW)
+        self.assert_latest(OLD)
+        self.assertEqual(self.github.latest(), 1)
+        self.assertEqual(r.read_json(self.journal)["previous_aliases"], {repo + ":rc": None for repo in REPOS})
+
+    def test_rc_one_of_a_new_major_moves_rc_but_no_stream(self):
+        self.assertEqual(self.alias_writes("v4.0.0-rc.1", ["v3.7.0"]), ["rc"])
+        for repo in REPOS:
+            self.assertNotIn(repo + ":v4", self.registry.values)
+            self.assertNotIn(repo + ":v4.0", self.registry.values)
+        self.assert_latest(OLD)
+
+    def test_rc_two_moves_rc_past_rc_one(self):
+        for repo in REPOS:
+            self.registry.values[repo + ":rc"] = OLD
+            self.registry.versions[repo + "@" + OLD] = "v4.0.0-rc.1"
+        self.assertEqual(self.alias_writes("v4.0.0-rc.2", ["v3.7.0", "v4.0.0-rc.1"]), ["rc"])
+        for repo in REPOS:
+            self.assertEqual(self.registry.resolve(repo + ":rc"), NEW)
+
+    def test_stable_after_rcs_moves_streams_latest_and_rc(self):
+        self.assertEqual(self.alias_writes("v4.0.0", ["v3.7.0", "v4.0.0-rc.1", "v4.0.0-rc.2"]), ["v4.0", "v4", "latest", "rc"])
+        self.assertEqual(self.github.latest(), 2)
+
+    def test_stable_patch_beside_a_newer_rc_moves_latest_but_not_rc(self):
+        for repo in REPOS:
+            self.registry.values[repo + ":rc"] = OLD
+        self.assertEqual(self.alias_writes("v3.7.1", ["v3.7.0", "v4.0.0-rc.2"]), ["v3.7", "v3", "latest"])
+        for repo in REPOS:
+            self.assertEqual(self.registry.resolve(repo + ":rc"), OLD)
+
+    def test_stable_patch_of_an_older_line_leaves_rc_and_latest(self):
+        for repo in REPOS:
+            self.registry.values[repo + ":rc"] = OLD
+        self.assertEqual(self.alias_writes("v3.7.1", ["v3.7.0", "v4.0.0"]), ["v3.7", "v3"])
+        for repo in REPOS:
+            self.assertEqual(self.registry.resolve(repo + ":rc"), OLD)
+        self.assert_latest(OLD)
+        self.assertEqual(self.github.latest(), 1)
+
+    def test_older_rc_retry_does_not_rewind_rc(self):
+        self.assertEqual(self.alias_writes("v4.0.0-rc.1", ["v3.7.0", "v4.0.0-rc.2"]), [])
+
+    def test_rc_uses_each_registrys_version_when_github_history_is_missing(self):
+        for repo, version in zip(REPOS, ("4.0.0", "v4.0.0-beta.9"), strict=True):
+            self.registry.values[repo + ":rc"] = OLD
+            self.registry.versions[repo + "@" + OLD] = version
+        self.assertEqual(self.alias_writes("v4.0.0-rc.1", ["v3.7.0"]), [])
+        self.assertEqual(self.registry.resolve(REPOS[0] + ":rc"), OLD)
+        self.assertEqual(self.registry.resolve(REPOS[1] + ":rc"), NEW)
+
+    def test_missing_rc_version_fails_before_writes(self):
+        self.plan["version"] = "v4.0.0-rc.1"
+        self.registry.values[REPOS[1] + ":rc"] = OLD
+        with self.assertRaisesRegex(RuntimeError, "cannot establish.*rc"):
             self.promote()
-        self.assertEqual(self.registry.writes, [repo + ":v3.1.0-rc.1" for repo in REPOS])
-        self.assertEqual(r.read_json(self.journal)["previous_aliases"], {})
+        self.assertEqual(self.registry.writes, [])
+        self.assertTrue(self.github.release["draft"])
+
+    def test_rc_read_failure_stops_before_public_writes(self):
+        self.plan["version"] = "v4.0.0-rc.1"
+        with (
+            patch.object(self.github, "published_versions", side_effect=RuntimeError("github unavailable")),
+            self.assertRaisesRegex(RuntimeError, "github unavailable"),
+        ):
+            self.promote()
+        self.assertEqual(self.registry.writes, [])
 
     def test_staging_receives_the_same_aliases_and_digest(self):
         staging = "staging.invalid/example/dnsweaver"
         self.registry.values[staging + ":latest"] = OLD
         self.registry.values[staging + "@" + OLD] = OLD
         r.promote(self.plan, REPOS + [staging], self.github, self.registry, "notes", [], self.journal)
-        for alias in ("v3.0.0", "v3.0", "v3", "latest"):
+        for alias in ("v3.0.0", "v3.0", "v3", "latest", "rc"):
             self.assertEqual(self.registry.resolve(staging + ":" + alias), NEW)
 
     def test_late_alias_read_error_also_stops_before_writes(self):
         with (
             patch.object(self.registry, "optional_resolve", side_effect=[None, None, OLD, OLD, RuntimeError("network unavailable")]),
-            self.assertRaisesRegex(RuntimeError, "network unavailable"),
+            self.assertRaisesRegex(RuntimeError, "cannot establish.*rc") as raised,
         ):
             self.promote()
+        self.assertEqual(str(raised.exception.__cause__), "network unavailable")
         self.assertEqual(self.registry.writes, [])
         self.assertTrue(self.github.release["draft"])
 
@@ -423,9 +547,178 @@ class PromotionTests(unittest.TestCase):
         self.assertTrue(self.github.release["draft"])
 
     def test_semver_order_compares_integers_and_rejects_leading_zeroes(self):
-        self.assertEqual(r.release_aliases("v3.10.0", ["v3.9.9"]), ["v3.10", "v3", "latest"])
+        self.assertEqual(r.release_aliases("v3.10.0", ["v3.9.9"]), ["v3.10", "v3", "latest", "rc"])
         with self.assertRaises(ValueError):
             r.release_aliases("v03.1.0", [])
+
+    def test_alias_table(self):
+        cases = [
+            ("rc.1 of a new major", "v4.0.0-rc.1", ["v3.7.0"], ["rc"]),
+            ("rc.2", "v4.0.0-rc.2", ["v3.7.0", "v4.0.0-rc.1"], ["rc"]),
+            ("rc.1 after rc.2", "v4.0.0-rc.1", ["v3.7.0", "v4.0.0-rc.2"], []),
+            ("stable after rcs", "v4.0.0", ["v3.7.0", "v4.0.0-rc.1", "v4.0.0-rc.2"], ["v4.0", "v4", "latest", "rc"]),
+            ("stable patch while only a newer rc exists", "v3.7.1", ["v3.7.0", "v4.0.0-rc.2"], ["v3.7", "v3", "latest"]),
+            ("stable patch of an older line after the new major", "v3.7.1", ["v3.7.0", "v4.0.0"], ["v3.7", "v3"]),
+            ("stable that is newest with no rc", "v3.7.0", ["v3.6.1"], ["v3.7", "v3", "latest", "rc"]),
+            ("stable older than a newer rc", "v3.8.0", ["v3.7.0", "v3.9.0-rc.1"], ["v3.8", "v3", "latest"]),
+            ("beta below an rc", "v4.0.0-beta.2", ["v4.0.0-rc.1"], []),
+            ("rc above a beta", "v4.0.0-rc.1", ["v4.0.0-beta.2"], ["rc"]),
+            ("rc.10 above rc.9", "v4.0.0-rc.10", ["v4.0.0-rc.9"], ["rc"]),
+            ("a retry of the newest version", "v4.0.0-rc.2", ["v4.0.0-rc.2"], ["rc"]),
+            ("first release ever", "v0.1.0-rc.1", [], ["rc"]),
+        ]
+        for label, version, published, wanted in cases:
+            with self.subTest(label):
+                self.assertEqual(r.release_aliases(version, published), wanted)
+
+    def test_rc_never_moves_back_from_a_final_release_flagged_as_a_prerelease(self):
+        # GitHub marks the published v4.0.0 as a prerelease afterwards; a retry of
+        # v4.0.0-rc.1 must still see it and leave rc alone.
+        published = [r.PublishedVersion("v3.7.0", False), r.PublishedVersion("v4.0.0", True)]
+        self.assertEqual(r.release_aliases("v4.0.0-rc.1", published), [])
+
+    def test_a_flagged_final_release_stays_out_of_the_stable_streams(self):
+        published = [r.PublishedVersion("v3.7.0", False), r.PublishedVersion("v4.0.0", True)]
+        self.assertEqual(r.release_aliases("v3.7.1", published), ["v3.7", "v3", "latest"])
+
+    def test_github_enumeration_feeds_the_flagged_final_release_to_the_rc_decision(self):
+        client = r.GitHub("example/dnsweaver", "fake-test-token")
+        batch = [{"tag_name": "v4.0.0", "draft": False, "prerelease": True},
+                 {"tag_name": "v3.7.0", "draft": False, "prerelease": False}]
+        with patch.object(client, "request", return_value=batch):
+            published = client.published_versions()
+        self.assertEqual(r.release_aliases("v4.0.0-rc.1", published), [])
+
+    def test_invalid_published_version_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "published version is invalid"):
+            r.release_aliases("v3.0.0", ["v3.0.0-foo"])
+
+
+class VersionTagTests(unittest.TestCase):
+    def test_only_stable_beta_and_rc_tags_are_release_identities(self):
+        valid = ["v3.7.0", "v0.1.0", "v10.20.30", "v4.0.0-rc.1", "v4.0.0-beta.1", "v4.0.0-rc.12"]
+        invalid = ["4.0.0", "v4.0", "v4.0.0-foo", "v4.0.0-rc", "v4.0.0-rc.0", "v4.0.0-rc.01", "v4.0.0-rc.1.2",
+                   "v4.0.0-alpha.1", "v4.0.0-RC.1", "v4.0.0-rc1", "v4.0.0-", "v04.0.0", "v4.0.0+build", "v4.0.0-rc.1-extra"]
+        for tag in valid:
+            with self.subTest(tag=tag):
+                self.assertIsNotNone(r.VERSION.fullmatch(tag))
+        for tag in invalid:
+            with self.subTest(tag=tag):
+                self.assertIsNone(r.VERSION.fullmatch(tag))
+
+    def test_a_tag_with_another_suffix_is_refused_before_qualification(self):
+        with patch.dict(os.environ, {"CI_COMMIT_TAG": "v4.0.0-foo", "CI_COMMIT_SHA": SOURCE}), \
+                patch.object(r, "run", side_effect=lambda *args: subprocess.CompletedProcess(args, 0, SOURCE + "\n" if "rev-parse" in args else "", "")):
+            with self.assertRaisesRegex(ValueError, "semantic version"):
+                r.source_identity()
+
+
+def entry(*sections, preamble=""):
+    """Build a changelog entry body from (title, body) pairs."""
+    return preamble + "".join(f"\n### {title}\n\n{body}\n" for title, body in sections)
+
+
+HIGHLIGHTS = ("Highlights", "What this release does, in plain words.")
+MIGRATION = ("Migration notes", "Check these settings before you upgrade.")
+ADDED = ("Added", "- A thing.")
+
+
+class ReleaseNotesTests(unittest.TestCase):
+    def accepts(self, version, *sections, **kwargs):
+        r.check_release_notes(version, entry(*sections, **kwargs))
+
+    def refuses(self, version, message, *sections, **kwargs):
+        with self.assertRaisesRegex(ValueError, message):
+            r.check_release_notes(version, entry(*sections, **kwargs))
+
+    def test_minor_needs_highlights_and_may_omit_migration_notes(self):
+        self.accepts("v3.8.0", HIGHLIGHTS, ADDED)
+        self.accepts("v3.8.0", HIGHLIGHTS, MIGRATION, ADDED)
+        self.refuses("v3.8.0", "Highlights", ADDED)
+        self.refuses("v3.8.0", "Highlights", ("Highlights", ""), ADDED)
+
+    def test_major_needs_highlights_then_migration_notes(self):
+        self.accepts("v4.0.0", HIGHLIGHTS, MIGRATION, ADDED)
+        self.refuses("v4.0.0", "needs a Migration notes", HIGHLIGHTS, ADDED)
+        self.refuses("v4.0.0", "empty Migration notes", HIGHLIGHTS, ("Migration notes", ""), ADDED)
+        self.refuses("v4.0.0", "Highlights", MIGRATION, ADDED)
+
+    def test_migration_notes_must_follow_highlights(self):
+        self.refuses("v3.8.0", "straight after Highlights", HIGHLIGHTS, ADDED, MIGRATION)
+        self.refuses("v3.8.0", "Highlights", MIGRATION, HIGHLIGHTS, ADDED)
+
+    def test_a_minor_may_not_leave_migration_notes_empty(self):
+        self.refuses("v3.8.0", "empty Migration notes", HIGHLIGHTS, ("Migration notes", " "), ADDED)
+
+    def test_release_candidates_follow_the_rule_of_their_version(self):
+        self.accepts("v3.7.0-rc.1", HIGHLIGHTS, ADDED)
+        self.refuses("v3.7.0-rc.1", "Highlights", ADDED)
+        self.accepts("v4.0.0-rc.2", HIGHLIGHTS, MIGRATION, ADDED)
+        self.refuses("v4.0.0-rc.2", "needs a Migration notes", HIGHLIGHTS, ADDED)
+
+    def test_patch_releases_and_releases_before_the_format_are_exempt(self):
+        self.accepts("v3.7.1", ("Fixed", "- A fix."))
+        self.accepts("v3.7.1-rc.1", ("Fixed", "- A fix."))
+        self.accepts("v3.6.0", ADDED)
+        self.accepts("v2.0.0", ADDED)
+
+    def test_text_before_the_first_section_is_refused(self):
+        self.refuses("v3.8.0", "before its first section", HIGHLIGHTS, ADDED, preamble="\nA hand-written paragraph.\n")
+
+    def test_deeper_headings_inside_a_section_are_not_sections(self):
+        body = "Intro.\n\n#### Detail\n\nMore."
+        self.accepts("v3.8.0", ("Highlights", body), ADDED)
+
+    def test_a_release_without_sections_is_refused(self):
+        self.refuses("v3.8.0", "non-empty Highlights", preamble="\n")
+
+    def test_changelog_entry_selects_the_exact_heading(self):
+        text = "## [4.0.0-rc.1] - 2026-01-01\n\nrc one\n\n## [4.0.0] - 2026-02-01\n\nfinal\n\n## [3.9.0] - 2025-12-01\n\nold\n"
+        self.assertEqual(r.changelog_entry("v4.0.0", text).strip(), "final")
+        self.assertEqual(r.changelog_entry("v4.0.0-rc.1", text).strip(), "rc one")
+        with self.assertRaisesRegex(ValueError, "no versioned changelog entry"):
+            r.changelog_entry("v4.0.0-rc.2", text)
+
+    def test_assemble_refuses_a_minor_without_highlights_before_any_build_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CHANGELOG.md").write_text("## [3.8.0] - 2026-12-10\n\n### Added\n\n- A thing.\n")
+            with (
+                patch.dict(os.environ, {"CI_COMMIT_TAG": "v3.8.0"}),
+                patch.object(r, "ROOT", root),
+                patch.object(r, "source_identity", return_value=(SOURCE, "v3.8.0")),
+                patch.object(r, "check_release_chart"),
+                patch.object(r, "qualification") as qualification,
+                patch.object(r, "run") as run,
+                self.assertRaisesRegex(ValueError, "Highlights"),
+            ):
+                r.assemble()
+        qualification.assert_not_called()
+        run.assert_not_called()
+
+    def test_publish_refuses_a_major_without_migration_notes_before_promotion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, out = Path(directory), Path(directory) / "release"
+            out.mkdir()
+            (root / "CHANGELOG.md").write_text("## [4.0.0] - 2026-12-10\n" + entry(HIGHLIGHTS, ADDED))
+            r.write_json(out / "plan.json", {"source": SOURCE, "version": "v4.0.0", "image": "staging.invalid/dnsweaver@" + NEW, "digest": NEW})
+            (out / "SHA256SUMS").write_text("sums")
+            r.write_json(out / "provenance.json", {})
+            environment = {"RELEASE_PUBLISH": "yes", "GITHUB_REPO": "example/dnsweaver", "DOCKERHUB_USERNAME": "example",
+                           "CI_REGISTRY_IMAGE": "staging.invalid/dnsweaver", "GITHUB_TOKEN": "x"}
+            with (
+                patch.dict(os.environ, environment),
+                patch.object(r, "ROOT", root), patch.object(r, "OUT", out),
+                patch.object(r, "source_identity", return_value=(SOURCE, "v4.0.0")),
+                patch.object(r, "qualification", return_value=[]),
+                patch.object(r, "provenance", return_value={}),
+                patch.object(r, "release_assets", return_value=[]),
+                patch.object(r, "checksums", return_value="sums"),
+                patch.object(r, "promote") as promote,
+                self.assertRaisesRegex(ValueError, "needs a Migration notes"),
+            ):
+                r.publish()
+        promote.assert_not_called()
 
 
 class RegistryAliasTests(unittest.TestCase):
@@ -841,13 +1134,19 @@ class GitHubAPITests(unittest.TestCase):
         self.draft = {"id": 2, "tag_name": "v3.0.0", "body": "notes", "draft": True,
                       "prerelease": False, "upload_url": "https://uploads.github.com/repos/example/dnsweaver/releases/2/assets{?name}"}
 
-    def test_published_versions_paginate_and_exclude_previews_and_drafts(self):
+    def test_published_versions_paginate_and_exclude_drafts_and_unknown_tags(self):
         stable = {"tag_name": "v3.4.0", "draft": False, "prerelease": False}
         preview = {**stable, "tag_name": "v4.0.0-rc.1", "prerelease": True}
         draft = {**stable, "tag_name": "v5.0.0", "draft": True}
         invalid = {**stable, "tag_name": "v03.4.0"}
-        with patch.object(self.client, "request", side_effect=[[preview] * 100, [stable, draft, invalid]]) as request:
-            self.assertEqual(self.client.published_stable_versions(), ["v3.4.0"])
+        odd_suffix = {**preview, "tag_name": "v4.0.0-foo"}
+        stable_flagged_preview = {**stable, "tag_name": "v3.5.0", "prerelease": True}
+        with patch.object(self.client, "request", side_effect=[[preview] * 100, [stable, draft, invalid, odd_suffix, stable_flagged_preview]]) as request:
+            self.assertEqual(
+                self.client.published_versions(),
+                [r.PublishedVersion("v4.0.0-rc.1", True)] * 100
+                + [r.PublishedVersion("v3.4.0", False), r.PublishedVersion("v3.5.0", True)],
+            )
         self.assertEqual([call.args[0] for call in request.call_args_list], ["/releases?per_page=100&page=1", "/releases?per_page=100&page=2"])
 
     def test_release_enumeration_cap_fails_instead_of_truncating_history(self):
@@ -856,7 +1155,7 @@ class GitHubAPITests(unittest.TestCase):
             patch.object(self.client, "request", return_value=[preview] * 100) as request,
             self.assertRaisesRegex(ValueError, "exceeded 100 pages"),
         ):
-            self.client.published_stable_versions()
+            self.client.published_versions()
         self.assertEqual(request.call_count, 100)
 
     def test_release_enumeration_errors_are_not_an_empty_history(self):
@@ -865,7 +1164,7 @@ class GitHubAPITests(unittest.TestCase):
             patch.object(self.client, "request", side_effect=error),
             self.assertRaises(urllib.error.HTTPError),
         ):
-            self.client.published_stable_versions()
+            self.client.published_versions()
 
     def test_retry_finds_existing_draft(self):
         missing = urllib.error.HTTPError("https://api.github.com", 404, "not found", {}, None)
@@ -982,6 +1281,50 @@ class ChartMetadataTests(unittest.TestCase):
         self.assertIn("- image: ghcr.io/example/dnsweaver:v3.6.1", text)
         with self.assertRaisesRegex(ValueError, "must list only v3.6.2 images"):
             r.check_chart(VERSION, text)
+
+    def test_stale_image_followed_by_a_yaml_comment_fails(self):
+        text = chart_text().replace(
+            "image: ghcr.io/example/dnsweaver:v3.6.2",
+            "image: ghcr.io/example/dnsweaver:v3.6.1  # mirror")
+        self.assertIn("v3.6.1  # mirror", text)
+        with self.assertRaisesRegex(ValueError, "must list only v3.6.2 images"):
+            r.check_chart(VERSION, text)
+
+    def test_current_images_followed_by_a_yaml_comment_pass(self):
+        text = chart_text().replace(
+            "image: ghcr.io/example/dnsweaver:v3.6.2",
+            "image: ghcr.io/example/dnsweaver:v3.6.2 # mirror")
+        text = text.replace(
+            "image: docker.io/example/dnsweaver:v3.6.2",
+            "image: docker.io/example/dnsweaver:v3.6.2\t#tab then comment")
+        r.check_chart(VERSION, text)
+
+    def test_quoted_images_are_read_without_their_quotes(self):
+        current = chart_text().replace(
+            "image: docker.io/example/dnsweaver:v3.6.2",
+            'image: "docker.io/example/dnsweaver:v3.6.2"  # pinned')
+        r.check_chart(VERSION, current)
+        stale = chart_text().replace(
+            "image: docker.io/example/dnsweaver:v3.6.2",
+            "image: 'docker.io/example/dnsweaver:v3.6.1' # pinned")
+        with self.assertRaisesRegex(ValueError, "must list only v3.6.2 images"):
+            r.check_chart(VERSION, stale)
+
+    def test_image_lines_the_check_cannot_read_fail_instead_of_being_skipped(self):
+        cases = {
+            "comment in place of a value": chart_text().replace(
+                "image: ghcr.io/example/dnsweaver:v3.6.2", "image: # fill in at release"),
+            "empty value": chart_text().replace(
+                "image: ghcr.io/example/dnsweaver:v3.6.2", "image:"),
+            "value with a space": chart_text().replace(
+                "image: ghcr.io/example/dnsweaver:v3.6.2", "image: ghcr.io/example/dnsweaver v3.6.2"),
+            "flow mapping": chart_text().replace(
+                "    - name: dnsweaver-ghcr\n      image: ghcr.io/example/dnsweaver:v3.6.2",
+                "    - {name: dnsweaver-ghcr, image: ghcr.io/example/dnsweaver:v3.6.1}"),
+        }
+        for label, text in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "cannot read"):
+                r.check_chart(VERSION, text)
 
     def test_assemble_rejects_a_mismatched_chart_before_any_registry_write(self):
         with tempfile.TemporaryDirectory() as directory:

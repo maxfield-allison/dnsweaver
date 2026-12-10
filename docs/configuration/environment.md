@@ -7,6 +7,8 @@ description: Complete reference for every dnsweaver environment variable — ins
 
 All configuration is via environment variables with the `DNSWEAVER_` prefix. Variables support the `_FILE` suffix for [secrets management](secrets.md) (Docker secrets, Kubernetes Secrets, or any file-based injection).
 
+Settings that take `true` or `false` are listed with their defaults, and with how dnsweaver 3.x reads each value, in the [boolean settings reference](boolean-settings.md). Run `dnsweaver config check` to see which of your values dnsweaver 4.0 will read differently ([upgrading to 4.0](../upgrading/4.0.md)).
+
 ## Configuration File
 
 | Variable | Default | Description |
@@ -43,6 +45,8 @@ dnsweaver --config /etc/dnsweaver/config.yml
 | `DNSWEAVER_RECONCILE_INTERVAL` | `60s` | Periodic reconciliation interval |
 | `DNSWEAVER_SHUTDOWN_TIMEOUT` | `30s` | Graceful shutdown timeout for in-flight updates |
 | `DNSWEAVER_HEALTH_PORT` | `8080` | Port for health/metrics endpoints |
+| `DNSWEAVER_HEALTH_TIMEOUT` | `5s` | Time each provider readiness check may take, counted separately per provider (Go duration). Must be greater than 0 and shorter than `DNSWEAVER_HEALTH_INTERVAL`. YAML: `server.timeout`. |
+| `DNSWEAVER_HEALTH_INTERVAL` | `30s` | How often readiness checks run in the background (Go duration). Must be greater than 0. YAML: `server.interval`. |
 | `DNSWEAVER_HEALTH_ADDRESS` | `127.0.0.1` | IP address for the health, readiness, and metrics listener. Hostnames and values containing a port are rejected. |
 | `DNSWEAVER_HEALTH_ALLOW_NETWORK` | `false` | Required before binding the management listener to a non-loopback address. This is not authentication; separately restrict network access. |
 
@@ -171,8 +175,13 @@ A workload value of `false` is always honored. A workload or record value of
 gate is per provider so access to one DNS backend does not grant workloads
 permission to claim records in every configured backend.
 
-These settings govern adoption in managed mode. Authoritative mode already
-controls every record in its configured scope. Additive mode never deletes a
+These settings control adoption in managed mode and can also apply to existing
+TXT values in authoritative mode. At a managed name, authoritative mode can
+update or remove non-TXT records without proof of ownership. Deleting a TXT value
+requires proof that dnsweaver owns that value. Authoritative mode also cleans up
+names dnsweaver remembers writing. When the last declaration goes away, cleanup
+can remove other records of the same type at that name (see
+[Operational Modes](modes.md#authoritative-mode)). Additive mode never deletes a
 conflicting record.
 
 ### Dynamic Targets
@@ -261,7 +270,7 @@ world-readable inside the container, a real downgrade):
     ```yaml
     services:
       dnsweaver:
-        image: ghcr.io/maxfield-allison/dnsweaver:latest
+        image: ghcr.io/maxfield-allison/dnsweaver:v3
         environment:
           - DNSWEAVER_TECHNITIUM_TLS_CERT_FILE=/run/secrets/dnsweaver_crt
           - DNSWEAVER_TECHNITIUM_TLS_KEY_FILE=/run/secrets/dnsweaver_key
@@ -306,7 +315,7 @@ world-readable inside the container, a real downgrade):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DNSWEAVER_CADDY_API_URL` | *(none, required)* | Base URL of the Caddy admin API, e.g. `http://caddy:2019`. See [Caddy Admin API](../sources/caddy-api.md). |
+| `DNSWEAVER_CADDY_API_URL` | *(none, required)* | Base URL of the Caddy admin API, e.g. `http://caddy:2019`, or a Unix socket, e.g. `unix:///run/caddy/admin.sock`. See [Caddy Admin API](../sources/caddy-api.md). |
 
 ### Proxmox VE Source Settings
 
@@ -332,7 +341,7 @@ full setup including the required PVE role privileges.
 | `DNSWEAVER_PROXMOX_HOSTNAME_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<hostname>` used to override the discovered hostname |
 | `DNSWEAVER_PROXMOX_INTERFACE_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<interface>` that selects a specific guest interface for IP resolution. A matching tag overrides the allow-list and is honored even when that interface is not otherwise allowed. |
 | `DNSWEAVER_PROXMOX_ALLOWED_INTERFACES` | No | — | Comma-separated allow-list of guest interface prefixes to consider when resolving IPs. Entries are matched as prefixes (for example `eth` matches `eth0`), and if no entry matches, dnsweaver falls back to the first non-loopback IPv4 address instead of skipping the VM. |
-| `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | Resource status filter (`running`, `stopped`, etc.) |
+| `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | Resource status filter (`running`, `stopped`, etc.), or `all` for every guest. Guests that are not running resolve from static config only. |
 | `DNSWEAVER_PROXMOX_IP_VERSION` | No | `ipv4` | Address families to resolve: `ipv4` (A records), `ipv6` (AAAA records), or `dual` (both). |
 | `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` | No | — | Domain suffix appended to VM names |
 

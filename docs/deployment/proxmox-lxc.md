@@ -7,9 +7,27 @@ description: Install dnsweaver as a standalone systemd service in an unprivilege
 
 Run dnsweaver as a systemd service in an unprivileged Debian LXC. The service connects to the Proxmox API to discover guests and to your DNS provider to reconcile records. It needs neither a Docker socket nor access to the host filesystem.
 
+## Install with the helper script
+
+Run as root in the Proxmox node shell:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/proxmox/ct/dnsweaver.sh)"
+```
+
+The script uses the [community-scripts](https://community-scripts.org) engine, with the same menus as the Proxmox VE Helper-Scripts. **Default** creates an unprivileged Debian 13 container with DHCP. **Advanced** lets you set the storage, bridge, VLAN, static IPv4, DNS, CPU, RAM and disk size. The engine asks once per Proxmox host whether to send anonymous install diagnostics to community-scripts and stores the answer in `/usr/local/community-scripts/diagnostics`.
+
+Inside the container the script installs the latest release the same way as the manual steps below: it checks the archive against the release's `SHA256SUMS`, creates the `dnsweaver` user and the systemd unit, and writes a dry-run settings template.
+
+- Binary: `/opt/dnsweaver/dnsweaver`, linked from `/usr/local/bin/dnsweaver`.
+- Settings: `/etc/dnsweaver/dnsweaver.env`. Fill in a source and a DNS provider as described in [Configure discovery and DNS](#configure-discovery-and-dns), then run `systemctl enable --now dnsweaver`. The service is not enabled until you do.
+- Updates: run `update` inside the container. When the service is enabled, the script first validates your settings with the new version as the `dnsweaver` user and keeps the installed version if validation fails. It keeps the replaced binary as `/opt/dnsweaver/dnsweaver.previous` and restarts the service if it was running.
+
+## Install manually
+
 Run the commands as root inside the LXC. Open its console or run `pct enter <vmid>` from the Proxmox host.
 
-## Install the release binary
+### Install the release binary
 
 In the LXC, choose a [dnsweaver release](https://github.com/maxfield-allison/dnsweaver/releases) that lists Linux archives and set `tag` to its version. Archives exist for `amd64` and `arm64`. Download the archive for this container's architecture and the release's `SHA256SUMS`:
 
@@ -38,7 +56,7 @@ install -m 0755 dnsweaver /usr/local/bin/dnsweaver
 dnsweaver --version
 ```
 
-## Configure discovery and DNS
+### Configure discovery and DNS
 
 Create a [Proxmox API token](../sources/proxmox.md#pve-api-token) and an API key for a [supported DNS provider](../providers/index.md). Start with one test guest and a DNS suffix used only for testing. The example uses [UniFi Network](../providers/unifi.md), which requires its local Integration API.
 
@@ -78,7 +96,7 @@ DNSWEAVER_UNIFI_MODE=additive
 
 UniFi requires a configured target even when the Proxmox source supplies the guest IP. `192.0.2.1` is only for the dry-run example. Choose a valid value for your instance before allowing writes, and verify the test guest resolves to its own address.
 
-## Validate and start
+### Validate and start
 
 Save this unit as `/etc/systemd/system/dnsweaver.service`:
 

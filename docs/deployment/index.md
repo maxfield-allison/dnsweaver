@@ -40,7 +40,7 @@ Run dnsweaver in Docker, Kubernetes, or as a standalone Linux service. The stand
 
     ---
 
-    Install the Linux binary in an unprivileged Debian LXC and run it with systemd.
+    Create an unprivileged Debian LXC with the helper script, or install the Linux binary yourself, and run it with systemd.
 
     [:octicons-arrow-right-24: Proxmox VE LXC](proxmox-lxc.md)
 

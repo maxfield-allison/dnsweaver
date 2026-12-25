@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 _CS_DEFAULT_URL="https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/proxmox"
+# The engine runs as root on the Proxmox host, so it loads from a reviewed commit
+# of community-scripts/core, not from main. To move to a newer engine, review the
+# changes since this commit and replace the hash.
+_cs_core_pin="https://raw.githubusercontent.com/community-scripts/core/079776e8192b01544181d2673f008746c26c68bb"
+# /usr/bin/update passes on the engine URL of the previous run: main from older
+# installs, or an older pin. Both give way to the pin above; any other URL, such
+# as a fork under test, is kept.
+if [[ -z "${COMMUNITY_SCRIPTS_CORE_URL:-}" ||
+  "$COMMUNITY_SCRIPTS_CORE_URL" =~ ^https://raw\.githubusercontent\.com/community-scripts/core/(main|[0-9a-f]{40})/?$ ]]; then
+  COMMUNITY_SCRIPTS_CORE_URL="$_cs_core_pin"
+fi
+export COMMUNITY_SCRIPTS_CORE_URL
 _cs_boot="${COMMUNITY_SCRIPTS_CORE_DIR:-$(dirname "${BASH_SOURCE[0]}")/../../core}/core/build.func"
-source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/main}/core/build.func")
+source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL}/core/build.func")
 
 # Copyright (c) 2021-2026 community-scripts ORG
 # Author: itwormz
@@ -45,8 +57,60 @@ function update_script() {
     [[ "$DNSWEAVER_RUNNING" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && echo "$DNSWEAVER_RUNNING" >~/.dnsweaver
   fi
 
-  if check_for_gh_release "dnsweaver" "maxfield-allison/dnsweaver"; then
+  # Stay on the installed major version. A new major can need provider setup that
+  # --validate does not catch, so moving to it takes DNSWEAVER_MAJOR=<n> update.
+  DNSWEAVER_CURRENT=$(cat ~/.dnsweaver 2>/dev/null)
+  if [[ ! "$DNSWEAVER_CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+    msg_error "Could not determine the installed DNSweaver version"
+    exit 1
+  fi
+  DNSWEAVER_INSTALLED_MAJOR="${DNSWEAVER_CURRENT%%.*}"
+  DNSWEAVER_MAJOR="${DNSWEAVER_MAJOR:-$DNSWEAVER_INSTALLED_MAJOR}"
+  if [[ ! "$DNSWEAVER_MAJOR" =~ ^[0-9]+$ ]] || ((DNSWEAVER_MAJOR < DNSWEAVER_INSTALLED_MAJOR)); then
+    msg_error "DNSWEAVER_MAJOR must be a major version of ${DNSWEAVER_INSTALLED_MAJOR} or higher"
+    exit 1
+  fi
+
+  ensure_dependencies jq
+  DNSWEAVER_RELEASES=$(mktemp)
+  if ! github_api_call "https://api.github.com/repos/maxfield-allison/dnsweaver/releases?per_page=100" "$DNSWEAVER_RELEASES"; then
+    rm -f "$DNSWEAVER_RELEASES"
+    msg_error "Could not list DNSweaver releases"
+    exit 1
+  fi
+  # Stable releases only, newest first.
+  mapfile -t DNSWEAVER_STABLE < <(jq -r '.[] | select((.draft or .prerelease) | not) | .tag_name' "$DNSWEAVER_RELEASES" |
+    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr)
+  rm -f "$DNSWEAVER_RELEASES"
+  DNSWEAVER_TARGET=$(printf '%s\n' "${DNSWEAVER_STABLE[@]}" | grep -m1 "^v${DNSWEAVER_MAJOR}\.") || true
+  if [[ -z "$DNSWEAVER_TARGET" ]]; then
+    msg_error "No stable v${DNSWEAVER_MAJOR} release of DNSweaver found"
+    exit 1
+  fi
+  DNSWEAVER_NEWEST_MAJOR="${DNSWEAVER_STABLE[0]#v}"
+  DNSWEAVER_NEWEST_MAJOR="${DNSWEAVER_NEWEST_MAJOR%%.*}"
+  # Pin the release only when a newer major exists; otherwise the newest release is the target.
+  DNSWEAVER_PIN=()
+  if ((DNSWEAVER_NEWEST_MAJOR > DNSWEAVER_MAJOR)); then
+    DNSWEAVER_PIN=("$DNSWEAVER_TARGET" "staying on v${DNSWEAVER_MAJOR}")
+    msg_warn "DNSweaver ${DNSWEAVER_STABLE[0]} is out. This update stays on v${DNSWEAVER_MAJOR}."
+    msg_warn "Read https://maxfield-allison.github.io/dnsweaver/upgrading/${DNSWEAVER_NEWEST_MAJOR}.0/ and then run: DNSWEAVER_MAJOR=${DNSWEAVER_NEWEST_MAJOR} update"
+  fi
+
+  if check_for_gh_release "dnsweaver" "maxfield-allison/dnsweaver" "${DNSWEAVER_PIN[@]}"; then
     RELEASE="${CHECK_UPDATE_RELEASE#v}"
+
+    # dnsweaver 3.7.0 and later can list the settings that 4.0 reads differently.
+    if ((DNSWEAVER_INSTALLED_MAJOR == 3 && DNSWEAVER_MAJOR >= 4)); then
+      msg_info "Checking settings for v${DNSWEAVER_MAJOR}"
+      if ! DNSWEAVER_FINDINGS=$(/opt/dnsweaver/dnsweaver config check --env-file /etc/dnsweaver/dnsweaver.env 2>&1); then
+        msg_error "Settings need changes before v${DNSWEAVER_MAJOR}; the installed version stays"
+        echo "$DNSWEAVER_FINDINGS"
+        echo "This check needs DNSweaver 3.7.0 or later: run update without DNSWEAVER_MAJOR first."
+        exit 1
+      fi
+      msg_ok "Settings ready for v${DNSWEAVER_MAJOR}"
+    fi
     ASSET="dnsweaver-v${RELEASE}-linux-$(arch_resolve amd64 arm64).tar.gz"
     DNSWEAVER_TMP=$(mktemp -d)
 
@@ -75,10 +139,11 @@ function update_script() {
     # A configured service must accept its settings under the new version before the swap.
     if systemctl is-enabled -q dnsweaver 2>/dev/null || systemctl is-active -q dnsweaver; then
       msg_info "Validating configuration with v${RELEASE}"
-      if ! systemd-run --quiet --wait --pipe --collect -p User=dnsweaver -p Group=dnsweaver \
-        -p EnvironmentFile=/etc/dnsweaver/dnsweaver.env /opt/dnsweaver/dnsweaver.new --validate; then
+      if ! DNSWEAVER_VALIDATION=$(systemd-run --quiet --wait --pipe --collect -p User=dnsweaver -p Group=dnsweaver \
+        -p EnvironmentFile=/etc/dnsweaver/dnsweaver.env /opt/dnsweaver/dnsweaver.new --validate 2>&1); then
         rm -f /opt/dnsweaver/dnsweaver.new
-        msg_error "v${RELEASE} rejects /etc/dnsweaver/dnsweaver.env; the installed version stays. See https://maxfield-allison.github.io/dnsweaver/upgrading/"
+        msg_error "v${RELEASE} rejects /etc/dnsweaver/dnsweaver.env; the installed version stays"
+        echo "$DNSWEAVER_VALIDATION"
         exit 1
       fi
       msg_ok "Validated configuration"

@@ -15,13 +15,14 @@ Run as root in the Proxmox node shell:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/proxmox/ct/dnsweaver.sh)"
 ```
 
-The script uses the [community-scripts](https://community-scripts.org) engine, with the same menus as the Proxmox VE Helper-Scripts. **Default** creates an unprivileged Debian 13 container with DHCP. **Advanced** lets you set the storage, bridge, VLAN, static IPv4, DNS, CPU, RAM and disk size. The engine asks once per Proxmox host whether to send anonymous install diagnostics to community-scripts and stores the answer in `/usr/local/community-scripts/diagnostics`.
+The script uses the [community-scripts](https://community-scripts.org) engine, with the same menus as the Proxmox VE Helper-Scripts. It loads the engine from a fixed commit of [community-scripts/core](https://github.com/community-scripts/core), not from its `main` branch, because the engine runs as root on the Proxmox host. A new engine version reaches installs only when the commit in `proxmox/ct/dnsweaver.sh` changes here. **Default** creates an unprivileged Debian 13 container with DHCP. **Advanced** lets you set the storage, bridge, VLAN, static IPv4, DNS, CPU, RAM and disk size. The engine asks once per Proxmox host whether to send anonymous install diagnostics to community-scripts and stores the answer in `/usr/local/community-scripts/diagnostics`.
 
 Inside the container the script installs the latest release the same way as the manual steps below: it checks the archive against the release's `SHA256SUMS`, creates the `dnsweaver` user and the systemd unit, and writes a dry-run settings template.
 
 - Binary: `/opt/dnsweaver/dnsweaver`, linked from `/usr/local/bin/dnsweaver`.
 - Settings: `/etc/dnsweaver/dnsweaver.env`. Fill in a source and a DNS provider as described in [Configure discovery and DNS](#configure-discovery-and-dns), then run `systemctl enable --now dnsweaver`. The service is not enabled until you do.
-- Updates: run `update` inside the container. When the service is enabled, the script first validates your settings with the new version as the `dnsweaver` user and keeps the installed version if validation fails. It keeps the replaced binary as `/opt/dnsweaver/dnsweaver.previous` and restarts the service if it was running.
+- Updates: run `update` inside the container. It installs the newest stable release of the major version you run, so a 3.x install stays on 3.x after 4.0.0 ships. When the service is enabled, the script first validates your settings with the new version as the `dnsweaver` user and keeps the installed version if validation fails. It keeps the replaced binary as `/opt/dnsweaver/dnsweaver.previous` and restarts the service if it was running.
+- Moving to a new major version: when one is out, `update` names it and the upgrade guide. A new major can need provider setup that `--validate` does not check, so read the guide first, then run `DNSWEAVER_MAJOR=4 update`. Before it moves a 3.x install to 4.x, the script runs `dnsweaver config check` on your settings and stops if it reports anything. That check needs 3.7.0 or later, so run `update` on 3.x first.
 
 ## Install manually
 

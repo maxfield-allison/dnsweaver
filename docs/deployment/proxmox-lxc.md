@@ -21,8 +21,20 @@ Inside the container the script installs the latest release the same way as the 
 
 - Binary: `/opt/dnsweaver/dnsweaver`, linked from `/usr/local/bin/dnsweaver`.
 - Settings: `/etc/dnsweaver/dnsweaver.env`. Fill in a source and a DNS provider as described in [Configure discovery and DNS](#configure-discovery-and-dns), then run `systemctl enable --now dnsweaver`. The service is not enabled until you do.
-- Updates: run `update` inside the container. It installs the newest stable release of the major version you run, so a 3.x install stays on 3.x after 4.0.0 ships. When the service is enabled, the script first validates your settings with the new version as the `dnsweaver` user and keeps the installed version if validation fails. It keeps the replaced binary as `/opt/dnsweaver/dnsweaver.previous` and restarts the service if it was running.
-- Moving to a new major version: when one is out, `update` names it and the upgrade guide. A new major can need provider setup that `--validate` does not check, so read the guide first, then run `DNSWEAVER_MAJOR=4 update`. Before it moves a 3.x install to 4.x, the script runs `dnsweaver config check` on your settings and stops if it reports anything. That check needs 3.7.0 or later, so run `update` on 3.x first.
+- Updates: run `update` inside the container. When the service is enabled, the script first validates your settings with the new version as the `dnsweaver` user and keeps the installed version if validation fails. It keeps the replaced binary as `/opt/dnsweaver/dnsweaver.previous`. If the service was running, it restarts it and puts the previous binary back if the new version does not stay up for 10 seconds.
+- Major versions: when a new major is out, `update` shows its upgrade guide and asks whether to stay on your major version, which is the default, or move to the new one. Without a terminal it stays, so a 3.x install keeps getting 3.x releases after 4.0.0 ships. `DNSWEAVER_MAJOR=4 update` moves without the menu.
+
+### Move from 3.x to 4.x with the helper script
+
+Read the [upgrade guide](../upgrading/4.0.md) first, because the script cannot check everything your providers need. When you choose 4.x, `update`:
+
+1. Installs the newest 3.x release. This is the version that stays if a later step stops the move. The check needs 3.7.0 or later.
+2. Runs `dnsweaver config check` on `/etc/dnsweaver/dnsweaver.env`. If 4.0 reads some values differently, it lists them and offers to rewrite them with `--write`, which saves a `.bak` copy first. It stops if you decline or if a value, such as a typo, needs your decision.
+3. Stops if the running service logged that a Pi-hole instance uses v5 API mode, which 4.0 removes.
+4. Asks you to confirm that you read the guide, unless you set `DNSWEAVER_MAJOR=4`.
+5. Validates, installs and restarts as in any update.
+
+Without a terminal the script does not rewrite settings: it lists them and stops. The check does not read a dnsweaver YAML file; step 5 validates it with the new version.
 
 ## Install manually
 

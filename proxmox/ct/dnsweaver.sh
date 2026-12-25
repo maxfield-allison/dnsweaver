@@ -41,6 +41,141 @@ variables
 color
 catch_errors
 
+DNSWEAVER_ENV=/etc/dnsweaver/dnsweaver.env
+DNSWEAVER_DOCS=https://maxfield-allison.github.io/dnsweaver
+
+# Runs a dnsweaver binary the way the service does: same user, same settings.
+function dnsweaver_as_service() {
+  systemd-run --quiet --wait --pipe --collect -p User=dnsweaver -p Group=dnsweaver \
+    -p EnvironmentFile="$DNSWEAVER_ENV" "$@" </dev/null 2>&1
+}
+
+# Restarts the service and succeeds only if that same start is still up 10 seconds later.
+function dnsweaver_restart() {
+  local start
+  systemctl restart dnsweaver || return 1
+  start=$(systemctl show -p InvocationID --value dnsweaver)
+  sleep 10
+  systemctl is-active -q dnsweaver && [[ "$(systemctl show -p InvocationID --value dnsweaver)" == "$start" ]]
+}
+
+# Installs one release (version without the v). Any failure keeps or restores the installed version.
+function dnsweaver_install() {
+  local release="$1" asset tmp output previous
+  asset="dnsweaver-v${release}-linux-$(arch_resolve amd64 arm64).tar.gz"
+  previous=$(cat ~/.dnsweaver)
+  tmp=$(mktemp -d)
+
+  msg_info "Downloading DNSweaver v${release}"
+  if ! curl -fsSL --retry 3 -o "$tmp/$asset" "https://github.com/maxfield-allison/dnsweaver/releases/download/v${release}/$asset" ||
+    ! curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "https://github.com/maxfield-allison/dnsweaver/releases/download/v${release}/SHA256SUMS"; then
+    rm -rf "$tmp"
+    msg_error "Could not download DNSweaver v${release}"
+    exit 1
+  fi
+  msg_ok "Downloaded DNSweaver v${release}"
+
+  msg_info "Verifying DNSweaver"
+  if ! (cd "$tmp" &&
+    awk -v asset="$asset" '$2 == asset {print; found++} END {exit found != 1}' SHA256SUMS >"$asset.sha256" &&
+    sha256sum --check --strict --status "$asset.sha256" &&
+    tar -xzf "$asset" dnsweaver); then
+    rm -rf "$tmp"
+    msg_error "The DNSweaver archive does not match SHA256SUMS of its release"
+    exit 1
+  fi
+  install -m 0755 "$tmp/dnsweaver" /opt/dnsweaver/dnsweaver.new
+  rm -rf "$tmp"
+  msg_ok "Verified DNSweaver"
+
+  # A configured service must accept its settings under the new version before the swap.
+  if systemctl is-enabled -q dnsweaver 2>/dev/null || systemctl is-active -q dnsweaver; then
+    msg_info "Validating configuration with v${release}"
+    if ! output=$(dnsweaver_as_service /opt/dnsweaver/dnsweaver.new --validate); then
+      rm -f /opt/dnsweaver/dnsweaver.new
+      msg_error "v${release} rejects ${DNSWEAVER_ENV}; v${previous} stays installed"
+      echo "$output"
+      exit 1
+    fi
+    msg_ok "Validated configuration"
+  fi
+
+  # The rename keeps the running binary intact; dnsweaver.previous allows a rollback.
+  msg_info "Installing DNSweaver v${release}"
+  cp -p /opt/dnsweaver/dnsweaver /opt/dnsweaver/dnsweaver.previous
+  mv -T /opt/dnsweaver/dnsweaver.new /opt/dnsweaver/dnsweaver
+  echo "$release" >~/.dnsweaver
+  msg_ok "Installed DNSweaver v${release}"
+
+  if systemctl is-active -q dnsweaver; then
+    msg_info "Restarting Service"
+    if ! dnsweaver_restart; then
+      output=$(journalctl -u dnsweaver -n 15 --no-pager -o cat 2>/dev/null) || true
+      cp -p /opt/dnsweaver/dnsweaver.previous /opt/dnsweaver/dnsweaver.new
+      mv -T /opt/dnsweaver/dnsweaver.new /opt/dnsweaver/dnsweaver
+      echo "$previous" >~/.dnsweaver
+      msg_error "The service did not stay up on v${release}; v${previous} is back"
+      echo "$output"
+      if dnsweaver_restart; then
+        msg_ok "Restarted Service on v${previous}"
+      else
+        msg_error "The service does not start on v${previous} either; see: journalctl -u dnsweaver"
+      fi
+      exit 1
+    fi
+    msg_ok "Restarted Service"
+  fi
+}
+
+# 4.0 reads some true/false settings differently and drops Pi-hole v5 API mode.
+# Runs on the installed 3.x, which still knows how it reads each value.
+function dnsweaver_prepare_v4() {
+  local bin=/opt/dnsweaver/dnsweaver output
+
+  # Older releases have no "config check" and would start the daemon instead.
+  if dpkg --compare-versions "$(cat ~/.dnsweaver)" lt 3.7.0; then
+    msg_error "Moving to v4 needs DNSweaver 3.7.0 or later, which checks the settings first"
+    exit 1
+  fi
+
+  msg_info "Checking settings for v4"
+  if output=$("$bin" config check --no-env --env-file "$DNSWEAVER_ENV" 2>&1); then
+    msg_ok "Checked settings for v4"
+  else
+    msg_warn "v4 reads some settings in ${DNSWEAVER_ENV} differently:"
+    echo "$output"
+    if ! prompt_confirm "Rewrite them to keep today's behavior? A backup is saved first." "n" 120; then
+      msg_error "Settings need changes before v4; v$(cat ~/.dnsweaver) stays installed"
+      exit 1
+    fi
+    if ! output=$("$bin" config check --no-env --env-file "$DNSWEAVER_ENV" --write 2>&1); then
+      msg_error "Some settings need a decision from you; v$(cat ~/.dnsweaver) stays installed"
+      echo "$output"
+      exit 1
+    fi
+    echo "$output"
+    msg_ok "Rewrote settings for v4"
+  fi
+
+  # systemd parses the file its own way, so check the values the service really gets.
+  if ! output=$(dnsweaver_as_service "$bin" config check); then
+    msg_error "v4 reads some values the service gets differently; v$(cat ~/.dnsweaver) stays installed"
+    echo "$output"
+    exit 1
+  fi
+
+  # config check does not cover Pi-hole; 3.7.0 and later log a warning at startup.
+  if systemctl is-active -q dnsweaver &&
+    journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value dnsweaver)" 2>/dev/null |
+    grep "Pi-hole v5 API mode is deprecated"; then
+    msg_error "v4 has no Pi-hole v5 API mode. Move to Pi-hole v6 or file mode first; v$(cat ~/.dnsweaver) stays installed"
+    exit 1
+  fi
+  if grep -Eiq '^[^#]*_TYPE=.?pihole' "$DNSWEAVER_ENV"; then
+    msg_warn "v4 has no Pi-hole v5 API mode. Make sure your Pi-hole runs v6 or the instance uses file mode."
+  fi
+}
+
 function update_script() {
   header_info
   check_container_storage
@@ -56,113 +191,78 @@ function update_script() {
     DNSWEAVER_RUNNING=$(awk '{sub(/^v/, "", $2); print $2}' <<<"$DNSWEAVER_RUNNING")
     [[ "$DNSWEAVER_RUNNING" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && echo "$DNSWEAVER_RUNNING" >~/.dnsweaver
   fi
-
-  # Stay on the installed major version. A new major can need provider setup that
-  # --validate does not catch, so moving to it takes DNSWEAVER_MAJOR=<n> update.
-  DNSWEAVER_CURRENT=$(cat ~/.dnsweaver 2>/dev/null)
-  if [[ ! "$DNSWEAVER_CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+  CURRENT=$(cat ~/.dnsweaver 2>/dev/null) || true
+  if [[ ! "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
     msg_error "Could not determine the installed DNSweaver version"
     exit 1
   fi
-  DNSWEAVER_INSTALLED_MAJOR="${DNSWEAVER_CURRENT%%.*}"
-  DNSWEAVER_MAJOR="${DNSWEAVER_MAJOR:-$DNSWEAVER_INSTALLED_MAJOR}"
-  if [[ ! "$DNSWEAVER_MAJOR" =~ ^[0-9]+$ ]] || ((DNSWEAVER_MAJOR < DNSWEAVER_INSTALLED_MAJOR)); then
-    msg_error "DNSWEAVER_MAJOR must be a major version of ${DNSWEAVER_INSTALLED_MAJOR} or higher"
-    exit 1
-  fi
+  MAJOR="${CURRENT%%.*}"
 
   ensure_dependencies jq
-  DNSWEAVER_RELEASES=$(mktemp)
-  if ! github_api_call "https://api.github.com/repos/maxfield-allison/dnsweaver/releases?per_page=100" "$DNSWEAVER_RELEASES"; then
-    rm -f "$DNSWEAVER_RELEASES"
+  RELEASES_JSON=$(mktemp)
+  if ! github_api_call "https://api.github.com/repos/maxfield-allison/dnsweaver/releases?per_page=100" "$RELEASES_JSON"; then
+    rm -f "$RELEASES_JSON"
     msg_error "Could not list DNSweaver releases"
     exit 1
   fi
   # Stable releases only, newest first.
-  mapfile -t DNSWEAVER_STABLE < <(jq -r '.[] | select((.draft or .prerelease) | not) | .tag_name' "$DNSWEAVER_RELEASES" |
-    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr)
-  rm -f "$DNSWEAVER_RELEASES"
-  DNSWEAVER_TARGET=$(printf '%s\n' "${DNSWEAVER_STABLE[@]}" | grep -m1 "^v${DNSWEAVER_MAJOR}\.") || true
-  if [[ -z "$DNSWEAVER_TARGET" ]]; then
-    msg_error "No stable v${DNSWEAVER_MAJOR} release of DNSweaver found"
-    exit 1
-  fi
-  DNSWEAVER_NEWEST_MAJOR="${DNSWEAVER_STABLE[0]#v}"
-  DNSWEAVER_NEWEST_MAJOR="${DNSWEAVER_NEWEST_MAJOR%%.*}"
-  # Pin the release only when a newer major exists; otherwise the newest release is the target.
-  DNSWEAVER_PIN=()
-  if ((DNSWEAVER_NEWEST_MAJOR > DNSWEAVER_MAJOR)); then
-    DNSWEAVER_PIN=("$DNSWEAVER_TARGET" "staying on v${DNSWEAVER_MAJOR}")
-    msg_warn "DNSweaver ${DNSWEAVER_STABLE[0]} is out. This update stays on v${DNSWEAVER_MAJOR}."
-    msg_warn "Read https://maxfield-allison.github.io/dnsweaver/upgrading/${DNSWEAVER_NEWEST_MAJOR}.0/ and then run: DNSWEAVER_MAJOR=${DNSWEAVER_NEWEST_MAJOR} update"
-  fi
+  RELEASES=$(jq -r '.[] | select((.draft or .prerelease) | not) | .tag_name' "$RELEASES_JSON" |
+    grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr) || true
+  rm -f "$RELEASES_JSON"
+  SAME=$(grep -m1 "^v${MAJOR}\." <<<"$RELEASES") || true
+  # The next major, not the newest: each one has its own upgrade guide.
+  NEXT_MAJOR=$(awk -F'[v.]' -v major="$MAJOR" '$2 > major + 0 {next_major = $2} END {print next_major}' <<<"$RELEASES")
+  NEXT=""
+  [[ -n "$NEXT_MAJOR" ]] && NEXT=$(grep -m1 "^v${NEXT_MAJOR}\." <<<"$RELEASES")
 
-  if check_for_gh_release "dnsweaver" "maxfield-allison/dnsweaver" "${DNSWEAVER_PIN[@]}"; then
-    RELEASE="${CHECK_UPDATE_RELEASE#v}"
-
-    # dnsweaver 3.7.0 and later can list the settings that 4.0 reads differently.
-    if ((DNSWEAVER_INSTALLED_MAJOR == 3 && DNSWEAVER_MAJOR >= 4)); then
-      msg_info "Checking settings for v${DNSWEAVER_MAJOR}"
-      if ! DNSWEAVER_FINDINGS=$(/opt/dnsweaver/dnsweaver config check --env-file /etc/dnsweaver/dnsweaver.env 2>&1); then
-        msg_error "Settings need changes before v${DNSWEAVER_MAJOR}; the installed version stays"
-        echo "$DNSWEAVER_FINDINGS"
-        echo "This check needs DNSweaver 3.7.0 or later: run update without DNSWEAVER_MAJOR first."
-        exit 1
-      fi
-      msg_ok "Settings ready for v${DNSWEAVER_MAJOR}"
-    fi
-    ASSET="dnsweaver-v${RELEASE}-linux-$(arch_resolve amd64 arm64).tar.gz"
-    DNSWEAVER_TMP=$(mktemp -d)
-
-    msg_info "Downloading DNSweaver v${RELEASE}"
-    if ! curl -fsSL --retry 3 -o "$DNSWEAVER_TMP/$ASSET" "https://github.com/maxfield-allison/dnsweaver/releases/download/v${RELEASE}/$ASSET" ||
-      ! curl -fsSL --retry 3 -o "$DNSWEAVER_TMP/SHA256SUMS" "https://github.com/maxfield-allison/dnsweaver/releases/download/v${RELEASE}/SHA256SUMS"; then
-      rm -rf "$DNSWEAVER_TMP"
-      msg_error "Could not download DNSweaver v${RELEASE}"
+  # A new major can need setup that --validate does not check, so update moves to
+  # it only on request: DNSWEAVER_MAJOR=<n>, or the menu. Without a terminal, stay.
+  MOVE=no
+  if [[ -n "${DNSWEAVER_MAJOR:-}" && "$DNSWEAVER_MAJOR" != "$MAJOR" ]]; then
+    if [[ -z "$NEXT" || "$DNSWEAVER_MAJOR" != "$NEXT_MAJOR" ]]; then
+      msg_error "Cannot move from v${MAJOR} to DNSWEAVER_MAJOR=${DNSWEAVER_MAJOR}; next major with a stable release: ${NEXT:-none}"
       exit 1
     fi
-    msg_ok "Downloaded DNSweaver v${RELEASE}"
+    MOVE=yes
+  elif [[ -n "$NEXT" ]]; then
+    msg_warn "DNSweaver ${NEXT} is out. You run v${CURRENT}."
+    msg_warn "Upgrade guide: ${DNSWEAVER_DOCS}/upgrading/${NEXT_MAJOR}.0/"
+    if [[ -z "${DNSWEAVER_MAJOR:-}" ]]; then
+      STAY_OPTION="Stay on v${MAJOR} (newest: ${SAME:-v$CURRENT})"
+      MOVE_OPTION="Move to ${NEXT}"
+      [[ "$(prompt_select "Which version do you want?" 1 60 "$STAY_OPTION" "$MOVE_OPTION")" == "$MOVE_OPTION" ]] && MOVE=ask
+    fi
+    [[ "$MOVE" == "no" ]] && msg_warn "Staying on v${MAJOR}. To move later, run: DNSWEAVER_MAJOR=${NEXT_MAJOR} update"
+  fi
 
-    msg_info "Verifying DNSweaver"
-    if ! (cd "$DNSWEAVER_TMP" &&
-      awk -v asset="$ASSET" '$2 == asset {print; found++} END {exit found != 1}' SHA256SUMS >"$ASSET.sha256" &&
-      sha256sum --check --strict --status "$ASSET.sha256" &&
-      tar -xzf "$ASSET" dnsweaver); then
-      rm -rf "$DNSWEAVER_TMP"
-      msg_error "The DNSweaver archive does not match SHA256SUMS of its release"
+  if [[ "$MOVE" == "no" ]]; then
+    if [[ -z "$SAME" ]]; then
+      msg_error "No stable v${MAJOR} release of DNSweaver found"
       exit 1
     fi
-    install -m 0755 "$DNSWEAVER_TMP/dnsweaver" /opt/dnsweaver/dnsweaver.new
-    rm -rf "$DNSWEAVER_TMP"
-    msg_ok "Verified DNSweaver"
-
-    # A configured service must accept its settings under the new version before the swap.
-    if systemctl is-enabled -q dnsweaver 2>/dev/null || systemctl is-active -q dnsweaver; then
-      msg_info "Validating configuration with v${RELEASE}"
-      if ! DNSWEAVER_VALIDATION=$(systemd-run --quiet --wait --pipe --collect -p User=dnsweaver -p Group=dnsweaver \
-        -p EnvironmentFile=/etc/dnsweaver/dnsweaver.env /opt/dnsweaver/dnsweaver.new --validate 2>&1); then
-        rm -f /opt/dnsweaver/dnsweaver.new
-        msg_error "v${RELEASE} rejects /etc/dnsweaver/dnsweaver.env; the installed version stays"
-        echo "$DNSWEAVER_VALIDATION"
-        exit 1
-      fi
-      msg_ok "Validated configuration"
+    # Pin the release only when a newer major exists; otherwise the newest release is the target.
+    PIN=()
+    [[ -n "$NEXT" ]] && PIN=("$SAME" "staying on v${MAJOR}")
+    if check_for_gh_release "dnsweaver" "maxfield-allison/dnsweaver" "${PIN[@]}"; then
+      dnsweaver_install "${CHECK_UPDATE_RELEASE#v}"
+      msg_ok "Updated successfully!"
     fi
-
-    # The rename keeps the running binary intact; dnsweaver.previous allows a rollback.
-    msg_info "Installing DNSweaver v${RELEASE}"
-    cp -p /opt/dnsweaver/dnsweaver /opt/dnsweaver/dnsweaver.previous
-    mv -T /opt/dnsweaver/dnsweaver.new /opt/dnsweaver/dnsweaver
-    echo "$RELEASE" >~/.dnsweaver
-    msg_ok "Installed DNSweaver v${RELEASE}"
-
-    if systemctl is-active -q dnsweaver; then
-      msg_info "Restarting Service"
-      systemctl restart dnsweaver
-      msg_ok "Restarted Service"
-    fi
-    msg_ok "Updated successfully!"
+    exit
   fi
+
+  # Go through the newest release of the installed major: it has the latest checks
+  # for the move, and it is what stays if the move stops.
+  if [[ -n "$SAME" ]] && dpkg --compare-versions "$CURRENT" lt "${SAME#v}"; then
+    dnsweaver_install "${SAME#v}"
+  fi
+  ((MAJOR == 3)) && dnsweaver_prepare_v4
+  if [[ "$MOVE" == "ask" ]] &&
+    ! prompt_confirm "Have you read the upgrade guide, and install ${NEXT} now?" "n" 120; then
+    msg_ok "Stayed on v$(cat ~/.dnsweaver)"
+    exit
+  fi
+  dnsweaver_install "${NEXT#v}"
+  msg_ok "Updated successfully!"
   exit
 }
 

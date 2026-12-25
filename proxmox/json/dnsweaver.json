@@ -42,7 +42,7 @@
       "type": "warning"
     },
     {
-      "text": "Run `update` inside the container to install a new release. It validates your configuration with the new version first and keeps the old binary as /opt/dnsweaver/dnsweaver.previous.",
+      "text": "Run `update` inside the container to install a new release. It validates your configuration with the new version first and keeps the old binary as /opt/dnsweaver/dnsweaver.previous. It moves to a new major version only when you choose it.",
       "type": "info"
     }
   ]

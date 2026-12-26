@@ -341,6 +341,12 @@ type Hostname struct {
 	// routing unchanged. A record-specific Provider takes precedence, but both
 	// forms remain subject to the operator's domain and metadata scope.
 	Instances []string
+
+	// Held marks a claim from a workload whose addresses could not be read
+	// (workload.Workload.AddressesUnavailable). The reconciler keeps every
+	// existing record at the name on each routed backend and writes nothing
+	// there this cycle.
+	Held bool
 }
 
 // HasRecordHints returns true if this hostname has any record hints set.

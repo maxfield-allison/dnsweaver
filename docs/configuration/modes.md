@@ -144,6 +144,12 @@ providers:
     type: cloudflare
     mode: additive
     domains: ["*.example.com"]
+    # "*.example.com" also matches names below home.example.com
+    exclude_domains:
+      - "home.example.com"
+      - "*.home.example.com"
+      - "containers.internal.example.com"
+      - "*.containers.internal.example.com"
 
   # Dedicated container zone: authoritative
   - name: containers
@@ -158,6 +164,7 @@ Or via environment variables:
 DNSWEAVER_INSTANCES=internal,public,containers
 DNSWEAVER_INTERNAL_MODE=managed
 DNSWEAVER_PUBLIC_MODE=additive
+DNSWEAVER_PUBLIC_EXCLUDE_DOMAINS=home.example.com,*.home.example.com,containers.internal.example.com,*.containers.internal.example.com
 DNSWEAVER_CONTAINERS_MODE=authoritative
 ```
 

@@ -157,6 +157,11 @@ func (r *Registry) ExtractAllWithStatus(ctx context.Context, w workload.Workload
 			hostnames = append(Hostnames(nil), hostnames...)
 			applyWorkloadInstances(hostnames, instances)
 			applyWorkloadAdoptionHint(hostnames, workloadAdopt)
+			if w.AddressesUnavailable {
+				for i := range hostnames {
+					hostnames[i].Held = true
+				}
+			}
 			r.logger.Debug("source extracted hostnames",
 				slog.String("source", src.Name()),
 				slog.Int("count", len(hostnames)),

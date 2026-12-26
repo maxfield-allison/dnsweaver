@@ -135,6 +135,20 @@ func TestReconcile_DiscoveryFailureRetainsDNSUntilConfirmedRemoval(t *testing.T)
 func discoveryLifecycleReconciler(t *testing.T, lister workload.Lister) (*Reconciler, *testMockProvider) {
 	t.Helper()
 	backend := newTestMockProvider("dns")
+	return discoveryLifecycleReconcilerWith(t, lister, backend), backend
+}
+
+// discoveryLifecycleReconcilerWith builds a fresh reconciler over an existing
+// backend, as a restarted process would see it.
+func discoveryLifecycleReconcilerWith(t *testing.T, lister workload.Lister, backend *testMockProvider) *Reconciler {
+	t.Helper()
+	return discoveryLifecycleReconcilerMode(t, lister, backend, proxmoxsource.TargetModeInstance)
+}
+
+// discoveryLifecycleReconcilerMode is discoveryLifecycleReconcilerWith with
+// the Proxmox source's target mode chosen by the caller.
+func discoveryLifecycleReconcilerMode(t *testing.T, lister workload.Lister, backend *testMockProvider, mode proxmoxsource.TargetMode) *Reconciler {
+	t.Helper()
 	providers := testProviderRegistry(quietLogger(), backend)
 	if err := providers.CreateInstance(provider.ProviderInstanceConfig{
 		Name: "dns", TypeName: "mock", RecordType: provider.RecordTypeA,
@@ -146,13 +160,13 @@ func discoveryLifecycleReconciler(t *testing.T, lister workload.Lister) (*Reconc
 	for _, src := range []source.Source{
 		dnsweaversource.New(dnsweaversource.WithLogger(quietLogger())),
 		kubernetessource.New(kubernetessource.WithLogger(quietLogger())),
-		proxmoxsource.New(proxmoxsource.WithDomain("example.com"), proxmoxsource.WithTargetMode(proxmoxsource.TargetModeInstance)),
+		proxmoxsource.New(proxmoxsource.WithDomain("example.com"), proxmoxsource.WithTargetMode(mode)),
 	} {
 		if err := sources.Register(src); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return New([]workload.Lister{lister}, sources, providers, WithConfig(DefaultConfig()), WithLogger(quietLogger())), backend
+	return New([]workload.Lister{lister}, sources, providers, WithConfig(DefaultConfig()), WithLogger(quietLogger()))
 }
 
 func proxmoxDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecycle {

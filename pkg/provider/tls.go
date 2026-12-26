@@ -50,7 +50,7 @@ func extractTLSConfig(cfgMap map[string]string, instance string) (*httputil.TLSC
 	if v, ok := cfgMap[tlsKeySkipVerify]; ok && v != "" {
 		parsed, err := settings.TLSSkipVerify.Read(tlsKeySkipVerify, v, false)
 		if err != nil {
-			return nil, fmt.Errorf("TLS_SKIP_VERIFY for instance %q has invalid boolean %q", instance, v)
+			return nil, fmt.Errorf("TLS_SKIP_VERIFY for instance %q: %w", instance, err)
 		}
 		tls.InsecureSkip = parsed
 	}

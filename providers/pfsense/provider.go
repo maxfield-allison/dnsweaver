@@ -182,9 +182,8 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 
 // Create adds or extends a host override. TXT records are silently skipped
 // (pfSense host overrides do not support TXT). On the Unbound resolver a new
-// IP is merged into an existing (host, domain) override; on the Dnsmasq
-// forwarder, which stores a single IP per override, a conflicting second IP is
-// reported as an error.
+// IP can extend an existing (host, domain) override owned by this instance.
+// The Dnsmasq forwarder stores a single IP per override and rejects a second IP.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 	switch record.Type {
 	case provider.RecordTypeA, provider.RecordTypeAAAA:
@@ -196,6 +195,11 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		return nil
 	default:
 		return fmt.Errorf("%s records are not supported by the pfsense provider (v1: A/AAAA only)", record.Type)
+	}
+
+	if !canMarkOwnership(p.name) {
+		return fmt.Errorf("cannot create pfSense host override %s: choose a DNSweaver instance name without whitespace or pipes to write an unambiguous ownership marker",
+			record.Hostname)
 	}
 
 	if net.ParseIP(record.Target) == nil {
@@ -213,9 +217,9 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 	}
 
 	switch {
-	case found && !isOwnedBy(existing.Descr):
-		return fmt.Errorf("refusing to modify host override %s: it exists on pfsense but is not managed by dnsweaver (description %q)",
-			record.Hostname, existing.Descr)
+	case found && !ownedByInstance(existing.Descr, p.name):
+		return fmt.Errorf("refusing to modify pfSense host override %s: its description is not the exact ownership marker for DNSweaver instance %q",
+			record.Hostname, p.name)
 	case found && existing.containsIP(record.Target):
 		// Already present — nothing to do.
 		return nil
@@ -224,7 +228,6 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 			record.Hostname, existing.IPs)
 	case found:
 		existing.IPs = append(existing.IPs, record.Target)
-		existing.Descr = ownershipDescription(p.name)
 		if err := p.client.update(ctx, existing); err != nil {
 			return fmt.Errorf("creating record %s: %w", record.Hostname, err)
 		}

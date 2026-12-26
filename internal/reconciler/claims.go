@@ -11,15 +11,18 @@ import (
 )
 
 type extractedClaims struct {
-	Claims   []*source.Hostname
-	Unique   map[string]*source.Hostname
-	Complete bool
+	Claims []*source.Hostname
+	// TTLs of equivalent declarations discarded during source selection.
+	CollapsedTTLs map[*source.Hostname][]int
+	Unique        map[string]*source.Hostname
+	Complete      bool
 }
 
 func (r *Reconciler) extractClaims(ctx context.Context, workloads []workload.Workload, result *Result) extractedClaims {
 	extracted := extractedClaims{
-		Unique:   make(map[string]*source.Hostname),
-		Complete: true,
+		Unique:        make(map[string]*source.Hostname),
+		CollapsedTTLs: make(map[*source.Hostname][]int),
+		Complete:      true,
 	}
 	origins := make(map[string]string)
 	reportedDuplicates := make(map[string]struct{})
@@ -30,7 +33,7 @@ func (r *Reconciler) extractClaims(ctx context.Context, workloads []workload.Wor
 			extracted.Complete = false
 		}
 		valid := r.validateClaims(hostnames, currentWorkload.Name, false, result)
-		selected := selectClaimsWithinWorkload(valid)
+		selected := selectClaimsWithinWorkload(valid, extracted.CollapsedTTLs)
 		for _, claim := range selected {
 			normalized := claim.NormalizedName()
 			if firstWorkload, exists := origins[normalized]; exists && firstWorkload != currentWorkload.Name {
@@ -57,7 +60,7 @@ func (r *Reconciler) extractClaims(ctx context.Context, workloads []workload.Wor
 		extracted.Complete = false
 	}
 	validFiles := r.validateClaims(fileHostnames, "", true, result)
-	for _, claim := range selectClaimsWithinWorkload(validFiles) {
+	for _, claim := range selectClaimsWithinWorkload(validFiles, extracted.CollapsedTTLs) {
 		extracted.Claims = append(extracted.Claims, claim)
 		extracted.addUnique(claim)
 	}
@@ -98,7 +101,7 @@ func (e *extractedClaims) addUnique(claim *source.Hostname) {
 // selectClaimsWithinWorkload preserves distinct record members declared by one
 // workload while retaining the existing precedence rule between a bare source
 // claim and a record-specific claim for the same hostname.
-func selectClaimsWithinWorkload(hostnames source.Hostnames) []*source.Hostname {
+func selectClaimsWithinWorkload(hostnames source.Hostnames, collapsedTTLs map[*source.Hostname][]int) []*source.Hostname {
 	selected := make([]*source.Hostname, 0, len(hostnames))
 	for i := range hostnames {
 		candidate := &hostnames[i]
@@ -130,6 +133,10 @@ func selectClaimsWithinWorkload(hostnames source.Hostnames) []*source.Hostname {
 			existing := selected[index]
 			switch {
 			case sameDeclaredMember(existing, candidate):
+				if collapsedTTLs != nil && existing.RecordHints != nil && candidate.RecordHints != nil &&
+					existing.RecordHints.TTL != candidate.RecordHints.TTL {
+					collapsedTTLs[existing] = append(collapsedTTLs[existing], candidate.RecordHints.TTL)
+				}
 				selected[index] = mergeDuplicateHostname(existing, candidate)
 				merged = true
 			case existing.RecordHints == nil && candidate.RecordHints != nil:

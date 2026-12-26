@@ -47,6 +47,9 @@ func TestNoBooleanParsingOutsideTheCatalog(t *testing.T) {
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			switch {
+			case rel == ".cache":
+				// GitLab CI restores Go dependencies here.
+				return filepath.SkipDir
 			case rel == ".git", rel == "website", rel == "website-tests", rel == "docs-theme", rel == "testdata",
 				rel == "internal/settings", rel == "pkg/envbool", strings.HasPrefix(rel, "docs/"):
 				return filepath.SkipDir

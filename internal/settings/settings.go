@@ -138,7 +138,7 @@ func (s *Spec) Read(variable, raw string, current bool) (bool, error) {
 	case FallbackFalse:
 		return false, nil
 	case FallbackError:
-		return current, fmt.Errorf("%w value %q for %s: %s", envbool.ErrInvalid, raw, variable, strictHint)
+		return current, fmt.Errorf("%w for %s: %s", envbool.ErrInvalid, variable, strictHint)
 	default:
 		return current, nil
 	}
@@ -307,6 +307,15 @@ func (s *Spec) describeToday(raw string, value, current bool) string {
 	return fmt.Sprintf("does not recognize it and keeps %t", current)
 }
 
+// DisplayValue keeps invalid input out of migration reports and startup logs.
+// An operator may have supplied unrelated configuration in a boolean field.
+func (f Finding) DisplayValue() string {
+	if f.Unrecognized {
+		return "[invalid]"
+	}
+	return f.Value
+}
+
 // Message is the one-line warning for a finding.
 func (f *Finding) Message() string {
 	var advice string
@@ -319,7 +328,7 @@ func (f *Finding) Message() string {
 		advice = fmt.Sprintf("Set %s=%s to keep today's behavior.", f.Variable, f.Replacement)
 	}
 	return fmt.Sprintf("%s=%q: dnsweaver 3.x %s; dnsweaver 4.0 %s. %s See %s.",
-		f.Variable, f.Value, f.Today, f.Next, advice, GuidePath)
+		f.Variable, f.DisplayValue(), f.Today, f.Next, advice, GuidePath)
 }
 
 // LogFindings writes one warning per finding, with the facts as attributes so
@@ -328,7 +337,7 @@ func LogFindings(logger *slog.Logger, findings []Finding) {
 	for _, f := range findings {
 		logger.Warn("setting will be read differently in dnsweaver 4.0",
 			slog.String("variable", f.Variable),
-			slog.String("value", f.Value),
+			slog.String("value", f.DisplayValue()),
 			slog.String("today", "dnsweaver 3.x "+f.Today),
 			slog.String("in_4_0", "dnsweaver 4.0 "+f.Next),
 			slog.String("replacement", f.Replacement),

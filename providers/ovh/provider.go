@@ -298,7 +298,8 @@ func (p *Provider) findRecord(ctx context.Context, record provider.Record) (*ovh
 		if err != nil {
 			return nil, fmt.Errorf("getting record %d: %w", id, err)
 		}
-		if ovhTargetsEqual(record.Type, rec.Target, wantTarget) {
+		// An apex lookup has no subdomain filter and can return other names.
+		if strings.EqualFold(rec.SubDomain, subDomain) && ovhTargetsEqual(record.Type, rec.Target, wantTarget) {
 			return rec, nil
 		}
 	}

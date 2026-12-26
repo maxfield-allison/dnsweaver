@@ -229,7 +229,7 @@ func applyProviderEnv(cfg *ProviderInstanceConfig) []*ConfigError {
 		if parsed, err := settings.InstanceAdoptExisting.Read(prefix+"ADOPT_EXISTING", value, false); err == nil {
 			cfg.AdoptExisting = &parsed
 		} else {
-			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING", fmt.Sprintf("invalid boolean %q", value), "Use true or false", prefix+"ADOPT_EXISTING=false"))
+			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING", "invalid boolean", "Use true or false", prefix+"ADOPT_EXISTING=false"))
 		}
 	}
 
@@ -239,7 +239,7 @@ func applyProviderEnv(cfg *ProviderInstanceConfig) []*ConfigError {
 		if parsed, err := settings.AdoptExistingAllowOverrides.Read(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", value, false); err == nil {
 			cfg.AdoptExistingAllowOverrides = parsed
 		} else {
-			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", fmt.Sprintf("invalid boolean %q", value), "Use true or false", prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES=false"))
+			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", "invalid boolean", "Use true or false", prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES=false"))
 		}
 	}
 
@@ -404,6 +404,7 @@ var providerConfigFields = []struct {
 	{"RETRY_DELAY", false}, // Webhook-specific
 	{"CONFIG_DIR", false},
 	{"CONFIG_FILE", false},
+	{"STATE_DIR", false},   // Persistent upgrade evidence directory for Pi-hole and AdGuard Home
 	{"API_VERSION", false}, // Pi-hole: auto, v5, v6
 	{"SSH_HOST", false},
 	{"SSH_PORT", false},

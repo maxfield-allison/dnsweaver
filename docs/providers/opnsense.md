@@ -64,13 +64,19 @@ Neither Unbound nor Dnsmasq host overrides expose TXT records, so dnsweaver cann
 Instead, every record dnsweaver creates carries a marker in the OPNsense **description** field:
 
 ```
-dnsweaver:{instance-name}
+dnsweaver:{provider-name}
 ```
 
 Two consequences:
 
-1. **Operator-managed host overrides are always safe.** dnsweaver's `List()` filters to rows that carry its marker, so orphan cleanup can never touch a host override you created by hand in the OPNsense GUI.
-2. **Editing a dnsweaver-managed record's description in the GUI unbinds it from dnsweaver.** If you want to add a note, keep the `dnsweaver:{instance}` prefix and separate your note with ` | ` — the parser tolerates that form.
+1. **Deletion requires the exact description of the current local provider.** dnsweaver checks the current row before deleting it. Rows with edited descriptions, including annotations after the marker, remain in place.
+2. **Creating records requires a provider name without whitespace or pipe characters.** Older descriptions can contain either a longer provider name or an annotation. dnsweaver holds these rows for operator review because it cannot distinguish the two formats safely.
+
+If the provider name is valid, verify the override's owner in OPNsense before removing an annotation to restore the exact marker.
+
+If the configured provider name itself contains whitespace or `|`, restoring its old description will not resume management. Choose a valid new name, update the configuration and only verified rows to match, and check routing and scopes before restarting.
+
+The description marker does not contain `DNSWEAVER_INSTANCE_ID`. Separate processes using the same provider name against one firewall can treat each other's rows as their own. Keep their scopes separate and use distinct provider names; the names alone do not make overlapping scopes safe.
 
 ## Reconfigure Semantics
 

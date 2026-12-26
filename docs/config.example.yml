@@ -107,14 +107,13 @@ sources:
   - name: dnsweaver
 
 # DNS providers
-# Order matters: first matching provider handles the hostname
+# Every provider whose domains match a hostname gets its record
 providers:
   # Internal DNS using Technitium
   - name: internal
     type: technitium
     domains:
       - "*.internal.example.com"
-      - "*.home.example.com"
     record_type: A        # A, AAAA, or CNAME
     target: 192.0.2.100    # Where to point DNS records (your load balancer/gateway IP)
     ttl: 300              # TTL in seconds
@@ -133,14 +132,20 @@ providers:
     type: cloudflare
     domains:
       - "*.example.com"
+    # "*" also matches dots, so "*.example.com" covers every name below it.
+    # Exclude each private subdomain, or its names are published here too.
     exclude_domains:
-      - "*.internal.example.com"    # Don't manage internal subdomains
-      - "*.home.example.com"
+      - "internal.example.com"
+      - "*.internal.example.com"
+      - "local.example.com"
+      - "*.local.example.com"
+      - "custom.example.com"
+      - "*.custom.example.com"
     record_type: CNAME
     target: lb.example.com          # CNAME target
     ttl: 300
     config:
-      api_token: ${CLOUDFLARE_TOKEN}
+      token: ${CLOUDFLARE_TOKEN}
       zone_id: ${CLOUDFLARE_ZONE_ID}
       proxied: "false"              # Cloudflare proxy status
 

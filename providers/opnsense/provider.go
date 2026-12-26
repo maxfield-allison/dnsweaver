@@ -159,9 +159,8 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 
 	records := make([]provider.Record, 0, len(rows))
 	for _, r := range rows {
-		// Skip records dnsweaver didn't create. This is the load-bearing
-		// safety check: without it, orphan cleanup would happily delete
-		// every operator-managed host override in the zone.
+		// Keep other instances' managed records visible for reconciliation.
+		// Delete checks the current owner on the server before mutating a row.
 		if !isOwnedBy(r.Description) {
 			continue
 		}
@@ -215,6 +214,10 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		return fmt.Errorf("%s records are not supported by the opnsense provider (v1: A/AAAA only)", record.Type)
 	}
 
+	if !supportsOwnershipMarker(p.name) {
+		return fmt.Errorf("OPNsense requires a nonempty instance name without whitespace or pipe characters to create records")
+	}
+
 	if net.ParseIP(record.Target) == nil {
 		return fmt.Errorf("opnsense provider requires an IP target for %s, got %q", record.Type, record.Target)
 	}
@@ -263,9 +266,9 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 	return nil
 }
 
-// Delete removes a host override. The record's ProviderID (the OPNsense
-// UUID) is preferred; if empty we fall back to a lookup by (hostname, type,
-// target) so callers who construct records by hand still work.
+// Delete removes a host override after checking its current owner and DNS
+// member. A supplied ProviderID must match the current row; without an ID,
+// the lookup uses the DNS fields.
 func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 	switch record.Type {
 	case provider.RecordTypeA, provider.RecordTypeAAAA:
@@ -276,13 +279,9 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 		return fmt.Errorf("%s records are not supported by the opnsense provider", record.Type)
 	}
 
-	uuid := record.ProviderID
-	if uuid == "" {
-		found, err := p.findUUID(ctx, record)
-		if err != nil {
-			return err
-		}
-		uuid = found
+	uuid, err := p.findUUID(ctx, record)
+	if err != nil {
+		return err
 	}
 	if uuid == "" {
 		return provider.ErrNotFound
@@ -312,10 +311,13 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 	return nil
 }
 
-// findUUID looks up a record by (hostname, type, target). Only searches
-// dnsweaver-owned rows so we can never accidentally delete an operator's
-// host override that happens to share hostname/target.
+// findUUID checks the current search result because a listed UUID does not
+// establish that this instance still owns the same DNS member.
 func (p *Provider) findUUID(ctx context.Context, record provider.Record) (string, error) {
+	if record.ProviderID != "" && net.ParseIP(strings.TrimSpace(record.Target)) == nil {
+		return "", provider.ErrNotFound
+	}
+
 	body, status, err := p.client.do(ctx, p.engine.SearchPath(), newSearchRequest())
 	if err != nil {
 		return "", fmt.Errorf("searching for %s: %w", record.Hostname, err)
@@ -328,8 +330,19 @@ func (p *Provider) findUUID(ctx context.Context, record provider.Record) (string
 		return "", err
 	}
 
-	targetFQDN := strings.TrimSuffix(strings.ToLower(record.Hostname), ".")
+	targetFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(record.Hostname)), ".")
+	var uuid string
+	var sawRequestedUUID bool
 	for _, r := range rows {
+		if r.UUID == "" || (record.ProviderID != "" && r.UUID != record.ProviderID) {
+			continue
+		}
+		if record.ProviderID != "" {
+			if sawRequestedUUID {
+				return "", fmt.Errorf("multiple host overrides with the requested UUID: %w", provider.ErrConflict)
+			}
+			sawRequestedUUID = true
+		}
 		if !ownedByInstance(r.Description, p.name) {
 			continue
 		}
@@ -339,12 +352,16 @@ func (p *Provider) findUUID(ctx context.Context, record provider.Record) (string
 		if !strings.EqualFold(r.Type, string(record.Type)) {
 			continue
 		}
-		if record.Target != "" && !strings.EqualFold(r.Target, record.Target) {
+		member := provider.Record{Type: record.Type, Target: r.Target}
+		if record.Target != "" && !provider.SameRecordMember(member, record) {
 			continue
 		}
-		return r.UUID, nil
+		if uuid != "" {
+			return "", fmt.Errorf("multiple matching host overrides for %s: %w", record.Hostname, provider.ErrConflict)
+		}
+		uuid = r.UUID
 	}
-	return "", nil
+	return uuid, nil
 }
 
 // maybeReconfigure triggers a resolver reload when the configured mode calls

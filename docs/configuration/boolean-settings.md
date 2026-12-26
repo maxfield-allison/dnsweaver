@@ -6,7 +6,7 @@ value in effect.
 
 dnsweaver 4.0 reads every boolean the same way: `true`, `false`, `1`, `0`, `yes`, `no`,
 `on` and `off`, in any case, and a value it does not recognize stops startup. The last column
-shows how 3.x reads each setting. From 3.7.0, check the startup or validation warnings for values
+shows how 3.x reads each setting. From 3.7.1, check the startup or validation warnings for values
 that 4.0 will read differently or reject. An error that prevents configuration loading appears
 before the warning list. Use [`dnsweaver config check`](../upgrading/4.0.md#check-your-configuration)
 to check `.env` and Compose files.

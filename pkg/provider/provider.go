@@ -402,6 +402,9 @@ type Record struct {
 	ProviderID string   // Provider-specific record identifier
 	SRV        *SRVData // SRV-specific data (only set when Type is SRV)
 
+	// TTLUnknown marks an inventory result whose backend did not supply a TTL.
+	TTLUnknown bool `json:"-"`
+
 	// HTTPS holds HTTPS/SVCB record-specific data (only set when Type is HTTPS).
 	HTTPS *HTTPSData
 

@@ -83,7 +83,7 @@ environment:
   - DNSWEAVER_EXTERNAL_RECORD_TYPE=CNAME
   - DNSWEAVER_EXTERNAL_TARGET=proxy.example.com
   - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-  - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=*.home.example.com
+  - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=home.example.com,*.home.example.com
 ```
 
 A service with hostname `app.home.example.com` creates:
@@ -140,7 +140,7 @@ environment:
 
 ## Multi-Instance Coordination
 
-When running **multiple copies of dnsweaver** (not multiple instances within one copy), use distinct `DNSWEAVER_INSTANCE_ID` values and non-conflicting record scopes. This separates ownership namespaces; it does not provide a distributed lock, leader election or active-active coordination:
+When running **multiple copies of dnsweaver** (not multiple instances within one copy), use distinct `DNSWEAVER_INSTANCE_ID` values and non-conflicting record scopes. This separates ownership namespaces; it does not provide a distributed lock, leader election or active-active coordination. If a copy has run without an ID, read [the warning about adding one](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time) first:
 
 ```yaml
 # dnsweaver copy 1 (manages internal DNS)
@@ -171,7 +171,7 @@ This prevents one copy's orphan cleanup from deleting records managed by the oth
 
 Providers without ownership TXT support cannot recover proof of exact-member ownership from DNS after a restart. A running process can retain evidence of records it created or explicitly adopted and use that evidence for later changes and route cleanup. In managed mode with ownership tracking enabled, matching the configured target alone does not grant authority over a pre-existing record.
 
-`DNSWEAVER_INSTANCE_ID` cannot create durable ownership on these providers. Avoid overlapping scopes between independent dnsweaver processes, and review [Operational Modes](modes.md) before enabling adoption.
+`DNSWEAVER_INSTANCE_ID` cannot create durable ownership on these providers. Avoid overlapping scopes between independent dnsweaver processes, and review [Operational Modes](modes.md) before enabling adoption. pfSense and OPNsense store a local provider name in each host override's description, not the global instance ID. Give independent processes distinct provider names on a shared firewall, but do not use that as a substitute for separate source scopes.
 
 #### Records Left Behind by a Restart
 

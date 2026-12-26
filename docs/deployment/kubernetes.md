@@ -35,23 +35,48 @@ kubectl apply -k deploy/kustomize/base/
 
 ## Helm
 
-The first planned OCI chart release is v3.7.0. Once the package is public, use `oci://ghcr.io/maxfield-allison/charts/dnsweaver` in the commands below and pin the release with `--version`. Until then, or for an older release, check out the matching tag and use the local chart path shown below.
+The first planned OCI chart release is v3.7.1. Until it's published, check out `v3.6.1` and use `deploy/helm/dnsweaver/` as the chart path. Skip `v3.7.0` because that tag has no release image.
 
-```bash
-helm install dnsweaver deploy/helm/dnsweaver/ \
-  --namespace dnsweaver --create-namespace \
-  --set config.providers[0].name=internal \
-  --set config.providers[0].type=technitium \
-  --set config.providers[0].domains[0]="*.internal.example.com" \
-  --set config.providers[0].config.url=http://dns:5380 \
-  --set config.providers[0].config.zone=internal.example.com
+The chart has no providers configured by default, and dnsweaver doesn't start without one. Put the provider in `my-values.yaml` and read its credentials from a Kubernetes Secret:
+
+```yaml
+config:
+  providers:
+    - name: internal
+      type: technitium
+      domains:
+        - "*.internal.example.com"
+      record_type: A
+      target: 192.0.2.100
+      config:
+        url: http://dns.example.com:5380
+        zone: internal.example.com
+
+extraEnv:
+  - name: DNSWEAVER_INTERNAL_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: dnsweaver-provider-credentials
+        key: DNSWEAVER_INTERNAL_TOKEN
 ```
 
-Or use a values file:
+Create the Secret, then install the chart:
+
+```bash
+kubectl create namespace dnsweaver
+kubectl -n dnsweaver create secret generic dnsweaver-provider-credentials \
+  --from-literal=DNSWEAVER_INTERNAL_TOKEN=your-token-here
+
+helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver \
+  --version 3.7.1 --namespace dnsweaver \
+  -f my-values.yaml
+```
+
+From a clone, use the local chart path:
 
 ```bash
 helm install dnsweaver deploy/helm/dnsweaver/ \
-  --namespace dnsweaver --create-namespace \
+  --namespace dnsweaver \
   -f my-values.yaml
 ```
 

@@ -71,6 +71,9 @@ curl -H 'X-API-Key: changeme-to-a-strong-key' \
   http://ns1.example.com:8081/api/v1/servers/localhost/zones/example.com.
 ```
 
+!!! note "Before moving to 4.0"
+    Enable `dnsupdate=yes`, restart PowerDNS and make TCP port 53 on the zone's primary reachable from dnsweaver. See [Provider changes in 4.0](../upgrading/4.0.md#provider-changes-in-40).
+
 ## Behavior Notes
 
 - **Zone must pre-exist.** dnsweaver never creates or deletes zones; it only
@@ -79,5 +82,11 @@ curl -H 'X-API-Key: changeme-to-a-strong-key' \
 - **rrset semantics.** PowerDNS groups records by name+type. dnsweaver merges
   individual records into the existing rrset, so multiple values at the same
   name (e.g. round-robin A records) are preserved.
+- **Disabled records.** A disabled member protects its whole name and type
+  from dnsweaver writes, including changes to its siblings or TTL. This also
+  applies to TXT ownership records. Review the disabled entry in PowerDNS and
+  enable or remove it only when you want dnsweaver to manage the set again.
+  PowerDNS reads and writes are separate API requests. Pause dnsweaver while
+  making manual edits to the same record set.
 - **Ownership tracking.** TXT ownership records (`_dnsweaver.<host>`) are
   supported, enabling multi-instance safety.

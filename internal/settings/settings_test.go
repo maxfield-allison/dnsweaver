@@ -317,3 +317,23 @@ func TestAuditStandalone(t *testing.T) {
 		t.Errorf("Message() = %q, want it to ask for a manual choice", f.Message())
 	}
 }
+
+func TestInvalidValuesStayOutOfMigrationOutput(t *testing.T) {
+	const raw = "misplaced-setting-value"
+	for _, spec := range []*Spec{DryRun, TLSSkipVerify, UseTCP} {
+		finding := spec.Audit(spec.Name, raw, false)
+		if finding == nil || !finding.Unrecognized {
+			t.Fatalf("missing finding for %s", spec.Name)
+		}
+		var buf bytes.Buffer
+		LogFindings(slog.New(slog.NewJSONHandler(&buf, nil)), []Finding{*finding})
+		for _, output := range []string{buf.String(), finding.Message()} {
+			if strings.Contains(output, raw) || !strings.Contains(output, "[invalid]") || !strings.Contains(output, spec.Name) {
+				t.Errorf("unsafe or incomplete diagnostic for %s", spec.Name)
+			}
+		}
+	}
+	if _, err := TLSSkipVerify.Read("TLS_SKIP_VERIFY", raw, false); err == nil || strings.Contains(err.Error(), raw) || !strings.Contains(err.Error(), "TLS_SKIP_VERIFY") {
+		t.Error("expected a setting-specific error without the supplied value")
+	}
+}

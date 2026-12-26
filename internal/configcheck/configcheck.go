@@ -339,7 +339,7 @@ func Format(r Result) string {
 		where = fmt.Sprintf("%s:%d", r.Source, r.Var.Line)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s  %s=%s\n", where, r.Finding.Variable, r.Finding.Value)
+	fmt.Fprintf(&b, "%s  %s=%s\n", where, r.Finding.Variable, r.Finding.DisplayValue())
 	fmt.Fprintf(&b, "    dnsweaver 3.x %s; dnsweaver 4.0 %s.\n", r.Finding.Today, r.Finding.Next)
 	switch {
 	case r.Finding.Replacement == "":

@@ -36,8 +36,13 @@ func TestOwnedByInstance(t *testing.T) {
 		want     bool
 	}{
 		{"dnsweaver:edge-fw", "edge-fw", true},
-		{"dnsweaver:edge-fw | user note", "edge-fw", true},
-		{"dnsweaver:edge-fw\nmore", "edge-fw", true},
+		{"dnsweaver:edge-fw | user note", "edge-fw", false},
+		{"dnsweaver:edge-fw\nmore", "edge-fw", false},
+		{"dnsweaver:edge-fw west", "edge-fw west", false},
+		{"dnsweaver:edge-fw|west", "edge-fw|west", false},
+		{"dnsweaver:edge-fw\u00a0west", "edge-fw\u00a0west", false},
+		{"dnsweaver:edge-fw ", "edge-fw", false},
+		{"dnsweaver:", "", false},
 		{"dnsweaver:edge-fw2", "edge-fw", false},
 		{"dnsweaver:other", "edge-fw", false},
 		{"unmanaged", "edge-fw", false},

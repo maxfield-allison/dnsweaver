@@ -166,7 +166,7 @@ func (r *Reconciler) restoreReplacement(ctx context.Context, cache *recordCache,
 // Recovery precedes normal desired-state work and blocks that backend/name
 // for the entire cycle, including orphan sets for the old record type.
 // Recovery at a held name stays pending without writing.
-func (r *Reconciler) retryReplacements(ctx context.Context, cache *recordCache, result *Result, held map[replacementKey]struct{}, complete bool) map[replacementKey]bool {
+func (r *Reconciler) retryReplacements(ctx context.Context, cache *recordCache, result *Result, held map[replacementKey]struct{}, heldStorage map[provider.ProviderIdentity]string, complete bool) map[replacementKey]bool {
 	blocked := make(map[replacementKey]bool)
 	r.mu.Lock()
 	pending := make(map[replacementKey]replacementRecovery, len(r.pendingReplacements))
@@ -177,8 +177,12 @@ func (r *Reconciler) retryReplacements(ctx context.Context, cache *recordCache, 
 	for key, recovery := range pending {
 		blocked[key] = true
 
+		if reason := heldStorage[key.Identity]; reason != "" {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, recovery.Instance, recovery.Removed[0], reason))
+			continue
+		}
 		if _, isHeld := held[key]; isHeld {
-			result.AddAction(memberAction(ActionSkip, StatusSkipped, recovery.Instance, recovery.Removed[0], "replacement recovery held: "+errCNAMEWithOtherTypes))
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, recovery.Instance, recovery.Removed[0], errReplacementHeld))
 			continue
 		}
 		if r.isDryRun() {

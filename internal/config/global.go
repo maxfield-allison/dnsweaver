@@ -570,7 +570,7 @@ func healthListenerFromEnvironment(fallbackAddress string, fallbackAllowNetwork 
 		if err != nil {
 			errs = append(errs, configErrFull(
 				"DNSWEAVER_HEALTH_ALLOW_NETWORK",
-				fmt.Sprintf("invalid boolean %q", configured),
+				"invalid boolean",
 				"Use true only when a non-loopback listener is required and network access is separately restricted",
 				"DNSWEAVER_HEALTH_ALLOW_NETWORK=false",
 			))

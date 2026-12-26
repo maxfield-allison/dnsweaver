@@ -48,7 +48,7 @@ func boolSetting(spec *settings.Spec, variable, value string, current bool) (boo
 	if err != nil {
 		return current, configErrFull(
 			variable,
-			fmt.Sprintf("invalid boolean %q", value),
+			"invalid boolean",
 			"Use one of: true, false, 1, 0, yes, no, on, off",
 			variable+"=false",
 		)

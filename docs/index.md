@@ -206,18 +206,12 @@ flowchart LR
 
     ```bash
     helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver \
-      --namespace dnsweaver --create-namespace \
-      --set config.instances="internal-dns" \
-      --set config.providers.internal-dns.type=technitium \
-      --set config.providers.internal-dns.url=http://dns.internal:5380 \
-      --set config.providers.internal-dns.zone=home.example.com \
-      --set config.providers.internal-dns.recordType=A \
-      --set config.providers.internal-dns.target=192.0.2.100 \
-      --set config.providers.internal-dns.domains="*.home.example.com"
+      --version 3.7.1 --namespace dnsweaver --create-namespace \
+      -f my-values.yaml
     ```
 
     !!! note "Chart availability"
-        The first planned OCI chart release is v3.7.0. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+        The first planned OCI chart release is v3.7.1. Until it's published, check out `v3.6.1` and use `deploy/helm/dnsweaver/` as the chart path. Skip `v3.7.0` because that tag has no release image. The chart has no providers configured by default, so configure at least one in `my-values.yaml` and supply its credentials through a Kubernetes Secret. The [Kubernetes guide](deployment/kubernetes.md#helm) has a complete example.
 
 === "Kubernetes (Kustomize)"
 

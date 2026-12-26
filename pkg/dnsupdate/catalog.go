@@ -37,6 +37,10 @@ const (
 
 	// CatalogTTL is the TTL for catalog records.
 	CatalogTTL = 300
+
+	// Reserve one lookup after the last writable chunk to verify catalog end.
+	catalogMaxChunks       = 1023
+	catalogChunkQueryLimit = catalogMaxChunks + 1
 )
 
 // Catalog provides hostname enumeration for RFC 2136 zones.
@@ -50,7 +54,7 @@ const (
 //	...
 //
 // The catalog is self-describing: chunks are discovered by querying
-// sequentially until NXDOMAIN is returned.
+// sequentially until an owner has no catalog TXT record.
 type Catalog struct {
 	mu     sync.Mutex
 	client *Client
@@ -101,9 +105,15 @@ func (c *Catalog) loadLocked(ctx context.Context) error {
 		slog.String("zone", c.zone),
 	)
 
-	// Query chunks sequentially until NXDOMAIN
-	for chunkIndex := 0; ; chunkIndex++ {
-		name := c.chunkRecordName(chunkIndex)
+	if err := c.checkApexWildcardTXT(ctx); err != nil {
+		return err
+	}
+
+	var chunks [][]string
+	hostnames := make(map[string]int)
+	// Query chunks sequentially until an owner has no catalog TXT record.
+	for chunkIndex := range catalogChunkQueryLimit {
+		name := dns.Fqdn(c.chunkRecordName(chunkIndex))
 		records, err := c.client.Query(ctx, name, dns.TypeTXT)
 		if err != nil {
 			return fmt.Errorf("querying catalog chunk %d: %w", chunkIndex, err)
@@ -114,22 +124,34 @@ func (c *Catalog) loadLocked(ctx context.Context) error {
 			break
 		}
 
-		// Parse hostnames from TXT record
-		// TXT records may have multiple strings, and we may get multiple TXT records
 		var chunkHostnames []string
+		var hasTXT, hasAlias bool
 		for _, r := range records {
-			if r.Type == dns.TypeTXT {
-				// RData contains the TXT strings joined by space
-				// We need to parse individual hostnames
-				hostnames := parseTXTHostnames(r.RData)
-				chunkHostnames = append(chunkHostnames, hostnames...)
+			if !strings.EqualFold(r.Name, name) {
+				continue
+			}
+			switch r.Type {
+			case dns.TypeTXT:
+				hasTXT = true
+				chunkHostnames = append(chunkHostnames, parseTXTHostnames(r.RData)...)
+			case dns.TypeCNAME:
+				hasAlias = true
 			}
 		}
 
+		// A wildcard can synthesize a CNAME at the first missing chunk.
+		// Any TXT records from its target belong to a different owner.
+		if hasAlias && !hasTXT {
+			break
+		}
+		if hasAlias || !hasTXT {
+			return fmt.Errorf("unexpected DNS answer for catalog chunk %d", chunkIndex)
+		}
+
 		// Store chunk and build index
-		c.chunks = append(c.chunks, chunkHostnames)
+		chunks = append(chunks, chunkHostnames)
 		for _, hostname := range chunkHostnames {
-			c.hostnames[hostname] = chunkIndex
+			hostnames[hostname] = chunkIndex
 		}
 
 		c.logger.Debug("loaded catalog chunk",
@@ -138,6 +160,11 @@ func (c *Catalog) loadLocked(ctx context.Context) error {
 		)
 	}
 
+	if len(chunks) == catalogChunkQueryLimit {
+		return fmt.Errorf("catalog scan reached its %d-query limit before finding the end", catalogChunkQueryLimit)
+	}
+	c.chunks = chunks
+	c.hostnames = hostnames
 	c.loaded = true
 
 	c.logger.Debug("catalog load complete",
@@ -145,6 +172,22 @@ func (c *Catalog) loadLocked(ctx context.Context) error {
 		slog.Int("total_hostnames", len(c.hostnames)),
 	)
 
+	return nil
+}
+
+// A direct wildcard TXT answer can look like an explicit chunk at every
+// missing owner. Query the literal wildcard before trusting chunk answers.
+func (c *Catalog) checkApexWildcardTXT(ctx context.Context) error {
+	owner := dns.Fqdn("*." + strings.TrimSuffix(c.zone, "."))
+	records, err := c.client.Query(ctx, owner, dns.TypeTXT)
+	if err != nil {
+		return fmt.Errorf("checking apex wildcard TXT at %s: %w", owner, err)
+	}
+	for _, record := range records {
+		if record.Type == dns.TypeTXT && strings.EqualFold(record.Name, owner) {
+			return fmt.Errorf("cannot read legacy catalog with apex wildcard TXT at %s", owner)
+		}
+	}
 	return nil
 }
 
@@ -264,6 +307,9 @@ func (c *Catalog) Add(ctx context.Context, hostname string) error {
 	}
 
 	if targetChunk == -1 {
+		if len(c.chunks) >= catalogMaxChunks {
+			return fmt.Errorf("catalog has reached its %d-chunk limit", catalogMaxChunks)
+		}
 		// No existing chunk can fit this hostname, create new one
 		targetChunk = len(c.chunks)
 		c.chunks = append(c.chunks, []string{})
@@ -519,6 +565,9 @@ func (c *Catalog) Compact(ctx context.Context) error {
 	// Ensure chunk 0 exists even if empty
 	if len(newChunks) == 0 {
 		newChunks = [][]string{{}}
+	}
+	if len(newChunks) > catalogMaxChunks {
+		return fmt.Errorf("catalog compaction would exceed the %d-chunk limit", catalogMaxChunks)
 	}
 
 	newHostnames := make(map[string]int)

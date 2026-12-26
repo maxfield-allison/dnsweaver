@@ -14,12 +14,13 @@ import (
 // Provider implements provider.Provider and provider.Updater for AdGuard Home DNS.
 // It manages DNS records via AdGuard Home's DNS Rewrite API.
 type Provider struct {
-	name   string
-	url    string // AdGuard Home URL (recorded for Identity reporting)
-	zone   string
-	ttl    int
-	client *Client
-	logger *slog.Logger
+	stateDir string
+	name     string
+	url      string // AdGuard Home URL (recorded for Identity reporting)
+	zone     string
+	ttl      int
+	client   *Client
+	logger   *slog.Logger
 }
 
 // Compile-time check that Provider implements the required interfaces.
@@ -67,12 +68,13 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 	}
 
 	p := &Provider{
-		name:   name,
-		url:    config.URL,
-		zone:   config.Zone,
-		ttl:    config.TTL,
-		logger: slog.Default(),
-		client: NewClient(config.URL, config.Username, config.Password),
+		stateDir: config.StateDir,
+		name:     name,
+		url:      config.URL,
+		zone:     config.Zone,
+		ttl:      config.TTL,
+		logger:   slog.Default(),
+		client:   NewClient(config.URL, config.Username, config.Password),
 	}
 
 	for _, opt := range opts {

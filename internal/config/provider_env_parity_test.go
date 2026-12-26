@@ -140,3 +140,17 @@ func TestProviderFileInheritsEffectiveGlobalTTL(t *testing.T) {
 		t.Fatalf("global environment TTL must affect only inherited TTLs: global=%d instances=%#v", global.DefaultTTL, instances)
 	}
 }
+
+func TestProviderStateDirEnvironmentOverridesFile(t *testing.T) {
+	t.Setenv("DNSWEAVER_PARITY_STATE_DIR", "/persistent/environment")
+	cfg, errs := convertFileProvider(FileProviderConfig{
+		Name: "parity", Type: "adguard", Target: "192.0.2.1", Domains: []string{"*.example.com"},
+		Config: map[string]string{"state_dir": "/persistent/file"},
+	}, 300)
+	if len(errs) != 0 {
+		t.Fatalf("convertFileProvider errors: %v", errs)
+	}
+	if got := cfg.ProviderConfig["STATE_DIR"]; got != "/persistent/environment" {
+		t.Fatalf("effective state directory = %q", got)
+	}
+}

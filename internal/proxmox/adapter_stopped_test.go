@@ -209,8 +209,24 @@ func TestListWorkloads_RunningPathUnchanged(t *testing.T) {
 	}
 }
 
-// An unreadable config on a stopped guest must fail the listing, so the
-// reconciler keeps the last complete snapshot and deletes nothing.
+// assertHeldGuest checks that a listing reports one guest whose addresses
+// could not be read: present, marked AddressesUnavailable, carrying no
+// address, and not turning the whole listing incomplete.
+func assertHeldGuest(t *testing.T, ws []workload.Workload, err error, name string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("ListWorkloads() error = %v; an unreadable guest must not make the whole listing incomplete", err)
+	}
+	if len(ws) != 1 || ws[0].Name != name || !ws[0].AddressesUnavailable {
+		t.Fatalf("ListWorkloads() = %+v; want only %q, held with its addresses unavailable", ws, name)
+	}
+	if ws[0].Metadata["ip"] != "" || ws[0].Metadata["ip6"] != "" {
+		t.Fatalf("held guest carries an address: %+v", ws[0].Metadata)
+	}
+}
+
+// An unreadable config on a stopped guest is not absence: the guest is held
+// so its records stay, and the rest of the listing remains usable.
 func TestListWorkloads_StoppedConfigFailureIsNotAbsence(t *testing.T) {
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api2/json/cluster/resources" {
@@ -220,9 +236,8 @@ func TestListWorkloads_StoppedConfigFailureIsNotAbsence(t *testing.T) {
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 	})
 	a := NewWorkloadListerAdapter(client, AdapterConfig{StateFilter: "all"}, testLogger())
-	if _, err := a.ListWorkloads(context.Background()); err == nil {
-		t.Fatal("a failed config read on a stopped guest was reported as a complete snapshot")
-	}
+	ws, err := a.ListWorkloads(context.Background())
+	assertHeldGuest(t, ws, err, "vm")
 }
 
 func TestResolveVMFromConfig(t *testing.T) {
@@ -317,8 +332,8 @@ const (
 // A running VM whose guest agent is absent resolves from its static ipconfigN
 // through the same path a stopped VM uses. Any other agent failure fails the
 // listing, with or without a static address, so the reconciler keeps its last
-// complete snapshot. Where the fallback cannot supply an address, an absent
-// agent yields no address, as it did before the fallback existed.
+// complete snapshot. If the agent is absent and the static addresses are
+// incomplete, the listing still succeeds and dnsweaver holds this VM's names.
 func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -326,6 +341,7 @@ func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 		configBody string // JSON for "data"; empty means the config read fails
 		wantIP     string
 		wantErr    bool
+		wantHeld   bool
 	}{
 		{
 			name:       "absent agent uses static ipconfig",
@@ -340,9 +356,10 @@ func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 			wantErr:    true,
 		},
 		{
-			name:       "absent agent and dhcp ipconfig yields no address",
+			name:       "absent agent and dhcp ipconfig hold the guest",
 			agentBody:  agentAbsentBody,
 			configBody: `{"ipconfig0":"ip=dhcp"}`,
+			wantHeld:   true,
 		},
 		{
 			name:       "failing agent and dhcp ipconfig fails the listing",
@@ -351,8 +368,9 @@ func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 			wantErr:    true,
 		},
 		{
-			name:      "absent agent and a config the token may not read yields no address",
+			name:      "absent agent and config permission denial hold the guest",
 			agentBody: agentAbsentBody,
+			wantHeld:  true,
 		},
 		{
 			name:      "failing agent and unreadable config fails the listing",
@@ -378,12 +396,19 @@ func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 
 			ws, err := a.ListWorkloads(context.Background())
 			if tt.wantErr {
-				if err == nil {
-					t.Fatal("an agent failure was reported as a complete snapshot")
+				if err == nil || errors.Is(err, workload.ErrIncompleteListing) || len(ws) != 0 {
+					t.Fatalf("ListWorkloads() = %+v, %v; want a failed listing", ws, err)
 				}
 				if f.requested("/qemu/100/config") {
 					t.Error("a failing agent must fail the listing without reading the static config")
 				}
+				return
+			}
+			if !f.requested("/agent/") || !f.requested("/qemu/100/config") {
+				t.Error("running VM fallback must query the guest agent and then the static config")
+			}
+			if tt.wantHeld {
+				assertHeldGuest(t, ws, err, "vm")
 				return
 			}
 			if err != nil {
@@ -392,17 +417,13 @@ func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 			if len(ws) != 1 || ws[0].Metadata["ip"] != tt.wantIP {
 				t.Fatalf("workloads = %+v, want one with ip %q", ws, tt.wantIP)
 			}
-			if !f.requested("/agent/") {
-				t.Error("the guest agent must still be tried first on a running VM")
-			}
 		})
 	}
 }
 
-// A config read that fails for a reason other than a permission denial must
-// mark the listing incomplete. The VM may hold a static address that the outage
-// hides, and an authoritative empty list would let orphan cleanup delete it.
-func TestListWorkloads_RunningVMConfigOutageMakesListingIncomplete(t *testing.T) {
+// If the static config read fails after the agent is unavailable, keep this VM's
+// records and return the rest of the listing.
+func TestListWorkloads_RunningVMConfigOutageHoldsTheGuest(t *testing.T) {
 	tests := []struct {
 		name string
 		fix  func(f *stoppedFixture)
@@ -431,9 +452,7 @@ func TestListWorkloads_RunningVMConfigOutageMakesListingIncomplete(t *testing.T)
 
 			ws, err := a.ListWorkloads(context.Background())
 
-			if !errors.Is(err, workload.ErrIncompleteListing) || len(ws) != 0 {
-				t.Fatalf("ListWorkloads() = %+v, %v; want incomplete listing without the failed VM", ws, err)
-			}
+			assertHeldGuest(t, ws, err, "vm")
 			if !f.requested("/qemu/100/config") {
 				t.Error("the static config was never read")
 			}
@@ -464,7 +483,7 @@ func TestListWorkloads_RunningVMPrefersAgentOverStaticIPConfig(t *testing.T) {
 
 // The static answer replaces the agent only when it covers every family the
 // configured IP_VERSION asks for. A partial answer would drop the missing
-// family's record, so the VM then behaves as it did before the fallback.
+// family's record, so discovery must report the VM as unresolved instead.
 func TestListWorkloads_RunningVMFallbackNeedsEveryWantedFamily(t *testing.T) {
 	const (
 		v4Only = `{"ipconfig0":"ip=192.168.50.10/24,ip6=dhcp"}`
@@ -496,7 +515,15 @@ func TestListWorkloads_RunningVMFallbackNeedsEveryWantedFamily(t *testing.T) {
 			_, client := newTestServer(t, f.handler(t))
 			a := NewWorkloadListerAdapter(client, AdapterConfig{IPVersion: tt.version}, testLogger())
 
-			got := listMetadata(t, a)["vm"]
+			ws, err := a.ListWorkloads(context.Background())
+			if tt.wantIP == "" && tt.wantIP6 == "" {
+				assertHeldGuest(t, ws, err, "vm")
+				return
+			}
+			if err != nil || len(ws) != 1 {
+				t.Fatalf("ListWorkloads() = %+v, %v; want one resolved VM", ws, err)
+			}
+			got := ws[0].Metadata
 
 			if got["ip"] != tt.wantIP || got["ip6"] != tt.wantIP6 {
 				t.Errorf("metadata = %v, want ip %q and ip6 %q", got, tt.wantIP, tt.wantIP6)
@@ -505,44 +532,26 @@ func TestListWorkloads_RunningVMFallbackNeedsEveryWantedFamily(t *testing.T) {
 	}
 }
 
-func TestListWorkloads_RunningVMFallbackLogsWhy(t *testing.T) {
-	tests := []struct {
-		name      string
-		config    string
-		wantLevel string
-		wantMsg   string
-	}{
-		{"static address used", `{"ipconfig0":"ip=192.168.50.10/24"}`, "level=DEBUG", "qemu-guest-agent not running; using the static ipconfig address"},
-		{"no static address", `{"ipconfig0":"ip=dhcp"}`, "level=WARN", "qemu-guest-agent not running; skipping IP resolution"},
+func TestListWorkloads_RunningVMLogsStaticFallback(t *testing.T) {
+	f := &stoppedFixture{
+		resources: runningVMResource,
+		bodies:    map[string]string{vmConfigPath: `{"ipconfig0":"ip=192.168.50.10/24"}`},
+		failures:  map[string]string{vmAgentPath: agentAbsentBody},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			f := &stoppedFixture{
-				resources: runningVMResource,
-				bodies:    map[string]string{vmConfigPath: tt.config},
-				failures:  map[string]string{vmAgentPath: agentAbsentBody},
-			}
-			_, client := newTestServer(t, f.handler(t))
-			var logs bytes.Buffer
-			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-			a := NewWorkloadListerAdapter(client, AdapterConfig{}, logger)
+	_, client := newTestServer(t, f.handler(t))
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	a := NewWorkloadListerAdapter(client, AdapterConfig{}, logger)
 
-			listMetadata(t, a)
+	listMetadata(t, a)
 
-			var line string
-			for _, l := range strings.Split(logs.String(), "\n") {
-				if strings.Contains(l, tt.wantMsg) {
-					line = l
-				}
-			}
-			if line == "" {
-				t.Fatalf("log output has no %q line:\n%s", tt.wantMsg, logs.String())
-			}
-			if !strings.Contains(line, tt.wantLevel) || !strings.Contains(line, "vmid=100") {
-				t.Errorf("log line = %q, want %s and vmid=100", line, tt.wantLevel)
-			}
-		})
+	const wantMessage = "qemu-guest-agent not running; using the static ipconfig address"
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		if strings.Contains(line, wantMessage) && strings.Contains(line, "level=DEBUG") && strings.Contains(line, "vmid=100") {
+			return
+		}
 	}
+	t.Errorf("log output has no debug line with %q and vmid=100:\n%s", wantMessage, logs.String())
 }
 
 // A template is a disk image to clone, not a guest. It is always stopped, so

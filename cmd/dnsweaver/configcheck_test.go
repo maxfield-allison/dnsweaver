@@ -192,10 +192,10 @@ func TestConfigCheck_WriteRewritesComposeFiles(t *testing.T) {
 func TestConfigCheck_ReadsTheProcessEnvironment(t *testing.T) {
 	environ := []string{"PATH=/usr/bin", "DNSWEAVER_DRY_RUN=ture"}
 
-	code, stdout, _ := runCheck(t, environ)
+	code, stdout, stderr := runCheck(t, environ)
 
-	if code != exitFindings || !strings.Contains(stdout, "environment  DNSWEAVER_DRY_RUN=ture") {
-		t.Fatalf("code = %d, stdout = %q", code, stdout)
+	if code != exitFindings || !strings.Contains(stdout, "environment  DNSWEAVER_DRY_RUN=[invalid]") || strings.Contains(stdout+stderr, "ture") {
+		t.Fatalf("exit %d, expected a redacted DNSWEAVER_DRY_RUN finding", code)
 	}
 }
 
@@ -473,8 +473,8 @@ func TestConfigCheck_WriteNeverEditsInsideAMultilineValue(t *testing.T) {
 func TestConfigCheck_ProcessEnvironmentDollarIsAFinding(t *testing.T) {
 	code, stdout, _ := runCheck(t, []string{"DNSWEAVER_DRY_RUN=$oops"})
 
-	if code != exitFindings || strings.Contains(stdout, "substitution") || !strings.Contains(stdout, "DNSWEAVER_DRY_RUN=$oops") {
-		t.Fatalf("code = %d, stdout = %q; want a finding for the literal value", code, stdout)
+	if code != exitFindings || strings.Contains(stdout, "substitution") || strings.Contains(stdout, "$oops") || !strings.Contains(stdout, "DNSWEAVER_DRY_RUN=[invalid]") {
+		t.Fatalf("exit %d, expected a redacted finding for a literal dollar value", code)
 	}
 }
 
@@ -541,15 +541,15 @@ func TestConfigCheck_DotenvQuoteBoundaries(t *testing.T) {
 
 func TestConfigCheck_DotenvDistinguishesLiteralAndUnresolvedDollar(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
-		{"DNSWEAVER_DRY_RUN='$oops'\n", "DNSWEAVER_DRY_RUN=$oops"},
+		{"DNSWEAVER_DRY_RUN='$oops'\n", "DNSWEAVER_DRY_RUN=[invalid]"},
 		{"DNSWEAVER_DRY_RUN=\"${OPTION:-true}\"\n", "uses a variable substitution"},
 		{"DNSWEAVER_DRY_RUN=$OPTION\nDNSWEAVER_DNS_USE_TCP=yes\n", "uses a variable substitution"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
 			path := writeTemp(t, ".env", tc.input)
 			code, stdout, _ := runCheck(t, nil, "--no-env", "--env-file", path, "--write")
-			if code != exitFindings || !strings.Contains(stdout, tc.want) {
-				t.Fatalf("code = %d, stdout = %q; want a finding containing %q", code, stdout, tc.want)
+			if code != exitFindings || strings.Contains(stdout, "$oops") || !strings.Contains(stdout, tc.want) {
+				t.Fatalf("exit %d, expected a redacted finding containing %q", code, tc.want)
 			}
 		})
 	}

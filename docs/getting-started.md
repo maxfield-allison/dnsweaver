@@ -40,7 +40,7 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
 
     !!! tip "Pin the version"
         `v3` follows the newest 3.x release and stays on 3.x after dnsweaver 4.0 ships, while
-        `latest` moves to 4.0. For production, pin an exact version tag such as `v3.7.0`, or its
+        `latest` moves to 4.0. For production, pin an exact version tag such as `v3.7.1`, or its
         digest, and update on purpose. To test a particular release
         candidate, pull its exact tag, such as `v4.0.0-rc.1`. See
         [Pin the version](upgrading/4.0.md#pin-the-version).
@@ -49,13 +49,14 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
 
     ```bash
     helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver \
-      --namespace dnsweaver --create-namespace
+      --version 3.7.1 --namespace dnsweaver --create-namespace \
+      -f my-values.yaml
     ```
 
     !!! note "Chart availability"
-        The first planned OCI chart release is v3.7.0. Until the package is public, or when installing an older release, check out the matching tag and run `helm install dnsweaver deploy/helm/dnsweaver/`.
+        The first planned OCI chart release is v3.7.1. Until it's published, check out `v3.6.1` and use `deploy/helm/dnsweaver/` as the chart path. Skip `v3.7.0` because that tag has no release image. The chart has no providers configured by default, so configure at least one in `my-values.yaml` and supply its credentials through a Kubernetes Secret. The [Kubernetes guide](deployment/kubernetes.md#helm) has a complete example.
 
-    Pin the chart with `--version`, for example `--version 3.7.0`. The chart runs the image tagged with
+    Pin the chart with `--version`, for example `--version 3.7.1`. The chart runs the image tagged with
     its own `appVersion`, an exact release, so leave `image.tag` empty. See
     [Pin the version](upgrading/4.0.md#pin-the-version).
 
@@ -63,8 +64,10 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
 
     ```bash
     git clone https://github.com/maxfield-allison/dnsweaver.git
+    cd dnsweaver
     helm install dnsweaver deploy/helm/dnsweaver/ \
-      --namespace dnsweaver --create-namespace
+      --namespace dnsweaver --create-namespace \
+      -f my-values.yaml
     ```
 
 === "Kubernetes (Kustomize)"
@@ -73,7 +76,7 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
     kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
     ```
 
-    Add `?ref=v3.7.0` to the URL to pin the manifests to one release. See
+    Add `?ref=v3.7.1` to the URL to pin the manifests to one release. See
     [Pin the version](upgrading/4.0.md#pin-the-version).
 
 ### Supported Architectures

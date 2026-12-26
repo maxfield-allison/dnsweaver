@@ -117,7 +117,9 @@ markdown_extensions:
 plugins:
   - search:
       separator: '[\s\-\.\_]+'
-  - social
+  - social:
+      # Its threads share one downloaded font and can read it half-written.
+      concurrency: 1
 
 nav:
   - Home: index.md

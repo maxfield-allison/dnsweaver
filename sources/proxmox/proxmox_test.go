@@ -416,3 +416,31 @@ func TestExtract_IPv6OnlyStillGatesOnLiveness(t *testing.T) {
 		t.Fatalf("got %d hostnames, want 1", len(hostnames))
 	}
 }
+
+// A present guest whose addresses could not be read yields its name as a
+// held claim with no record hints, in either target mode, so the reconciler
+// keeps its existing records instead of skipping it as absent.
+func TestExtract_AddressesUnavailableYieldsHeldName(t *testing.T) {
+	for _, mode := range []TargetMode{TargetModeGuestIP, TargetModeInstance} {
+		t.Run(string(mode), func(t *testing.T) {
+			src := New(WithDomain("home.example.com"), WithTargetMode(mode))
+			w := workload.Workload{
+				Platform:             workload.PlatformProxmox,
+				Name:                 "webserver",
+				Metadata:             map[string]string{"node": "node-a", "vmid": "100"},
+				AddressesUnavailable: true,
+			}
+			hostnames, err := src.Extract(context.Background(), w)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(hostnames) != 1 {
+				t.Fatalf("got %d hostnames, want 1: %+v", len(hostnames), hostnames)
+			}
+			got := hostnames[0]
+			if got.Name != "webserver.home.example.com" || !got.Held || got.RecordHints != nil || got.Router != "node-a/100" {
+				t.Fatalf("held claim = %+v; want webserver.home.example.com, held, no hints, router node-a/100", got)
+			}
+		})
+	}
+}

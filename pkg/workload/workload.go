@@ -155,6 +155,14 @@ type Workload struct {
 	// For K8s: resource version, generation, etc.
 	// For Docker: container state, image name, etc.
 	Metadata map[string]string
+
+	// AddressesUnavailable marks a workload the platform reports as present
+	// whose addresses could not be read this cycle, such as a running VM whose
+	// guest agent is absent and whose static configuration does not cover
+	// every wanted address family. Its names keep every existing record, and
+	// nothing at them is created, changed or removed, until a later cycle
+	// reads the addresses. Other workloads reconcile normally.
+	AddressesUnavailable bool
 }
 
 // String returns a human-readable representation of the workload.

@@ -80,6 +80,10 @@ func NewClient(baseURL, username, password string, opts ...ClientOption) *Client
 
 // doRequest performs an HTTP request to the AdGuard Home API.
 func (c *Client) doRequest(ctx context.Context, method, path string, body io.Reader) ([]byte, int, error) {
+	return c.request(ctx, method, path, body, false)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader, completeInventory bool) ([]byte, int, error) {
 	reqURL := fmt.Sprintf("%s/control%s", c.baseURL, path)
 
 	c.logger.Debug("making AdGuard API request",
@@ -104,6 +108,10 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 	respBody, err := httputil.ReadBody(resp, 0)
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("reading response body: %w", err)
+	}
+
+	if completeInventory && len(resp.Header.Values("Content-Range")) != 0 {
+		return nil, resp.StatusCode, fmt.Errorf("expected a complete AdGuard Home rewrite list")
 	}
 
 	return respBody, resp.StatusCode, nil
@@ -143,7 +151,21 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // List returns all DNS rewrite rules from AdGuard Home.
 func (c *Client) List(ctx context.Context) ([]rewriteEntry, error) {
-	body, statusCode, err := c.doRequest(ctx, http.MethodGet, "/rewrite/list", nil)
+	body, err := c.rewriteList(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []rewriteEntry
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil, fmt.Errorf("parsing rewrite list: %w", err)
+	}
+
+	return entries, nil
+}
+
+func (c *Client) rewriteList(ctx context.Context, completeInventory bool) ([]byte, error) {
+	body, statusCode, err := c.request(ctx, http.MethodGet, "/rewrite/list", nil, completeInventory)
 	if err != nil {
 		return nil, fmt.Errorf("listing rewrites: %w", err)
 	}
@@ -156,12 +178,7 @@ func (c *Client) List(ctx context.Context) ([]rewriteEntry, error) {
 		return nil, fmt.Errorf("unexpected status %d: %s", statusCode, string(body))
 	}
 
-	var entries []rewriteEntry
-	if err := json.Unmarshal(body, &entries); err != nil {
-		return nil, fmt.Errorf("parsing rewrite list: %w", err)
-	}
-
-	return entries, nil
+	return body, nil
 }
 
 // Create adds a new DNS rewrite rule.

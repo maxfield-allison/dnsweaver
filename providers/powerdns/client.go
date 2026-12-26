@@ -23,12 +23,28 @@ type apiRecord struct {
 	Disabled bool   `json:"disabled"`
 }
 
+// UnmarshalJSON distinguishes explicitly active records from incomplete data.
+func (r *apiRecord) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Content  *string `json:"content"`
+		Disabled *bool   `json:"disabled"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.Content == nil || wire.Disabled == nil {
+		return errors.New("PowerDNS record is missing content or disabled status")
+	}
+	r.Content, r.Disabled = *wire.Content, *wire.Disabled
+	return nil
+}
+
 // rrset is a PowerDNS resource record set: all records sharing a name+type.
 // ChangeType is only set on PATCH requests ("REPLACE" or "DELETE").
 type rrset struct {
 	Name       string      `json:"name"`
 	Type       string      `json:"type"`
-	TTL        int         `json:"ttl,omitempty"`
+	TTL        int         `json:"ttl"`
 	ChangeType string      `json:"changetype,omitempty"`
 	Records    []apiRecord `json:"records,omitempty"`
 }
@@ -66,43 +82,43 @@ func stripDot(name string) string {
 	return strings.TrimSuffix(name, ".")
 }
 
-// quoteTXT wraps TXT content in double quotes (PowerDNS's stored form),
-// escaping embedded quotes and backslashes. Callers pass dnsweaver's bare,
-// unquoted value, so quoting is unconditional; unquoteTXT is its exact inverse.
+// quoteTXT formats bare payload as DNS character strings for the PowerDNS API.
 func quoteTXT(s string) string {
+	const maxCharacterStringBytes = 255
 	var b strings.Builder
 	b.WriteByte('"')
-	for _, r := range s {
-		if r == '"' || r == '\\' {
-			b.WriteByte('\\')
+	for i := 0; i < len(s); i++ {
+		if i > 0 && i%maxCharacterStringBytes == 0 {
+			b.WriteString(`" "`)
 		}
-		b.WriteRune(r)
+		c := s[i]
+		switch {
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c < 32 || c >= 127:
+			b.WriteByte('\\')
+			b.WriteByte('0' + c/100)
+			b.WriteByte('0' + c/10%10)
+			b.WriteByte('0' + c%10)
+		default:
+			b.WriteByte(c)
+		}
 	}
 	b.WriteByte('"')
 	return b.String()
 }
 
-// unquoteTXT reverses quoteTXT. Unquoted input is returned unchanged.
-func unquoteTXT(s string) string {
-	if len(s) < 2 || !strings.HasPrefix(s, `"`) || !strings.HasSuffix(s, `"`) {
-		return s
+// unquoteTXT joins valid quoted segments as one logical payload. PowerDNS
+// also accepts bare content, which is already the payload.
+func unquoteTXT(s string) (string, error) {
+	if !strings.HasPrefix(s, `"`) {
+		return s, nil
 	}
-	inner := s[1 : len(s)-1]
-	var b strings.Builder
-	escaped := false
-	for _, r := range inner {
-		if escaped {
-			b.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if r == '\\' {
-			escaped = true
-			continue
-		}
-		b.WriteRune(r)
+	if payload, ok := provider.DecodeTXTStrings(s); ok {
+		return payload, nil
 	}
-	return b.String()
+	return "", fmt.Errorf("malformed PowerDNS TXT presentation")
 }
 
 // encodeSRVContent builds PowerDNS SRV content: "<prio> <weight> <port> <target.>".
@@ -162,7 +178,8 @@ func decodeContent(rt provider.RecordType, content string) (target string, srv *
 	case provider.RecordTypeCNAME:
 		return stripDot(content), nil, nil
 	case provider.RecordTypeTXT:
-		return unquoteTXT(content), nil, nil
+		target, err = unquoteTXT(content)
+		return target, nil, err
 	case provider.RecordTypeSRV:
 		s, tgt, perr := parseSRVContent(content)
 		if perr != nil {
@@ -233,8 +250,8 @@ func (c *Client) zonePath(zone string) string {
 		apiVersion, url.PathEscape(c.serverID), url.PathEscape(canonicalize(zone)))
 }
 
-// doRequest performs an HTTP request and returns the 2xx body. Non-2xx and
-// transport errors are mapped to package/shared sentinels via mapError.
+// doRequest performs an HTTP request and returns the successful body. Reads
+// require HTTP 200 because other 2xx statuses do not confirm a full response.
 func (c *Client) doRequest(ctx context.Context, method, path string, body io.Reader) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
@@ -264,6 +281,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, c.mapError(resp.StatusCode, respBody)
+	}
+	if method == http.MethodGet && (resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "") {
+		return nil, fmt.Errorf("incomplete PowerDNS response: expected an entire response, got HTTP %d", resp.StatusCode)
 	}
 	return respBody, nil
 }
@@ -303,16 +323,60 @@ func (c *Client) GetZone(ctx context.Context, zone string) (*zoneResponse, error
 	if err != nil {
 		return nil, err
 	}
-	var z zoneResponse
-	if err := json.Unmarshal(body, &z); err != nil {
+	var wire struct {
+		Name   string `json:"name"`
+		RRsets []struct {
+			rrset
+			TTL *int `json:"ttl"`
+		} `json:"rrsets"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
 		return nil, fmt.Errorf("parsing zone response: %w", err)
 	}
-	return &z, nil
+	if !strings.EqualFold(wire.Name, canonicalize(zone)) || wire.RRsets == nil {
+		return nil, errors.New("PowerDNS returned an unexpected zone name or omitted its record sets")
+	}
+	type rrsetIdentity struct{ name, recordType string }
+	seen := make(map[rrsetIdentity]struct{}, len(wire.RRsets))
+	result := &zoneResponse{Name: wire.Name, RRsets: make([]rrset, 0, len(wire.RRsets))}
+	for _, entry := range wire.RRsets {
+		rs := entry.rrset
+		if !strings.HasSuffix(rs.Name, ".") || rs.Type == "" || rs.Records == nil {
+			return nil, errors.New("PowerDNS returned an incomplete record set")
+		}
+		rs.Type = strings.ToUpper(rs.Type)
+		id := rrsetIdentity{strings.ToLower(rs.Name), rs.Type}
+		if _, exists := seen[id]; exists {
+			return nil, fmt.Errorf("PowerDNS returned duplicate record sets for %s %s", rs.Name, rs.Type)
+		}
+		seen[id] = struct{}{}
+		if entry.TTL != nil {
+			rs.TTL = *entry.TTL
+		} else if len(rs.Records) > 0 {
+			return nil, fmt.Errorf("PowerDNS did not report a TTL for %s %s", rs.Name, rs.Type)
+		}
+		result.RRsets = append(result.RRsets, rs)
+	}
+	return result, nil
 }
 
 // PatchRRsets applies one or more rrset changes (REPLACE/DELETE) to the zone.
 func (c *Client) PatchRRsets(ctx context.Context, zone string, rrsets []rrset) error {
-	payload, err := json.Marshal(patchRequest{RRsets: rrsets})
+	type patchRRset struct {
+		rrset
+		TTL *int `json:"ttl,omitempty"`
+	}
+	wire := struct {
+		RRsets []patchRRset `json:"rrsets"`
+	}{RRsets: make([]patchRRset, 0, len(rrsets))}
+	for _, rs := range rrsets {
+		entry := patchRRset{rrset: rs}
+		if rs.ChangeType != "DELETE" {
+			entry.TTL = &rs.TTL
+		}
+		wire.RRsets = append(wire.RRsets, entry)
+	}
+	payload, err := json.Marshal(wire)
 	if err != nil {
 		return fmt.Errorf("marshaling patch request: %w", err)
 	}

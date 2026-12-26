@@ -76,13 +76,24 @@ pfSense host overrides expose no TXT records, so dnsweaver cannot write its usua
 Instead, every record dnsweaver creates carries a marker in the pfSense **description** field:
 
 ```
-dnsweaver:{instance-name}
+dnsweaver:{provider-name}
 ```
 
-Two consequences:
+DNSweaver 3.7.1 extends or deletes an existing override only when its description
+exactly matches this local provider's marker. Use a provider name without
+whitespace or pipes. DNSweaver refuses to create a managed override with an
+ambiguous name. The marker does not contain `DNSWEAVER_INSTANCE_ID`. Separate
+processes using the same provider name against one firewall can treat each
+other's rows as their own. Keep their scopes separate and use distinct provider
+names; the names alone do not make overlapping scopes safe.
 
-1. **Operator-managed host overrides are always safe.** dnsweaver's `List()` filters to rows that carry its marker, so orphan cleanup can never touch a host override you created by hand in the pfSense GUI. dnsweaver also refuses to modify an existing `(host, domain)` override it doesn't own.
-2. **Editing a dnsweaver-managed record's description in the GUI unbinds it from dnsweaver.** If you want to add a note, keep the `dnsweaver:{instance}` prefix and separate your note with ` | ` — the parser tolerates that form.
+Earlier builds accepted annotations after the provider name, such as ` | note`.
+3.7.1 leaves annotated rows in place because the same description could be
+another provider's full marker. If an override conflicts with a desired record,
+verify its owner in pfSense before changing its description. With a valid
+provider name, remove the annotation from a verified row to restore the exact
+marker. If the name itself contains whitespace or `|`, choose a valid new name
+and update the configuration and verified rows together before restarting.
 
 ## Reconfigure Semantics
 
@@ -129,8 +140,8 @@ For reference, dnsweaver uses these pfSense-pkg-RESTAPI v2 endpoints:
 **`the dnsmasq engine (DNS Forwarder) stores one IP per host override … Use the unbound engine for dual-stack`**
 : You tried to give one name both an A and an AAAA record on the DNS Forwarder, which pfSense doesn't allow. Switch that instance to `ENGINE=unbound`.
 
-**`refusing to modify host override … it exists on pfsense but is not managed by dnsweaver`**
-: A host override for that `(host, domain)` already exists and lacks the `dnsweaver:{instance}` marker. dnsweaver won't overwrite operator-managed rows. Remove or rename the conflicting override, or let dnsweaver own it.
+**`refusing to modify pfSense host override … its description is not the exact ownership marker for DNSweaver instance`**
+: A host override for that `(host, domain)` exists, but its description does not prove this provider owns it. It may belong to an operator, another provider name, or an older annotated marker. Verify the row's owner in pfSense before changing anything. If the configured provider name has no whitespace or `|`, remove an annotation from a verified row to restore the exact `dnsweaver:{provider-name}` description. If the name itself contains either character, choose a valid new provider name, update the configuration and only verified rows to match, and check routing and scopes before restarting. Leave other rows in place and choose a different hostname.
 
 **`pfsense provider requires an IP target`**
 : The A/AAAA record's `TARGET` is not a parseable IP. Host overrides on both engines resolve names to IPs, so the target must be `10.1.2.3` or `2001:db8::1`, not another hostname.

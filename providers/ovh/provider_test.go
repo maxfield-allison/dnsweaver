@@ -298,6 +298,59 @@ func TestProvider_Delete_NotFound(t *testing.T) {
 	}
 }
 
+func TestProvider_ApexSkipsSameValueAtAnotherName(t *testing.T) {
+	for _, method := range []string{http.MethodDelete, http.MethodPut} {
+		for _, present := range []bool{false, true} {
+			t.Run(method+"/present="+strconv.FormatBool(present), func(t *testing.T) {
+				var writes []string
+				srv := ovhMux(t, func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/record"):
+						ids := []int64{41}
+						if present {
+							ids = append(ids, 42)
+						}
+						_ = json.NewEncoder(w).Encode(ids)
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/record/41"):
+						_ = json.NewEncoder(w).Encode(ovhRecord{ID: 41, SubDomain: "app", FieldType: "A", Target: "192.0.2.10"})
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/record/42"):
+						_ = json.NewEncoder(w).Encode(ovhRecord{ID: 42, FieldType: "A", Target: "192.0.2.10"})
+					case r.Method == method || strings.HasSuffix(r.URL.Path, "/refresh"):
+						writes = append(writes, r.URL.Path)
+						w.WriteHeader(http.StatusOK)
+					default:
+						t.Errorf("unexpected call: %s %s", r.Method, r.URL.Path)
+					}
+				})
+				defer srv.Close()
+
+				p := testProvider(t, srv.URL)
+				apex := provider.Record{Hostname: "example.com", Type: provider.RecordTypeA, Target: "192.0.2.10"}
+				var err, wantErr error
+				if method == http.MethodDelete {
+					err = p.Delete(t.Context(), apex)
+				} else {
+					desired := apex
+					desired.Target = "192.0.2.20"
+					err = p.Update(t.Context(), apex, desired)
+					if !present {
+						wantErr = provider.ErrNotFound
+					}
+				}
+				if !errors.Is(err, wantErr) {
+					t.Errorf("error = %v, want %v", err, wantErr)
+				}
+				if !present && len(writes) != 0 {
+					t.Fatalf("missing apex caused writes: %v", writes)
+				}
+				if present && (len(writes) != 2 || !strings.HasSuffix(writes[0], "/record/42") || !strings.HasSuffix(writes[1], "/refresh")) {
+					t.Fatalf("writes = %v, want only apex record 42 then refresh", writes)
+				}
+			})
+		}
+	}
+}
+
 func TestProvider_Delete_SelectsMatchingTarget(t *testing.T) {
 	var deletedPath string
 	srv := ovhMux(t, func(w http.ResponseWriter, r *http.Request) {

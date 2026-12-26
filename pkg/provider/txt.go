@@ -150,6 +150,27 @@ func MapMemberOwnershipTXTTarget(value string, f func(string) string) string {
 	if mapped == target {
 		return value
 	}
-	fields[keyRecordTarget] = encodeOwnershipField(mapped)
+	encoded := encodeOwnershipField(mapped)
+	// Docker scope is safety evidence. Round-trip malformed or duplicate scope
+	// fields unchanged so an older reconciler can distinguish them from "none".
+	parts := strings.Split(value, ",")
+	targetIndex := -1
+	scoped := false
+	for i, part := range parts {
+		key, _, assigned := strings.Cut(part, "=")
+		switch key {
+		case "docker-scope", "docker-ids":
+			scoped = true
+		case keyRecordTarget:
+			if assigned {
+				targetIndex = i
+			}
+		}
+	}
+	if scoped && targetIndex >= 0 {
+		parts[targetIndex] = keyRecordTarget + "=" + encoded
+		return strings.Join(parts, ",")
+	}
+	fields[keyRecordTarget] = encoded
 	return MakeOwnershipValue(instanceID, fields)
 }

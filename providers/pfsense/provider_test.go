@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -24,10 +25,13 @@ type fakePfrest struct {
 	res    resolver
 	apiKey string
 
-	mu         sync.Mutex
-	rows       []fakeRow
-	nextID     int
-	applyCount int
+	mu          sync.Mutex
+	rows        []fakeRow
+	nextID      int
+	createCount int
+	patchCount  int
+	deleteCount int
+	applyCount  int
 }
 
 type fakeRow struct {
@@ -132,6 +136,7 @@ func (f *fakePfrest) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.createCount++
 	for _, row := range f.rows {
 		if row.host == body.Host && row.domain == body.Domain {
 			f.writeEnvelopeLocked(w, http.StatusBadRequest, "error",
@@ -152,6 +157,7 @@ func (f *fakePfrest) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.patchCount++
 	for i := range f.rows {
 		if f.rows[i].id == id {
 			f.rows[i].host = body.Host
@@ -169,6 +175,7 @@ func (f *fakePfrest) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.URL.Query().Get("id"))
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deleteCount++
 	for i := range f.rows {
 		if f.rows[i].id == id {
 			removed := f.rows[i]
@@ -208,6 +215,11 @@ func (f *fakePfrest) applies() int {
 // newTestProvider wires a Provider to a fake pfrest server for the given engine.
 func newTestProvider(t *testing.T, fake *fakePfrest, engine Engine, mode ReconfigureMode) (*Provider, *httptest.Server) {
 	t.Helper()
+	return newNamedTestProvider(t, fake, engine, mode, "edge-fw")
+}
+
+func newNamedTestProvider(t *testing.T, fake *fakePfrest, engine Engine, mode ReconfigureMode, name string) (*Provider, *httptest.Server) {
+	t.Helper()
 	srv := httptest.NewServer(fake.handler())
 	t.Cleanup(srv.Close)
 
@@ -218,7 +230,7 @@ func newTestProvider(t *testing.T, fake *fakePfrest, engine Engine, mode Reconfi
 		ReconfigureMode: mode,
 		TTL:             DefaultTTL,
 	}
-	p, err := New("edge-fw", cfg, WithProviderHTTPClient(srv.Client()))
+	p, err := New(name, cfg, WithProviderHTTPClient(srv.Client()))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -307,14 +319,71 @@ func TestUnboundCreateIdempotent(t *testing.T) {
 	}
 }
 
-func TestRefuseOperatorOwnedOverride(t *testing.T) {
-	fake := newFakePfrest(t, EngineUnbound)
-	fake.seed(fakeRow{host: "web", domain: "example.com", ips: []string{"10.0.0.9"}, descr: "managed by ops"})
-	p, _ := newTestProvider(t, fake, EngineUnbound, ReconfigureModePerWrite)
+func TestUnboundCreateRespectsOverrideOwnership(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		descr      string
+		target     string
+		wantErr    bool
+		wantWrites int
+		wantIPs    []string
+	}{
+		{"operator row", "managed by ops", "10.0.0.1", true, 0, []string{"10.0.0.9"}},
+		{"foreign row", "dnsweaver:edge-fw-other | keep", "10.0.0.1", true, 0, []string{"10.0.0.9"}},
+		{"foreign row with existing IP", "dnsweaver:edge-fw-other", "10.0.0.9", true, 0, []string{"10.0.0.9"}},
+		{"foreign row with space", "dnsweaver:edge-fw west", "10.0.0.1", true, 0, []string{"10.0.0.9"}},
+		{"foreign row with pipe", "dnsweaver:edge-fw|west", "10.0.0.1", true, 0, []string{"10.0.0.9"}},
+		{"row with legacy annotation", "dnsweaver:edge-fw | keep", "10.0.0.1", true, 0, []string{"10.0.0.9"}},
+		{"own row", "dnsweaver:edge-fw", "10.0.0.1", false, 1, []string{"10.0.0.9", "10.0.0.1"}},
+		{"own row with existing IP", "dnsweaver:edge-fw", "10.0.0.9", false, 0, []string{"10.0.0.9"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFakePfrest(t, EngineUnbound)
+			fake.seed(fakeRow{host: "web", domain: "example.com", ips: []string{"10.0.0.9"}, descr: tt.descr})
+			p, _ := newTestProvider(t, fake, EngineUnbound, ReconfigureModePerWrite)
 
-	err := p.Create(context.Background(), provider.Record{Hostname: "web.example.com", Type: provider.RecordTypeA, Target: "10.0.0.1"})
-	if err == nil {
-		t.Fatal("expected error creating over an operator-owned override")
+			err := p.Create(t.Context(), provider.Record{Hostname: "web.example.com", Type: provider.RecordTypeA, Target: tt.target})
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Create error = %v, want error: %t", err, tt.wantErr)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.patchCount != tt.wantWrites || fake.applyCount != tt.wantWrites {
+				t.Errorf("PATCH = %d, apply = %d, want %d each", fake.patchCount, fake.applyCount, tt.wantWrites)
+			}
+			if len(fake.rows) != 1 {
+				t.Fatalf("row count = %d, want 1", len(fake.rows))
+			}
+			row := fake.rows[0]
+			if row.descr != tt.descr || !slices.Equal(row.ips, tt.wantIPs) {
+				t.Errorf("override description/IPs = %q/%v, want %q/%v", row.descr, row.ips, tt.descr, tt.wantIPs)
+			}
+		})
+	}
+}
+
+func TestUnboundRejectsWritesWithAmbiguousInstanceName(t *testing.T) {
+	for _, name := range []string{"edge-fw west", "edge-fw|west"} {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakePfrest(t, EngineUnbound)
+			fake.seed(fakeRow{host: "web", domain: "example.com", ips: []string{"10.0.0.9"}, descr: "dnsweaver:" + name})
+			p, _ := newNamedTestProvider(t, fake, EngineUnbound, ReconfigureModePerWrite, name)
+
+			if err := p.Create(t.Context(), provider.Record{Hostname: "new.example.com", Type: provider.RecordTypeA, Target: "10.0.0.1"}); err == nil {
+				t.Error("Create succeeded with an ambiguous instance name")
+			}
+			err := p.Delete(t.Context(), provider.Record{Hostname: "web.example.com", Type: provider.RecordTypeA, Target: "10.0.0.9"})
+			if !errors.Is(err, provider.ErrNotFound) {
+				t.Errorf("Delete error = %v, want ErrNotFound", err)
+			}
+
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.createCount != 0 || fake.patchCount != 0 || fake.deleteCount != 0 || fake.applyCount != 0 {
+				t.Errorf("POST = %d, PATCH = %d, DELETE = %d, apply = %d, want zero writes",
+					fake.createCount, fake.patchCount, fake.deleteCount, fake.applyCount)
+			}
+		})
 	}
 }
 
@@ -396,20 +465,43 @@ func TestDeleteNotFound(t *testing.T) {
 	}
 }
 
-func TestDeleteIgnoresOperatorOwned(t *testing.T) {
-	fake := newFakePfrest(t, EngineUnbound)
-	fake.seed(fakeRow{host: "web", domain: "example.com", ips: []string{"10.0.0.9"}, descr: "ops override"})
-	p, _ := newTestProvider(t, fake, EngineUnbound, ReconfigureModePerWrite)
+func TestUnboundDeleteRespectsOverrideOwnership(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		descr      string
+		wantWrites int
+	}{
+		{"operator row", "ops override", 0},
+		{"foreign row with space", "dnsweaver:edge-fw west", 0},
+		{"foreign row with pipe", "dnsweaver:edge-fw|west", 0},
+		{"row with legacy annotation", "dnsweaver:edge-fw | keep", 0},
+		{"own row", "dnsweaver:edge-fw", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFakePfrest(t, EngineUnbound)
+			fake.seed(fakeRow{host: "web", domain: "example.com", ips: []string{"10.0.0.9"}, descr: tt.descr})
+			p, _ := newTestProvider(t, fake, EngineUnbound, ReconfigureModePerWrite)
 
-	err := p.Delete(context.Background(), provider.Record{Hostname: "web.example.com", Type: provider.RecordTypeA, Target: "10.0.0.9"})
-	if !errors.Is(err, provider.ErrNotFound) {
-		t.Fatalf("Delete operator-owned = %v, want ErrNotFound (never touched)", err)
-	}
-	fake.mu.Lock()
-	rowCount := len(fake.rows)
-	fake.mu.Unlock()
-	if rowCount != 1 {
-		t.Errorf("operator override was modified; row count = %d, want 1", rowCount)
+			err := p.Delete(t.Context(), provider.Record{Hostname: "web.example.com", Type: provider.RecordTypeA, Target: "10.0.0.9"})
+			if tt.wantWrites == 0 && !errors.Is(err, provider.ErrNotFound) {
+				t.Errorf("Delete error = %v, want ErrNotFound", err)
+			}
+			if tt.wantWrites != 0 && err != nil {
+				t.Errorf("Delete: %v", err)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.patchCount != 0 || fake.deleteCount != tt.wantWrites || fake.applyCount != tt.wantWrites {
+				t.Errorf("PATCH = %d, DELETE = %d, apply = %d, want PATCH = 0 and DELETE/apply = %d each",
+					fake.patchCount, fake.deleteCount, fake.applyCount, tt.wantWrites)
+			}
+			if len(fake.rows) != 1-tt.wantWrites {
+				t.Fatalf("row count = %d, want %d", len(fake.rows), 1-tt.wantWrites)
+			}
+			if tt.wantWrites == 0 && (fake.rows[0].descr != tt.descr || !slices.Equal(fake.rows[0].ips, []string{"10.0.0.9"})) {
+				t.Errorf("retained override was modified: %+v", fake.rows[0])
+			}
+		})
 	}
 }
 

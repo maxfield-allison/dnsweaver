@@ -1,9 +1,12 @@
 package pfsense
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // ownershipPrefix marks a host override description as dnsweaver-managed.
-// Format: "dnsweaver:{instance}[ | user-supplied text]"
+// Format for new rows: "dnsweaver:{instance}"
 //
 // pfSense host overrides expose no TXT records, so we piggy-back ownership
 // signaling on the description field. The prefix lets operators see at a glance
@@ -17,27 +20,20 @@ func ownershipDescription(instanceName string) string {
 	return ownershipPrefix + instanceName
 }
 
+// canMarkOwnership rejects names that could be mistaken for an older marker
+// followed by an annotation.
+func canMarkOwnership(instanceName string) bool {
+	return instanceName != "" && !strings.ContainsRune(instanceName, '|') &&
+		strings.IndexFunc(instanceName, unicode.IsSpace) == -1
+}
+
 // isOwnedBy returns true if a description was written by any dnsweaver instance.
 // Used by List() to filter to dnsweaver-managed records only.
 func isOwnedBy(description string) bool {
 	return strings.HasPrefix(strings.TrimSpace(description), ownershipPrefix)
 }
 
-// ownedByInstance returns true if a description was written by the given
-// dnsweaver instance specifically.
+// ownedByInstance requires an exact, unambiguous marker before a write.
 func ownedByInstance(description, instanceName string) bool {
-	trimmed := strings.TrimSpace(description)
-	if !strings.HasPrefix(trimmed, ownershipPrefix) {
-		return false
-	}
-	rest := trimmed[len(ownershipPrefix):]
-	if rest == instanceName {
-		return true
-	}
-	for _, sep := range []string{" ", "|", "\t", "\n"} {
-		if strings.HasPrefix(rest, instanceName+sep) {
-			return true
-		}
-	}
-	return false
+	return canMarkOwnership(instanceName) && description == ownershipDescription(instanceName)
 }

@@ -27,7 +27,7 @@ Cleanup removes obsolete pages and their manifests. A failed cleanup leaves enou
 
 ## Active/active operation
 
-Assign a stable `DNSWEAVER_INSTANCE_ID` to each independent source scope. For example, a Docker host and a Kubernetes watcher can use different IDs while managing the same zone. Replacing a process keeps its ID. Provider instance names are local configuration names. They do not define ownership.
+Assign a stable `DNSWEAVER_INSTANCE_ID` to each independent source scope. For example, a Docker host and a Kubernetes watcher can use different IDs while managing the same zone. Replacing a process keeps its ID. Provider instance names don't determine TXT ownership. On pfSense and OPNsense, the provider name identifies the owner of a host override. Give independent writers distinct provider names and separate scopes. If a process has run without an ID, read [the warning about adding one](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time) first.
 
 Distinct owners publish separate page sets. Their claims remain present while a process is offline or its source is unavailable. Incomplete discovery suppresses removals. Identical, unchanged members may have multiple owners: withdrawing one claim retains the answer, and the last claimant can remove it. Changes to shared members are rejected. Agree on their TTL and provider options before sharing them. Legacy hostname claims remain conservative and cannot grant a new shared claim. Simultaneous withdrawals can conservatively leave an unclaimed answer that needs explicit adoption or manual review.
 

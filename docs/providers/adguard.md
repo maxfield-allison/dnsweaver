@@ -37,12 +37,48 @@ environment:
 | `USERNAME` | Yes | - | Admin username |
 | `PASSWORD` | Yes | - | Admin password |
 | `PASSWORD_FILE` | Alt | - | Path to password file (Docker secrets) |
+| `STATE_DIR` | No | - | Dedicated persistent directory for 4.0 upgrade evidence |
 | `ZONE` | No | - | DNS zone for record filtering |
 | `TTL` | No | `300` | Record TTL (for provider consistency; see note below) |
 | `RECORD_TYPE` | Yes | - | `A`, `AAAA`, or `CNAME` |
 | `TARGET` | Yes | - | Record value (IP or hostname) |
 | `DOMAINS` | Yes | - | Glob patterns to match |
 | `EXCLUDE_DOMAINS` | No | - | Patterns to exclude |
+
+## Prepare upgrade evidence for dnsweaver 4.0
+
+Set `DNSWEAVER_<NAME>_STATE_DIR` to an absolute path on a writable, persistent
+volume. Use a separate directory for each provider instance. For YAML
+configuration, set `state_dir` in the provider's `config` map. For a container,
+mount this directory from a named volume or a host bind mount so it survives
+container replacement. Keep the same backend URL, zone and state directory
+during the upgrade.
+
+A single dnsweaver doesn't need an instance ID. If you configure the same
+provider type, URL and zone twice in that process, dnsweaver won't save upgrade
+evidence for either one. Independent dnsweaver processes that manage the same
+backend each need their own `DNSWEAVER_INSTANCE_ID`. Read
+[the warning about adding an instance ID](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time)
+first. Do not change the ID between saving the evidence and finishing the
+upgrade.
+
+Run a complete reconciliation with writes enabled and check for the
+`upgrade evidence saved` log entry. dnsweaver captures the exact, unambiguous
+rows matching the provider's desired DNS members once, including when that
+inventory is empty. Keep `upgrade-evidence-v1.json` in the state directory.
+Later runs reuse the saved inventory. When capture is unavailable, dnsweaver
+logs the condition and continues normal DNS reconciliation.
+
+Check the saved records before upgrading. A record you added by hand can match a
+workload too. The log lists up to 50 hostnames. If `hostnames_omitted` is greater
+than zero, review the remaining candidates in `upgrade-evidence-v1.json`. Leave
+that file unchanged.
+
+When you move to 4.0, plan to pause the other writers and supply the serving DNS
+address so dnsweaver can check each answer. Additive mode doesn't allow the
+removal of the old rows. Check the
+[upgrade guide](../upgrading/4.0.md#save-upgrade-evidence) again before you
+upgrade.
 
 ## Record Types
 

@@ -108,11 +108,10 @@ The guest agent is always asked first for a running VM, and an answer from it is
 | :---------- | :------------------------- | :----- |
 | Answers | Either | The agent's address; the config is not read |
 | Not running or not configured | Covers every wanted family | The static address, with a debug log line |
-| Not running or not configured | Missing, covers only some requested families, or the config request returns HTTP 403 | dnsweaver skips the VM and logs a warning |
-| Not running or not configured | Config request fails for another reason, such as an API timeout or server error | Discovery is incomplete for this poll. Other workloads still publish. Orphan cleanup pauses, so records for the unreadable VM stay in DNS. |
+| Not running or not configured | Missing, covers only some requested families, or the config request fails | dnsweaver leaves the VM's existing address records unchanged and creates no new records for its names. Other workloads can still publish, and normal orphan cleanup continues. |
 | Fails for any other reason (for example a permission error or a timeout) | Either; the config is not read | The whole listing fails, so the reconciler keeps its previous records instead of deleting them |
 
-For example, with `IP_VERSION=dual` a VM whose `ipconfig0` holds `ip=192.0.2.10/24,ip6=dhcp` has no complete static answer, so while its agent is absent it is skipped as it was before the fallback existed.
+For example, with `IP_VERSION=dual`, a VM with static IPv4 and DHCP for IPv6 has no complete static answer. While its agent is absent, both existing records stay in DNS. If dnsweaver has never been able to read an address for the VM, it creates no record for it. To publish or update a held VM, restore the agent or configure static addresses for every requested family and allow the token to read them. To stop managing the VM, filter it out. Its records then follow the usual orphan cleanup rules.
 
 The static address comes from the VM's configuration. If the VM reports a different address when
 the agent returns, dnsweaver uses the agent's address. As for a stopped guest, `ipconfigN` has no
@@ -135,8 +134,8 @@ stopped guest if none of the requested families has a usable static address.
 preference and allow-list do not apply to a stopped VM. The lowest-numbered entry with a
 routable address wins. An HTTP 403 reading a stopped VM's config fails the listing, as does a
 config-read error for an LXC container. Other stopped VM config-read failures, such as an API
-timeout or server error, mark discovery incomplete for the poll. Other workloads still publish,
-and orphan cleanup pauses.
+timeout or server error, leave that VM's address records unchanged for this poll. Other workloads can
+still publish, and normal orphan cleanup continues.
 
 A guest with a static address keeps the same record when it stops and starts, provided the
 address that the guest agent (or live interfaces) reports while running is the one in its
@@ -427,7 +426,7 @@ Only environment variables configure the Proxmox source; there is no YAML file s
 
 - Ensure `qemu-guest-agent` is installed and running inside the VM
 - Check with: `pvesh get /nodes/<node>/qemu/<vmid>/agent/network-get-interfaces`
-- If the agent is not running or not configured and the VM has a static cloud-init `ipconfigN` address for every family `IP_VERSION` asks for, that address is used and a debug log line says so; without one the VM is skipped with a warning
+- If the agent is absent, check that dnsweaver can read a static cloud-init address for each requested family. [An incomplete fallback holds the VM's names](#running-vms-without-a-working-guest-agent), and the log shows `proxmox guest addresses unavailable; keeping its existing records` for it.
 
 ### LXC container has no resolved IP
 

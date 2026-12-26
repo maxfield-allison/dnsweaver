@@ -2,10 +2,11 @@ package opnsense
 
 import (
 	"strings"
+	"unicode"
 )
 
 // ownershipPrefix marks a host override description as dnsweaver-managed.
-// Format: "dnsweaver:{instance}[ | user-supplied text]"
+// Format: "dnsweaver:{instance}"
 //
 // Neither Unbound nor Dnsmasq host overrides expose TXT records, so we
 // piggy-back ownership signaling on the description field. The prefix lets
@@ -27,22 +28,15 @@ func isOwnedBy(description string) bool {
 	return strings.HasPrefix(strings.TrimSpace(description), ownershipPrefix)
 }
 
-// ownedByInstance returns true if a description was written by the given
-// dnsweaver instance specifically.
+// supportsOwnershipMarker reports whether the instance name can be
+// distinguished from an older marker followed by an operator annotation.
+func supportsOwnershipMarker(instanceName string) bool {
+	return instanceName != "" && !strings.ContainsFunc(instanceName, func(r rune) bool {
+		return r == '|' || unicode.IsSpace(r)
+	})
+}
+
+// ownedByInstance requires an unambiguous exact marker for mutations.
 func ownedByInstance(description, instanceName string) bool {
-	trimmed := strings.TrimSpace(description)
-	if !strings.HasPrefix(trimmed, ownershipPrefix) {
-		return false
-	}
-	rest := trimmed[len(ownershipPrefix):]
-	// Match "{instance}" or "{instance} | anything" or "{instance}\n..."
-	if rest == instanceName {
-		return true
-	}
-	for _, sep := range []string{" ", "|", "\t", "\n"} {
-		if strings.HasPrefix(rest, instanceName+sep) {
-			return true
-		}
-	}
-	return false
+	return supportsOwnershipMarker(instanceName) && description == ownershipDescription(instanceName)
 }

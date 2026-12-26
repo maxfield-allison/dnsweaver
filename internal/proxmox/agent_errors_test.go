@@ -76,12 +76,16 @@ func TestAdapterKeepsOtherGuestsWhenAgentDisabled(t *testing.T) {
 	a := NewWorkloadListerAdapter(client, AdapterConfig{}, testLogger())
 	guests, err := a.ListWorkloads(context.Background())
 	if err != nil {
-		t.Fatalf("ListWorkloads: %v", err)
+		t.Fatalf("ListWorkloads error = %v; one unreadable guest must not make the listing incomplete", err)
 	}
 	if len(guests) != 3 {
 		t.Fatalf("guest count = %d, want 3", len(guests))
 	}
-	if guests[0].Metadata["ip"] != "" || guests[1].Metadata["ip"] != "10.0.0.5" || guests[2].Metadata["ip"] != "10.0.0.6" {
+	if !guests[0].AddressesUnavailable || guests[0].Name != "no-agent" || guests[0].Metadata["ip"] != "" {
+		t.Fatalf("agentless guest = %+v; want it held with no address", guests[0])
+	}
+	if guests[1].AddressesUnavailable || guests[1].Metadata["ip"] != "10.0.0.5" ||
+		guests[2].AddressesUnavailable || guests[2].Metadata["ip"] != "10.0.0.6" {
 		t.Fatalf("unexpected guest addresses: %+v", guests)
 	}
 }

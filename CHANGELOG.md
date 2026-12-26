@@ -9,7 +9,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [3.7.1] - 2026-12-27
+
+### Highlights
+
+Run `dnsweaver config check` before upgrading to 4.0. It flags true/false settings that will change meaning or prevent startup. Then check the startup log. 3.7.1 warns about each DNS provider that needs setup before 4.0, and about Pi-hole v5 API mode.
+
+The v3.7.0 build stopped before it produced release images. If you're upgrading from 3.6.1, this release also adds Caddy Unix socket support, separate readiness timeouts and optional discovery of stopped Proxmox guests. When a running VM's guest agent is missing or stopped, dnsweaver uses static cloud-init addresses if they cover every requested IP family. If the fallback cannot supply those addresses, dnsweaver keeps the VM's existing records. See the [full changelog](https://github.com/maxfield-allison/dnsweaver/blob/v3.7.1/CHANGELOG.md) for details.
+
+### Migration notes
+
+If you use `latest`, pin `v3` to stay on 3.x or choose a published 3.x version. Save your current configuration and image digest before upgrading. Follow the [4.0 upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/) to check your files, review any manual choices and test the result. Pi-hole v5 API users should upgrade to v6 or switch to file mode before 4.0.
+
+4.0 also changes how most self-hosted providers write records, and some need preparation. For example, PowerDNS needs `dnsupdate=yes` and Technitium needs TCP port 53 open to dnsweaver. `config check` does not look for these. The startup log names each provider that needs setup and what to do; the upgrade guide has the details.
+
+Check pfSense and OPNsense host overrides if their descriptions have annotations after `dnsweaver:{provider-name}` or the configured provider name contains whitespace or `|`. DNSweaver leaves those overrides in place. Verify each row's owner before editing it. If the configured provider name has no whitespace or `|`, remove the annotation to restore the exact marker. If the name itself contains either character, choose a valid new provider name, update the configuration and only verified rows to match, and check routing and scopes before restarting. Give independent writers on the same firewall distinct provider names and non-overlapping scopes. `DNSWEAVER_INSTANCE_ID` alone does not isolate these adapters.
+
+If you use Pi-hole v6 API mode or AdGuard Home, save upgrade evidence before you move to 4.0. Set each of those providers' `STATE_DIR` (an absolute path on a persistent volume), then run one complete reconciliation on 3.7.1 with writes enabled and check for the `upgrade evidence saved` log line. Keep the state directory. dnsweaver saves the evidence once, so check that the names in that line are the ones you expect. A record you added by hand can match a workload too. Review the saved list and make sure you're willing to let dnsweaver manage every record on it. See the [Pi-hole](https://maxfield-allison.github.io/dnsweaver/providers/pihole/) and [AdGuard Home](https://maxfield-allison.github.io/dnsweaver/providers/adguard/) pages. A single dnsweaver doesn't need an instance ID. If you configure the same provider type, URL and zone twice in that process, dnsweaver won't save upgrade evidence for either one. Independent dnsweaver processes that manage the same backend each need their own `DNSWEAVER_INSTANCE_ID`. Do not change the ID between saving the evidence and finishing the upgrade.
+
+Setting an instance ID for the first time makes dnsweaver stop treating TXT ownership markers written without one as its own. Wanted records keep answering, but dnsweaver cannot remove or replace the old ones later. Do not add one unless you need it. See [setting an instance ID for the first time](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/#setting-an-instance-id-for-the-first-time).
+
+### Added
+
+- Log one warning at each start for every configured provider that needs setup before 4.0, with the step to take and a link to the upgrade guide. `--validate` lists the same providers. DNS behavior does not change.
+- Save one-time upgrade evidence from exact Pi-hole v6 and AdGuard Home rows that match desired DNS records, for use when you upgrade to 4.0. It needs a persistent provider `STATE_DIR`. Without `DNSWEAVER_INSTANCE_ID`, the evidence is saved under the name `default`. The `upgrade evidence saved` log line gives the candidate count and lists up to 50 of the saved hostnames; `hostnames_omitted` counts the rest.
+
+### Fixed
+
+- RFC 2136: a wildcard TXT record could answer an ownership lookup for a name nobody had marked, so dnsweaver could treat a record you added by hand as its own and then change or delete it. When a wildcard TXT covers an ownership name, or a wildcard or ownership lookup fails, dnsweaver now stops reading that provider's records and leaves them unchanged. The check adds lookups: in testing, a refresh sent just over 50% more DNS queries than before. See [wildcard TXT and ownership](https://maxfield-allison.github.io/dnsweaver/providers/rfc2136/#wildcard-txt-and-ownership).
+- PowerDNS: a disabled record now protects every record with the same name and type from dnsweaver writes, including TXT ownership record sets.
+- PowerDNS: dnsweaver now rejects a partial or incomplete zone response instead of acting on it. That covers a status other than 200, a `Content-Range` header, a different or missing zone name, a duplicate record set, and a record set or record that lacks a required field.
+- OVH updates and deletes now check the record name as well as the target. A change at the zone apex leaves other names with the same value alone.
+- Startup warnings and `config check` show `[invalid]` for unrecognized boolean values. They still show the setting name and how to correct it.
+- Keep DNS records for running Proxmox VMs when the guest agent is unavailable and static configuration cannot supply every requested address family. dnsweaver holds that VM's names until it can read the addresses again. Other workloads can still publish, and the affected VM no longer pauses orphan cleanup for unrelated names.
+- Preserve compact ownership recovery and cleanup when PowerDNS returns a TXT record as multiple quoted strings.
+- Preserve pfSense and OPNsense host overrides whose description does not match the provider's exact owner marker, including overrides marked with a different provider name and annotated legacy overrides.
+- When 3.7.1 finds a 4.0 Docker scope in an ownership marker, leave the DNS records and ownership claims at that name in place. On a Swarm manager, the 3.x service inventory cannot tell whether a standalone Compose workload is gone.
+
+### Security
+
+- DNSweaver now builds with Go 1.26.12 and golang.org/x/net v0.64.0, which include fixes for HTTP/2.
+- The container image now includes Alpine's BusyBox 1.37.0-r34 update, which fixes CVE-2026-38754.
+
+
 ## [3.7.0] - 2026-12-10
+
+> This source tag did not produce release images. Use the 3.7.1 instructions above when choosing an image or chart.
 
 ### Highlights
 

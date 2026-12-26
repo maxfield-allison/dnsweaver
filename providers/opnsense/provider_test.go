@@ -406,6 +406,86 @@ func TestProvider_Delete_LookupByFields_WhenUUIDMissing(t *testing.T) {
 	}
 }
 
+func TestProvider_Delete_RequiresCurrentOwnerAndMemberForUUID(t *testing.T) {
+	tests := []struct {
+		name        string
+		uuid        string
+		host        string
+		target      string
+		description string
+		wantDeleted bool
+	}{
+		{"foreign replacement", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test-other", false},
+		{"foreign replacement with space", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test west", false},
+		{"foreign replacement with pipe", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test|west", false},
+		{"annotated marker", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test | note", false},
+		{"changed target", "supplied-id", "web", "192.0.2.6", "dnsweaver:opns-test", false},
+		{"changed hostname", "supplied-id", "other", "192.0.2.5", "dnsweaver:opns-test", false},
+		{"stale UUID", "different-id", "web", "192.0.2.5", "dnsweaver:opns-test", false},
+		{"current owned member", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test", true},
+	}
+	for _, engine := range []Engine{EngineUnbound, EngineDnsmasq} {
+		for _, tt := range tests {
+			t.Run(string(engine)+"/"+tt.name, func(t *testing.T) {
+				p, fake, cleanup := newTestProvider(t, engine, ReconfigureModePerWrite)
+				defer cleanup()
+				if engine == EngineUnbound {
+					fake.seedUnbound(tt.uuid, tt.host, "example.com", "A", tt.target, tt.description, true)
+				} else {
+					fake.seedDnsmasq(tt.uuid, tt.host, "example.com", tt.target, tt.description, true)
+				}
+
+				err := p.Delete(context.Background(), provider.Record{
+					Hostname: "Web.example.com.", Type: provider.RecordTypeA,
+					Target: "192.0.2.5", ProviderID: "supplied-id",
+				})
+
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				if tt.wantDeleted {
+					if err != nil || len(fake.rows) != 0 || fake.reloadCount != 1 {
+						t.Fatalf("want own row deleted and resolver reconfigured once, got err=%v, rows=%v, reloads=%d", err, fake.rows, fake.reloadCount)
+					}
+					return
+				}
+				if !errors.Is(err, provider.ErrNotFound) || len(fake.rows) != 1 {
+					t.Fatalf("want row retained with ErrNotFound, got err=%v, rows=%v", err, fake.rows)
+				}
+				for _, path := range fake.requestPaths {
+					if fake.isDelPathPrefix(path) || path == fake.reconfigurePath() {
+						t.Errorf("unexpected mutation request %s", path)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestProvider_Create_RejectsAmbiguousOwnershipNames(t *testing.T) {
+	for _, engine := range []Engine{EngineUnbound, EngineDnsmasq} {
+		for _, name := range []string{"opns-test west", "opns-test|west"} {
+			t.Run(string(engine)+"/"+name, func(t *testing.T) {
+				p, fake, cleanup := newTestProvider(t, engine, ReconfigureModePerWrite)
+				defer cleanup()
+				p.name = name
+
+				err := p.Create(context.Background(), provider.Record{
+					Hostname: "web.example.com", Type: provider.RecordTypeA, Target: "192.0.2.5",
+				})
+
+				if err == nil || !strings.Contains(err.Error(), "instance name without whitespace or pipe") {
+					t.Fatalf("want instance name error, got %v", err)
+				}
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				if len(fake.requestPaths) != 0 {
+					t.Errorf("ambiguous name sent API requests: %v", fake.requestPaths)
+				}
+			})
+		}
+	}
+}
+
 func TestProvider_Delete_DoesNotTouchOperatorRecords(t *testing.T) {
 	p, fake, cleanup := newTestProvider(t, EngineUnbound, ReconfigureModePerWrite)
 	defer cleanup()

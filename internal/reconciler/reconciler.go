@@ -25,6 +25,10 @@ const (
 	errSelfReferentialCNAME = "self-referential CNAME (target equals hostname)"
 	errMultipleCNAMEMembers = "CNAME record set cannot contain multiple members"
 	errCNAMEWithOtherTypes  = "CNAME cannot share a name with other desired record types"
+	errAddressesUnavailable = "workload addresses unavailable; keeping existing records"
+	// A name can be held for a CNAME conflict, an unreadable workload or a
+	// storage or selection hold; the hold's own skip action names the cause.
+	errReplacementHeld = "replacement recovery held while the name is held this cycle"
 )
 
 // Reconciliation-level outcome labels used for the reconciliations_total metric.
@@ -131,6 +135,11 @@ type Reconciler struct {
 	// while a Docker/K8s event-triggered reconciliation is still running).
 	reconcileMu sync.Mutex
 
+	// Protected by reconcileMu. A saved ledger is reloaded on process restart.
+	upgradeEvidenceVersion string
+	upgradeProvidersReady  func() bool
+	upgradeEvidenceSaved   map[*provider.ProviderInstance]bool
+
 	// recoveredMetadata stores per-hostname metadata recovered from ownership
 	// TXT records on startup. This is populated by RecoverOwnership and consumed
 	// by the first reconciliation cycle. After the first cycle completes, this
@@ -220,6 +229,13 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	defer r.reconcileMu.Unlock()
 
 	dryRun := r.dryRun.Load()
+	var captureRoster []*provider.ProviderInstance
+	if r.upgradeEvidenceVersion != "" && !dryRun {
+		captureRoster = r.providers.All()
+		if !r.upgradeEvidenceProvidersReady() {
+			captureRoster = nil
+		}
+	}
 
 	r.logger.Info("starting reconciliation",
 		slog.Bool("dry_run", dryRun),
@@ -263,14 +279,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	)
 
 	discoveryComplete := listingComplete && extracted.Complete
-	if discoveryComplete && !dryRun && r.config.OwnershipTracking {
-		for _, instance := range r.providers.All() {
-			if migrator, ok := instance.Provider.(provider.OwnershipMigrator); ok {
-				if err := migrator.MigrateOwnership(ctx); err != nil {
-					return nil, fmt.Errorf("preparing ownership for %s: %w", instance.Name(), err)
-				}
-			}
-		}
+	heldStorage, err := r.prepareOwnershipStorage(ctx, discoveryComplete && !dryRun && r.config.OwnershipTracking)
+	if err != nil {
+		return nil, err
 	}
 
 	// Step 3: Build record cache for all providers (single List() call per provider).
@@ -281,7 +292,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	// once. Previous in-memory sets and durable member markers contribute empty
 	// desired sets so removed routes and post-restart orphans are handled by the
 	// same exact-member diff.
-	compiled := r.compileDesiredRecordSets(extracted.Claims)
+	compiled := r.compileDesiredRecordSetsWithTTLs(extracted.Claims, extracted.CollapsedTTLs)
+	r.holdDockerDowngradeNames(&compiled, cache)
 	result.DesiredMembers = desiredMemberCount(compiled)
 	for _, action := range compiled.Skipped {
 		result.AddAction(action)
@@ -294,8 +306,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	}
 	// A contradictory name keeps every record it has until its sources agree,
 	// so pending recovery and repair writes at that name wait as well.
-	blockedReplacements := r.retryReplacements(ctx, cache, result, compiled.RejectedNames, complete)
-	for key := range r.retryMemberOwnership(ctx, cache, result, compiled.RejectedNames, complete) {
+	blockedReplacements := r.retryReplacements(ctx, cache, result, compiled.RejectedNames, heldStorage, complete)
+	for key := range r.retryMemberOwnership(ctx, cache, result, compiled.RejectedNames, heldStorage, complete) {
 		blockedReplacements[key] = true
 	}
 	for name := range compiled.RejectedNames {
@@ -308,7 +320,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	}
 	allowRemovals := r.config.CleanupOrphans && complete
 	if allowRemovals {
-		allowRemovals = r.memberRemovalsAllowed(compiled, cache, previous)
+		allowRemovals = r.memberRemovalsAllowed(compiled, cache, previous, heldStorage)
 	} else if r.config.CleanupOrphans && !complete {
 		r.logger.Warn("desired-state snapshot is partial; suppressing member removals")
 	}
@@ -320,6 +332,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	}
 	for _, set := range sets {
 		replacement := replacementKey{set.Key.Identity, set.Key.Hostname}
+		if reason := heldStorage[replacement.Identity]; reason != "" {
+			failedDestinations[set.Key.Hostname] = true
+			result.AddAction(Action{Type: ActionSkip, Status: StatusSkipped, Provider: set.Instance.Name(),
+				Hostname: set.Key.Hostname, Error: reason})
+			continue
+		}
 		if blockedReplacements[replacement] {
 			failedDestinations[set.Key.Hostname] = true
 			continue
@@ -393,6 +411,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		r.rememberDesired(nextPrevious)
 	}
 
+	captureComplete := complete && len(heldStorage) == 0 && len(blockedReplacements) == 0
+	r.captureUpgradeEvidence(ctx, compiled, result, captureRoster, captureComplete)
 	result.Complete()
 
 	// Record metrics
@@ -426,6 +446,8 @@ func mergeDuplicateHostname(existing, candidate *source.Hostname) *source.Hostna
 		winner, loser = candidate, existing
 	}
 	winner.Metadata = mergeInstanceMetadata(winner.Metadata, loser.Metadata)
+	// A held claim keeps the name fenced whichever declaration wins.
+	winner.Held = winner.Held || loser.Held
 	return winner
 }
 

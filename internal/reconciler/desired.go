@@ -19,6 +19,8 @@ type desiredRecordMember struct {
 	Record     provider.Record
 	Claim      *source.Hostname
 	ClaimCount int
+	// Preserve ambiguous TTL intent for one-time upgrade evidence.
+	conflictingTTL bool
 }
 
 type desiredRecordSet struct {
@@ -32,8 +34,7 @@ type desiredCompilation struct {
 	Sets              []*desiredRecordSet
 	Skipped           []Action
 	HostnameProviders map[string][]string
-	// RejectedNames are backend names whose desired record types contradict
-	// each other. Nothing at those names may be written or retired this cycle.
+	// Nothing at a rejected backend name may be written or retired this cycle.
 	RejectedNames map[replacementKey]struct{}
 }
 
@@ -46,11 +47,22 @@ type previousDesiredSet struct {
 // resolves instance defaults, and deduplicates identical DNS members while
 // retaining how many claims want each one.
 func (r *Reconciler) compileDesiredRecordSets(claims []*source.Hostname) desiredCompilation {
+	return r.compileDesiredRecordSetsWithTTLs(claims, nil)
+}
+
+func (r *Reconciler) compileDesiredRecordSetsWithTTLs(claims []*source.Hostname, collapsedTTLs map[*source.Hostname][]int) desiredCompilation {
 	compiled := desiredCompilation{HostnameProviders: make(map[string][]string), RoutingComplete: true}
 	sets := make(map[desiredSetKey]*desiredRecordSet)
 
 	for _, claim := range claims {
 		candidates, skip := r.providersForClaim(claim)
+		// A held claim is fenced on every backend, not only its current
+		// routes: a route that changed or stopped matching must not let an
+		// earlier backend retire or repair the guest's records.
+		if claim.Held {
+			compiled.holdClaim(claim, r.providers.All(), candidates)
+			continue
+		}
 		if skip != nil {
 			if claim.Instances != nil || (claim.RecordHints != nil && claim.RecordHints.Provider != "") {
 				compiled.RoutingComplete = false
@@ -62,6 +74,12 @@ func (r *Reconciler) compileDesiredRecordSets(claims []*source.Hostname) desired
 		seenBackends := make(map[desiredSetKey]struct{}, len(candidates))
 		for _, instance := range candidates {
 			record := desiredRecordForClaim(claim, instance)
+			conflictingTTL := slices.ContainsFunc(collapsedTTLs[claim], func(ttl int) bool {
+				if ttl <= 0 {
+					ttl = instance.TTL
+				}
+				return ttl != record.TTL
+			})
 			key := desiredSetKey{
 				Identity:   instance.Identity,
 				Hostname:   source.NormalizeHostname(record.Hostname),
@@ -88,12 +106,13 @@ func (r *Reconciler) compileDesiredRecordSets(claims []*source.Hostname) desired
 				}
 			}
 			if memberIndex < 0 {
-				set.Members = append(set.Members, desiredRecordMember{Record: record, Claim: claim, ClaimCount: 1})
+				set.Members = append(set.Members, desiredRecordMember{Record: record, Claim: claim, ClaimCount: 1, conflictingTTL: conflictingTTL})
 				continue
 			}
 
 			member := &set.Members[memberIndex]
 			member.ClaimCount++
+			member.conflictingTTL = member.conflictingTTL || conflictingTTL || member.Record.TTL != record.TTL
 			// A record-specific declaration carries more intent than a bare
 			// hostname that happened to resolve to the same member.
 			if member.Claim.RecordHints == nil && claim.RecordHints != nil {
@@ -105,6 +124,27 @@ func (r *Reconciler) compileDesiredRecordSets(claims []*source.Hostname) desired
 
 	compiled.rejectCNAMEConflicts()
 	return compiled
+}
+
+// holdClaim fences a held claim's name on every configured backend. The
+// claim's workload is present but its addresses are unknown, so the name keeps
+// whatever records it has: no set is compiled for it, its prior members are
+// not retired or repaired on any backend, and other claims at the same name
+// wait as well. Holding the name, not the whole snapshot, lets cleanup
+// continue everywhere else. Only the claim's current routes are reported.
+func (c *desiredCompilation) holdClaim(claim *source.Hostname, all, routed []*provider.ProviderInstance) {
+	if c.RejectedNames == nil {
+		c.RejectedNames = make(map[replacementKey]struct{})
+	}
+	hostname := source.NormalizeHostname(claim.Name)
+	for _, instance := range all {
+		c.RejectedNames[replacementKey{instance.Identity, hostname}] = struct{}{}
+	}
+	for _, instance := range routed {
+		c.HostnameProviders[hostname] = appendUnique(c.HostnameProviders[hostname], instance.Name())
+		c.Skipped = append(c.Skipped, Action{Type: ActionSkip, Status: StatusSkipped, Provider: instance.Name(),
+			Hostname: claim.Name, Error: errAddressesUnavailable})
+	}
 }
 
 // rejectCNAMEConflicts withdraws every desired set at a backend name where a
@@ -287,7 +327,7 @@ func (r *Reconciler) rememberDesired(next map[desiredSetKey]previousDesiredSet) 
 	r.mu.Unlock()
 }
 
-func (r *Reconciler) memberRemovalsAllowed(compiled desiredCompilation, cache *recordCache, previous map[desiredSetKey]previousDesiredSet) bool {
+func (r *Reconciler) memberRemovalsAllowed(compiled desiredCompilation, cache *recordCache, previous map[desiredSetKey]previousDesiredSet, heldStorage map[provider.ProviderIdentity]string) bool {
 	current := make(map[desiredSetKey][]provider.Record, len(compiled.Sets))
 	currentHostnames := make(map[string]struct{}, len(compiled.Sets))
 	for _, set := range compiled.Sets {
@@ -333,6 +373,9 @@ func (r *Reconciler) memberRemovalsAllowed(compiled desiredCompilation, cache *r
 
 	removed := 0
 	for _, old := range baseline {
+		if _, held := compiled.RejectedNames[replacementKey{old.key.Identity, old.key.Hostname}]; held || heldStorage[old.key.Identity] != "" {
+			continue
+		}
 		// A desired hostname moving away from this provider/type is an explicit
 		// route retirement, not evidence that discovery lost the hostname. The
 		// circuit breaker must not make multi-member route changes permanent by

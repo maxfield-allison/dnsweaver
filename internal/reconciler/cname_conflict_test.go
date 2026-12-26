@@ -210,7 +210,7 @@ func TestMixedCNAMEHoldsPendingReplacementRecovery(t *testing.T) {
 	}
 	held := false
 	for _, action := range got.Actions {
-		held = held || action.Error == "replacement recovery held: "+errCNAMEWithOtherTypes
+		held = held || action.Error == errReplacementHeld
 	}
 	if !held {
 		t.Fatalf("held recovery was not reported: %v", got.Actions)

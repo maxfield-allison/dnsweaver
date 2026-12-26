@@ -16,7 +16,9 @@
 // set, the source emits the hostname only and defers record type and target
 // to the matching provider instance — useful for pointing all VMs at a
 // reverse proxy via CNAME. Resources with no resolved IP are skipped in both
-// modes (the IP acts as a liveness gate).
+// modes (the IP acts as a liveness gate), except a present guest whose
+// addresses could not be read: its name is emitted as a held claim so its
+// existing records are kept.
 //
 // Supported workload platforms: [PlatformProxmox]
 package proxmox
@@ -167,6 +169,9 @@ func (p *Proxmox) Extract(_ context.Context, w workload.Workload) ([]source.Host
 
 	ipv4 := w.Metadata["ip"]
 	ipv6 := w.Metadata["ip6"]
+	if w.AddressesUnavailable {
+		return p.heldHostname(w), nil
+	}
 	if ipv4 == "" && ipv6 == "" {
 		p.logger.Debug("proxmox workload has no resolved IP; skipping",
 			slog.String("workload", w.Name),
@@ -221,6 +226,27 @@ func (p *Proxmox) Extract(_ context.Context, w workload.Workload) ([]source.Host
 	}
 
 	return hostnames, nil
+}
+
+// heldHostname returns the name of a present guest whose addresses could not
+// be read, marked Held so its existing records stay untouched. It carries no
+// record hints: a held name is fenced on every backend it routes to, whatever
+// record types it has there.
+func (p *Proxmox) heldHostname(w workload.Workload) []source.Hostname {
+	hostname, err := p.resolveHostname(w)
+	if err != nil {
+		p.logger.Debug("could not determine hostname for proxmox workload; skipping",
+			slog.String("workload", w.Name),
+			slog.String("reason", err.Error()),
+		)
+		return nil
+	}
+	return []source.Hostname{{
+		Name:   hostname,
+		Source: sourceName,
+		Router: fmt.Sprintf("%s/%s", w.Metadata["node"], w.Metadata["vmid"]),
+		Held:   true,
+	}}
 }
 
 // resolveHostname determines the FQDN for a given VM name.

@@ -160,6 +160,13 @@ func runValidate(early []settings.Finding) error {
 		}
 	}
 
+	if notices := cfg.ProviderNotices(); len(notices) > 0 {
+		fmt.Println("Providers that need setup before dnsweaver 4.0:")
+		for _, n := range notices {
+			fmt.Printf("  - %s\n", n.Message())
+		}
+	}
+
 	return nil
 }
 
@@ -207,6 +214,10 @@ func run(early []settings.Finding) error {
 	// Tell the operator about every boolean value that dnsweaver 4.0 will read
 	// differently, once per setting, while 3.x still reads them as before.
 	settings.LogFindings(logger, append(append([]settings.Finding(nil), early...), cfg.SettingFindings()...))
+
+	// Name each provider that needs preparation before 4.0. Nothing about how
+	// 3.x writes to it changes.
+	config.LogProviderNotices(logger, cfg.ProviderNotices())
 
 	// Create context with cancellation for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
@@ -467,6 +478,8 @@ func run(early []settings.Finding) error {
 
 	rec := reconciler.New(listers, sourceRegistry, providerRegistry,
 		reconciler.WithConfig(reconcilerCfg),
+		reconciler.WithUpgradeEvidenceVersion(Version),
+		reconciler.WithUpgradeEvidenceReadiness(providerManager.IsFullyReady),
 		reconciler.WithLogger(logger),
 	)
 

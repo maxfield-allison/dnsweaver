@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
@@ -155,6 +157,10 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 			}
 			target, srv, derr := decodeContent(rt, ar.Content)
 			if derr != nil {
+				// Missing TXT can look like missing ownership to the caller.
+				if rt == provider.RecordTypeTXT {
+					return nil, fmt.Errorf("listing TXT records at %q: %w", rs.Name, derr)
+				}
 				p.logger.Warn("skipping undecodable record",
 					slog.String("provider", p.name),
 					slog.String("name", rs.Name),
@@ -181,24 +187,71 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
-// currentRRset returns the existing rrset for hostname+type, or nil if absent.
-func (p *Provider) currentRRset(ctx context.Context, hostname string, rt provider.RecordType) (*rrset, error) {
+// writableRRset returns the existing set, or nil if absent. A PATCH replaces
+// the whole set, so a disabled record protects every member and their TTL.
+func (p *Provider) writableRRset(ctx context.Context, hostname string, rt provider.RecordType) (*rrset, error) {
 	zone, err := p.client.GetZone(ctx, p.zone)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading existing rrset: %w", err)
 	}
 	name := canonicalize(hostname)
 	for i := range zone.RRsets {
-		if zone.RRsets[i].Name == name && zone.RRsets[i].Type == string(rt) {
-			return &zone.RRsets[i], nil
+		rs := &zone.RRsets[i]
+		if !strings.EqualFold(rs.Name, name) || rs.Type != string(rt) {
+			continue
 		}
+		for _, record := range rs.Records {
+			if record.Disabled {
+				p.logger.WarnContext(ctx, "PowerDNS write held because the record set contains a disabled record",
+					slog.String("provider", p.name),
+					slog.String("hostname", strings.TrimSuffix(name, ".")),
+					slog.String("type", string(rt)),
+					slog.String("resolution", "Review the disabled record in PowerDNS. Enable or remove it only if dnsweaver should manage this record set."),
+				)
+				return nil, fmt.Errorf("%s %s contains a disabled PowerDNS record. Review the disabled record before enabling or removing it to allow dnsweaver to manage this RRset", name, rt)
+			}
+		}
+		return rs, nil
 	}
 	return nil, nil
 }
 
+// rrsetMatchKeys normalizes comparison only, preserving the original API
+// content for siblings written back in a REPLACE.
+func rrsetMatchKeys(rt provider.RecordType, records []apiRecord) ([]string, error) {
+	keys := make([]string, len(records))
+	for i, record := range records {
+		if rt != provider.RecordTypeTXT {
+			keys[i] = record.Content
+			continue
+		}
+		key, err := unquoteTXT(record.Content)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = key
+	}
+	return keys, nil
+}
+
+func recordMatchKey(record provider.Record, content string) string {
+	if record.Type == provider.RecordTypeTXT {
+		return record.Target
+	}
+	return content
+}
+
+func findRRsetMatch(rt provider.RecordType, keys []string, key string) (int, error) {
+	first := slices.Index(keys, key)
+	if rt == provider.RecordTypeTXT && first >= 0 && slices.Contains(keys[first+1:], key) {
+		return -1, fmt.Errorf("multiple PowerDNS TXT records match the same payload")
+	}
+	return first, nil
+}
+
 // Create adds a DNS record using read-modify-write: it merges the new content
 // into the existing rrset (preserving siblings) and REPLACEs the rrset.
-// If the content already exists and is disabled, it re-enables it.
+// A disabled member protects the whole rrset from writes.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 	content, err := recordContent(record)
 	if err != nil {
@@ -209,36 +262,28 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		ttl = p.ttl
 	}
 
-	rs, err := p.currentRRset(ctx, record.Hostname, record.Type)
+	rs, err := p.writableRRset(ctx, record.Hostname, record.Type)
 	if err != nil {
-		return fmt.Errorf("reading existing rrset: %w", err)
+		return err
 	}
 	var existing []apiRecord
 	if rs != nil {
 		existing = rs.Records
 	}
 
-	// Locate a content match. If it exists AND is enabled, nothing to do.
-	matchIdx := -1
-	for i, ar := range existing {
-		if ar.Content == content {
-			matchIdx = i
-			break
-		}
+	keys, err := rrsetMatchKeys(record.Type, existing)
+	if err != nil {
+		return fmt.Errorf("matching existing rrset: %w", err)
 	}
-	if matchIdx >= 0 && !existing[matchIdx].Disabled {
+	matchIdx, err := findRRsetMatch(record.Type, keys, recordMatchKey(record, content))
+	if err != nil {
+		return fmt.Errorf("matching existing rrset: %w", err)
+	}
+	if matchIdx >= 0 {
 		return nil // already present and active — idempotent no-op
 	}
 
-	// Build the replacement set: copy siblings verbatim (preserving each one's
-	// Disabled flag), then either re-enable the matched record or append ours.
-	merged := make([]apiRecord, len(existing))
-	copy(merged, existing)
-	if matchIdx >= 0 {
-		merged[matchIdx].Disabled = false // re-enable a disabled managed record
-	} else {
-		merged = append(merged, apiRecord{Content: content})
-	}
+	merged := append(slices.Clone(existing), apiRecord{Content: content})
 
 	out := rrset{
 		Name:       canonicalize(record.Hostname),
@@ -266,32 +311,39 @@ func (p *Provider) OwnershipReplacesRRset() bool { return true }
 
 // Delete removes a DNS record using read-modify-write: it drops the matching
 // content and REPLACEs the rrset with the remainder, or DELETEs the rrset when
-// no records remain. Absent records are a no-op. Survivors' TTL and Disabled
-// state are preserved verbatim from the existing rrset.
+// no records remain. Absent records are a no-op in a writable rrset.
+// A disabled member protects the whole rrset from writes.
 func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 	content, err := recordContent(record)
 	if err != nil {
 		return fmt.Errorf("encoding %s record: %w", record.Type, err)
 	}
-	rs, err := p.currentRRset(ctx, record.Hostname, record.Type)
+	rs, err := p.writableRRset(ctx, record.Hostname, record.Type)
 	if err != nil {
-		return fmt.Errorf("reading existing rrset: %w", err)
+		return err
 	}
 	if rs == nil || len(rs.Records) == 0 {
 		return nil // rrset absent — nothing to delete
 	}
 
+	keys, err := rrsetMatchKeys(record.Type, rs.Records)
+	if err != nil {
+		return fmt.Errorf("matching existing rrset: %w", err)
+	}
+	matchKey := recordMatchKey(record, content)
+	matchIdx, err := findRRsetMatch(record.Type, keys, matchKey)
+	if err != nil {
+		return fmt.Errorf("matching existing rrset: %w", err)
+	}
+	if matchIdx < 0 {
+		return nil // content not present — no-op
+	}
 	remaining := make([]apiRecord, 0, len(rs.Records))
-	found := false
-	for _, ar := range rs.Records {
-		if ar.Content == content {
-			found = true
+	for i, ar := range rs.Records {
+		if keys[i] == matchKey {
 			continue
 		}
-		remaining = append(remaining, ar) // preserve sibling verbatim (incl. Disabled)
-	}
-	if !found {
-		return nil // content not present — no-op
+		remaining = append(remaining, ar)
 	}
 
 	var out rrset
@@ -326,7 +378,7 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 // content within the rrset (preserving siblings) and REPLACEing it. Implements
 // provider.Updater. Returns provider.ErrNotFound if the rrset, or the specific
 // existing record within it, is not present.
-// Siblings' Disabled state is preserved; only the written record is enabled.
+// A disabled member protects the whole rrset from writes.
 func (p *Provider) Update(ctx context.Context, existing, desired provider.Record) error {
 	desiredContent, err := recordContent(desired)
 	if err != nil {
@@ -341,43 +393,51 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 		ttl = p.ttl
 	}
 
-	rs, err := p.currentRRset(ctx, desired.Hostname, desired.Type)
+	rs, err := p.writableRRset(ctx, desired.Hostname, desired.Type)
 	if err != nil {
-		return fmt.Errorf("reading existing rrset: %w", err)
+		return err
 	}
 	if rs == nil {
 		return provider.ErrNotFound
 	}
 
-	// The record being updated is identified by its current content. If it is
-	// not present in the rrset, there is nothing to update in place; report
-	// not-found per the Updater contract (the reconciler will recreate it).
-	hasExisting := false
-	for _, ar := range rs.Records {
-		if ar.Content == existingContent {
-			hasExisting = true
-			break
-		}
+	keys, err := rrsetMatchKeys(desired.Type, rs.Records)
+	if err != nil {
+		return fmt.Errorf("matching existing rrset: %w", err)
 	}
-	if !hasExisting {
+	existingKey := recordMatchKey(existing, existingContent)
+	desiredKey := recordMatchKey(desired, desiredContent)
+	existingIdx, err := findRRsetMatch(desired.Type, keys, existingKey)
+	if err != nil {
+		return fmt.Errorf("matching existing record: %w", err)
+	}
+	if existingIdx < 0 {
 		return provider.ErrNotFound
 	}
 
+	// Keep the stored representation of an existing desired value, including
+	// its TXT segment boundaries, when replacing the RRset.
+	desiredIdx, err := findRRsetMatch(desired.Type, keys, desiredKey)
+	if err != nil {
+		return fmt.Errorf("matching desired record: %w", err)
+	}
+	if desiredIdx >= 0 {
+		desiredContent = rs.Records[desiredIdx].Content
+	}
+
 	// Build the replacement set: collapse existingContent and any pre-existing
-	// copy of desiredContent into a single ENABLED desired record (so the active
-	// replacement always wins over a stale disabled copy), and preserve every
-	// other sibling verbatim including its Disabled flag.
+	// copy of desiredContent into one desired record and preserve other siblings.
 	out := make([]apiRecord, 0, len(rs.Records))
 	desiredWritten := false
-	for _, ar := range rs.Records {
-		if ar.Content == existingContent || ar.Content == desiredContent {
+	for i, ar := range rs.Records {
+		if keys[i] == existingKey || keys[i] == desiredKey {
 			if !desiredWritten {
-				out = append(out, apiRecord{Content: desiredContent}) // Disabled:false
+				out = append(out, apiRecord{Content: desiredContent})
 				desiredWritten = true
 			}
 			continue
 		}
-		out = append(out, ar) // preserve sibling verbatim (incl. Disabled)
+		out = append(out, ar)
 	}
 
 	patch := rrset{

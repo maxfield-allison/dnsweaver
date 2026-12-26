@@ -193,3 +193,17 @@ func TestLoad_FindingsAreNilWhenNothingChanges(t *testing.T) {
 		t.Errorf("findings = %+v, want none", got)
 	}
 }
+
+func TestInvalidBooleanErrorsNameOnlyTheSetting(t *testing.T) {
+	for _, name := range []string{"DNSWEAVER_HEALTH_ALLOW_NETWORK", "DNSWEAVER_DNS_ADOPT_EXISTING", "DNSWEAVER_DNS_ADOPT_EXISTING_ALLOW_OVERRIDES"} {
+		t.Run(name, func(t *testing.T) {
+			providerEnv(t, "technitium")
+			const raw = "unexpected-test-input"
+			t.Setenv(name, raw)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), raw) {
+				t.Fatalf("expected a correction for %s without the invalid input", name)
+			}
+		})
+	}
+}

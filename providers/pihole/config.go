@@ -38,6 +38,9 @@ const DefaultReloadCommand = "pihole restartdns reload-lists"
 
 // Config holds Pi-hole-specific configuration.
 type Config struct {
+	// StateDir is the persistent directory for one-time upgrade evidence.
+	StateDir string
+
 	// Mode determines how to interact with Pi-hole: "api" or "file"
 	Mode Mode
 
@@ -156,6 +159,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 	mode := Mode(strings.ToLower(modeStr))
 
 	config := &Config{
+		StateDir:      getEnv(prefix + "STATE_DIR"),
 		Mode:          mode,
 		URL:           getEnv(prefix + "URL"),
 		Password:      getEnvOrFile(prefix+"PASSWORD", prefix+"PASSWORD_FILE"),
@@ -205,6 +209,7 @@ func LoadConfigFromMap(name string, m map[string]string) (*Config, error) {
 	mode := Mode(strings.ToLower(modeStr))
 
 	config := &Config{
+		StateDir:      getMapValue(m, "state_dir"),
 		Mode:          mode,
 		URL:           getMapValue(m, "url"),
 		Password:      getMapValue(m, "password"),

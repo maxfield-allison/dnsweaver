@@ -144,24 +144,57 @@ func (p *Provider) EnableLegacyOwnership() { p.EnableCompactOwnership(); p.legac
 // OwnershipDiscoveryName is queried directly on servers without zone enumeration.
 func (p *Provider) OwnershipDiscoveryName() string { return provider.OwnershipManifestName(p.zone) }
 
-// ReadOwnershipRecord verifies staged pages through an exact-name TXT query.
+// ReadOwnershipRecord retrieves TXT records at the exact ownership name.
 func (p *Provider) ReadOwnershipRecord(ctx context.Context, name string) ([]provider.Record, error) {
 	if p.client == nil {
 		return nil, fmt.Errorf("RFC 2136 client is unavailable")
 	}
-	raw, err := p.client.Query(ctx, p.ensureFQDN(name), dns.TypeTXT)
+	owner := p.ensureFQDN(name)
+	raw, err := p.client.Query(ctx, owner, dns.TypeTXT)
 	if err != nil {
 		return nil, err
 	}
 	records := make([]provider.Record, 0, len(raw))
 	for _, r := range raw {
+		// Wildcard aliases and any TXT records at their targets belong
+		// outside the ownership RRset at this name.
+		if r.Type != dns.TypeTXT || !strings.EqualFold(r.Name, owner) {
+			continue
+		}
 		record, err := p.fromRFC2136Record(r)
 		if err != nil {
 			return nil, err
 		}
 		records = append(records, record)
 	}
+	if len(records) > 0 {
+		if err := p.checkOwnershipWildcard(ctx, owner); err != nil {
+			return nil, err
+		}
+	}
 	return records, nil
+}
+
+// A synthesized TXT answer has the requested owner on the wire. A lookup
+// for the wildcard sibling also sees an applicable higher wildcard when
+// the parent is absent. Hold the inventory even if an exact marker might
+// coexist with the wildcard. Neither lookup is an atomic ownership proof.
+func (p *Provider) checkOwnershipWildcard(ctx context.Context, owner string) error {
+	parent, end := dns.NextLabel(owner, 0)
+	if end {
+		return fmt.Errorf("%w: invalid ownership name %s", provider.ErrOwnershipState, owner)
+	}
+	wildcard := "*." + owner[parent:]
+	answers, err := p.client.Query(ctx, wildcard, dns.TypeTXT)
+	if err != nil {
+		return fmt.Errorf("%w: checking wildcard TXT at %s: %w", provider.ErrOwnershipState, wildcard, err)
+	}
+	for _, answer := range answers {
+		if answer.Type == dns.TypeTXT && strings.EqualFold(answer.Name, wildcard) {
+			return fmt.Errorf("%w: wildcard TXT at %s prevents verifying ownership at %s", provider.ErrOwnershipState, wildcard, owner)
+		}
+	}
+	return nil
 }
 
 // ListOwnershipState discovers manifests and immutable pages through known DNS
@@ -171,17 +204,13 @@ func (p *Provider) ListOwnershipState(ctx context.Context) ([]provider.Record, e
 		return nil, fmt.Errorf("RFC 2136 client is unavailable")
 	}
 	anchor := provider.OwnershipManifestName(p.zone)
-	manifests, err := p.client.Query(ctx, p.ensureFQDN(anchor), dns.TypeTXT)
+	manifests, err := p.ReadOwnershipRecord(ctx, anchor)
 	if err != nil {
 		return nil, fmt.Errorf("querying ownership manifests: %w", err)
 	}
 	var records []provider.Record
 	names := make(map[string]bool)
-	for _, raw := range manifests {
-		record, err := p.fromRFC2136Record(raw)
-		if err != nil {
-			return nil, err
-		}
+	for _, record := range manifests {
 		records = append(records, record)
 		manifest, err := provider.DecodeOwnershipManifest(record.Target)
 		if err != nil {
@@ -192,17 +221,11 @@ func (p *Provider) ListOwnershipState(ctx context.Context) ([]provider.Record, e
 		}
 	}
 	for name := range names {
-		pages, err := p.client.Query(ctx, p.ensureFQDN(name), dns.TypeTXT)
+		pages, err := p.ReadOwnershipRecord(ctx, name)
 		if err != nil {
 			return nil, fmt.Errorf("querying ownership page: %w", err)
 		}
-		for _, raw := range pages {
-			record, err := p.fromRFC2136Record(raw)
-			if err != nil {
-				return nil, err
-			}
-			records = append(records, record)
-		}
+		records = append(records, pages...)
 	}
 	// Refresh legacy enumeration for mixed-version writers. New compact owners
 	// never update this catalog, but existing markers must remain visible.
@@ -328,32 +351,18 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	for _, hostname := range hostnames {
 		// Query ownership TXT record to verify we still own it
 		ownershipName := provider.OwnershipRecordName(hostname)
-		ownershipFQDN := p.ensureFQDN(ownershipName)
-		ownershipRecords, err := p.client.Query(ctx, ownershipFQDN, dns.TypeTXT)
+		ownershipRecords, err := p.ReadOwnershipRecord(ctx, ownershipName)
 		if err != nil {
-			if p.compact {
-				return nil, fmt.Errorf("querying legacy ownership: %w", err)
-			}
-			p.logger.Warn("failed to query ownership record",
-				slog.String("hostname", hostname),
-				slog.String("error", err.Error()),
-			)
-			continue
+			return nil, fmt.Errorf("querying legacy ownership for %s: %w", hostname, err)
 		}
 
 		// Check if ownership TXT exists with our marker
 		hasOwnership := false
 		for _, r := range ownershipRecords {
-			if r.Type == dns.TypeTXT && provider.IsDnsweaverOwned(r.RData) {
+			if provider.IsDnsweaverOwned(r.Target) {
 				hasOwnership = true
-				// Add ownership record to results with actual stored value
-				records = append(records, provider.Record{
-					Hostname:   ownershipName,
-					Type:       provider.RecordTypeTXT,
-					Target:     r.RData,
-					TTL:        int(r.TTL),
-					ProviderID: fmt.Sprintf("%s:TXT:%s", ownershipFQDN, r.RData),
-				})
+				r.Hostname = ownershipName
+				records = append(records, r)
 			}
 		}
 
@@ -667,13 +676,17 @@ func (p *Provider) fromRFC2136Record(r dnsupdate.Record) (provider.Record, error
 		return provider.Record{}, fmt.Errorf("unsupported record type: %s", r.TypeString())
 	}
 
-	// Normalize hostname: remove trailing dot and zone suffix for internal use
 	hostname := strings.TrimSuffix(r.Name, ".")
+	target := r.RData
+	// TXT payloads are opaque, including any trailing period.
+	if r.Type != dns.TypeTXT {
+		target = strings.TrimSuffix(target, ".")
+	}
 
 	record := provider.Record{
 		Hostname:   hostname,
 		Type:       recordType,
-		Target:     strings.TrimSuffix(r.RData, "."), // Remove trailing dot from targets
+		Target:     target,
 		TTL:        int(r.TTL),
 		ProviderID: fmt.Sprintf("%s:%s:%s", r.Name, r.TypeString(), r.RData),
 	}

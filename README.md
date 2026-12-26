@@ -18,7 +18,7 @@ dnsweaver reads hostnames from seven sources and writes records to twelve DNS pr
 
 [How dnsweaver works](https://workshop.probablyfine.dev/dnsweaver.html)
 
-> **Upgrading to 4.0?** Before upgrading to 4.0.0, run `dnsweaver config check` on 3.7.0 to find affected true/false values in your environment, `.env` files and Compose files. If you use a dnsweaver YAML file, run `dnsweaver --config PATH --validate` with the same file and environment as the service. Check the startup log for any Pi-hole instance using v5 API mode. See the [upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/).
+> **Upgrading to 4.0?** Before upgrading to 4.0.0, run `dnsweaver config check` on 3.7.1 to find affected true/false values in your environment, `.env` files and Compose files. If you use a dnsweaver YAML file, run `dnsweaver --config PATH --validate` with the same file and environment as the service. Then check the startup log. 3.7.1 warns about each DNS provider that needs setup before 4.0, and about any Pi-hole instance using v5 API mode. See the [upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/).
 
 ## Why dnsweaver?
 
@@ -94,7 +94,7 @@ docker pull maxamill/dnsweaver:v3
 docker pull ghcr.io/maxfield-allison/dnsweaver:v3
 ```
 
-**Pinning.** `v3` follows the newest stable 3.x release and stays on 3.x after 4.0 ships. `latest` moves to 4.0 when it is released. For production, pin an exact version tag such as `v3.7.0`, or its digest, and update on purpose. To test a particular release candidate, pull its exact tag. See [Pin the version](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/#pin-the-version).
+**Pinning.** `v3` follows the newest stable 3.x release and stays on 3.x after 4.0 ships. `latest` moves to 4.0 when it is released. For production, pin an exact version tag such as `v3.7.1`, or its digest, and update on purpose. To test a particular release candidate, pull its exact tag. See [Pin the version](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/#pin-the-version).
 
 ### Basic Example
 
@@ -206,13 +206,16 @@ The Proxmox and Incus sources use the same keys under `DNSWEAVER_PROXMOX_TLS_*` 
 Deploy dnsweaver to watch Kubernetes resources for DNS management:
 
 ```bash
-# Using Kustomize (add ?ref=v3.7.0 to the URL to pin the manifests)
+# Using Kustomize (add ?ref=v3.7.1 to the URL to pin the manifests)
 kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
 
 # Using Helm
 helm install dnsweaver deploy/helm/dnsweaver/ \
-  --namespace dnsweaver --create-namespace
+  --namespace dnsweaver --create-namespace \
+  -f my-values.yaml
 ```
+
+The chart has no providers configured by default. Set at least one in `my-values.yaml`; the [Kubernetes deployment guide](https://maxfield-allison.github.io/dnsweaver/deployment/kubernetes/#helm) has a complete example.
 
 dnsweaver automatically detects hostnames from Ingress, IngressRoute (Traefik), HTTPRoute (Gateway API), and Service resources. Use `dnsweaver.dev/*` annotations for per-resource overrides:
 

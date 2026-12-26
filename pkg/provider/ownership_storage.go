@@ -528,20 +528,45 @@ func (p *CompactOwnershipProvider) cleanHistory(ctx context.Context, snapshot *o
 // MigrateOwnership verifies a compact copy before deleting exact legacy markers.
 // Legacy hostname-level markers retain their existing conservative semantics.
 func (p *CompactOwnershipProvider) MigrateOwnership(ctx context.Context) error {
+	_, err := p.PrepareOwnershipMigration(ctx, nil, true)
+	return err
+}
+
+// PrepareOwnershipMigration defers storage changes at names where hold
+// rejects any owner's marker. The check uses the same confirmed snapshot
+// as the migration. With apply false it checks without writing.
+func (p *CompactOwnershipProvider) PrepareOwnershipMigration(ctx context.Context, hold func(string) bool, apply bool) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	snapshot, err := p.snapshot(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
+	heldNames := snapshot.heldMigrationNames(hold)
+	heldCompact := slices.ContainsFunc(snapshot.entries[p.owner], func(entry OwnershipEntry) bool {
+		return heldNames[normalizeOwnershipName(entry.Name)]
+	})
 	if p.legacy {
-		return p.restoreLegacy(ctx, snapshot)
+		if heldCompact {
+			return true, nil
+		}
+		heldLegacy, err := p.hasUnlistedMigrationHold(ctx, snapshot, hold)
+		if err != nil || heldLegacy {
+			return heldLegacy, err
+		}
+		if !apply {
+			return false, nil
+		}
+		return false, p.restoreLegacy(ctx, snapshot)
 	}
 	entries := append([]OwnershipEntry{}, snapshot.entries[p.owner]...)
 	var legacy []Record
 	for _, record := range snapshot.raw {
 		if record.Type != RecordTypeTXT || !IsOwnershipRecord(record.Hostname) || !MatchesOwnership(record.Target, p.owner) {
 			continue
+		}
+		if heldNames[normalizeOwnershipName(record.Hostname)] {
+			return true, nil
 		}
 		entry := OwnershipEntry{normalizeOwnershipName(record.Hostname), record.Target}
 		if !slices.Contains(entries, entry) {
@@ -550,20 +575,88 @@ func (p *CompactOwnershipProvider) MigrateOwnership(ctx context.Context) error {
 		legacy = append(legacy, record)
 	}
 	if len(legacy) == 0 {
+		if !apply {
+			return false, nil
+		}
 		p.cleanHistory(ctx, snapshot)
-		return nil
+		return false, nil
 	}
-	if !slices.Equal(entries, snapshot.entries[p.owner]) {
+	rewrite := !slices.Equal(entries, snapshot.entries[p.owner])
+	if rewrite {
+		if heldCompact {
+			return true, nil
+		}
+		heldLegacy, err := p.hasUnlistedMigrationHold(ctx, snapshot, hold)
+		if err != nil || heldLegacy {
+			return heldLegacy, err
+		}
+	}
+	if !apply {
+		return false, nil
+	}
+	if rewrite {
 		if err := p.publish(ctx, snapshot, entries); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, marker := range legacy {
 		if err := p.Provider.Delete(ctx, marker); err != nil && !errors.Is(err, ErrNotFound) {
-			return fmt.Errorf("removing migrated ownership marker: %w", err)
+			return false, fmt.Errorf("removing migrated ownership marker: %w", err)
 		}
 	}
-	return nil
+	return false, nil
+}
+
+func (s *ownershipSnapshot) heldMigrationNames(hold func(string) bool) map[string]bool {
+	if hold == nil {
+		return nil
+	}
+	names := make(map[string]bool)
+	for _, record := range s.raw {
+		if record.Type == RecordTypeTXT && IsOwnershipRecord(record.Hostname) && hold(record.Target) {
+			names[normalizeOwnershipName(record.Hostname)] = true
+		}
+	}
+	for _, entries := range s.entries {
+		for _, entry := range entries {
+			if hold(entry.Value) {
+				names[normalizeOwnershipName(entry.Name)] = true
+			}
+		}
+	}
+	return names
+}
+
+// A legacy marker may exist before its writer has published the catalog entry.
+// Check local compact names directly before reverse migration or republication.
+// A known legacy marker already supplies the entire TXT set.
+func (p *CompactOwnershipProvider) hasUnlistedMigrationHold(ctx context.Context, snapshot *ownershipSnapshot, hold func(string) bool) (bool, error) {
+	reader, direct := p.Provider.(OwnershipRecordReader)
+	if hold == nil || !direct {
+		return false, nil
+	}
+	known := make(map[string]bool)
+	for _, record := range snapshot.raw {
+		if record.Type == RecordTypeTXT && IsOwnershipRecord(record.Hostname) {
+			known[normalizeOwnershipName(record.Hostname)] = true
+		}
+	}
+	for _, entry := range snapshot.entries[p.owner] {
+		if known[entry.Name] {
+			continue
+		}
+		records, err := reader.ReadOwnershipRecord(ctx, entry.Name)
+		if err != nil {
+			return false, fmt.Errorf("checking ownership markers before storage migration: %w", err)
+		}
+		for _, record := range records {
+			if record.Type == RecordTypeTXT && normalizeOwnershipName(record.Hostname) == entry.Name && hold(record.Target) {
+				return true, nil
+			}
+		}
+		known[entry.Name] = true
+	}
+	return false, nil
 }
 
 func (p *CompactOwnershipProvider) restoreLegacy(ctx context.Context, snapshot *ownershipSnapshot) error {

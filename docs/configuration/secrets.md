@@ -49,6 +49,8 @@ services:
       - DNSWEAVER_CLOUDFLARE_RECORD_TYPE=CNAME
       - DNSWEAVER_CLOUDFLARE_TARGET=proxy.example.com
       - DNSWEAVER_CLOUDFLARE_DOMAINS=*.example.com
+      # Without this, the internal names are published in Cloudflare too
+      - DNSWEAVER_CLOUDFLARE_EXCLUDE_DOMAINS=home.example.com,*.home.example.com
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     secrets:

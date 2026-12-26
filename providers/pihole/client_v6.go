@@ -172,6 +172,10 @@ func (c *V6APIClient) getSID(ctx context.Context) (string, error) {
 // doRequest performs an authenticated request to the Pi-hole v6 API.
 // nolint:unparam // reqBody is kept for API consistency and future use with PATCH requests
 func (c *V6APIClient) doRequest(ctx context.Context, method, path string, reqBody any) ([]byte, error) {
+	return c.request(ctx, method, path, reqBody, false)
+}
+
+func (c *V6APIClient) request(ctx context.Context, method, path string, reqBody any, completeInventory bool) ([]byte, error) {
 	sid, err := c.getSID(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("getting session: %w", err)
@@ -225,44 +229,32 @@ func (c *V6APIClient) doRequest(ctx context.Context, method, path string, reqBod
 		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(respBody))
 	}
 
+	if completeInventory && (resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Range")) != 0) {
+		return nil, fmt.Errorf("expected a complete Pi-hole DNS inventory")
+	}
+
 	return respBody, nil
 }
 
 // List retrieves all DNS records from Pi-hole v6.
 func (c *V6APIClient) List(ctx context.Context) ([]piholeRecord, error) {
-	// Fetch configuration which contains dns.hosts and dns.cnameRecords
-	body, err := c.doRequest(ctx, http.MethodGet, "/api/config/dns", nil)
+	rows, err := c.dnsConfigRows(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetching config: %w", err)
-	}
-
-	// Response structure for dns config subset
-	// Pi-hole v6 returns: { "config": { "dns": { "hosts": [...], "cnameRecords": [...] } } }
-	var result struct {
-		Config struct {
-			DNS struct {
-				Hosts        []string `json:"hosts"`
-				CnameRecords []string `json:"cnameRecords"`
-			} `json:"dns"`
-		} `json:"config"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("parsing config: %w", err)
+		return nil, err
 	}
 
 	var records []piholeRecord
 
 	// Parse A/AAAA records from dns.hosts
 	// Format: "IP HOSTNAME [HOSTNAME ...]"
-	for _, entry := range result.Config.DNS.Hosts {
+	for _, entry := range rows.Hosts {
 		hostRecords := c.parseHostEntry(entry)
 		records = append(records, hostRecords...)
 	}
 
 	// Parse CNAME records from dns.cnameRecords
 	// Format: "<alias>,<target>[,<ttl>]"
-	for _, entry := range result.Config.DNS.CnameRecords {
+	for _, entry := range rows.CnameRecords {
 		if record := c.parseCNAMEEntry(entry); record != nil {
 			records = append(records, *record)
 		}
@@ -272,6 +264,33 @@ func (c *V6APIClient) List(ctx context.Context) ([]piholeRecord, error) {
 		slog.Int("count", len(records)))
 
 	return records, nil
+}
+
+type dnsConfigRows struct {
+	Hosts        []string `json:"hosts"`
+	CnameRecords []string `json:"cnameRecords"`
+}
+
+func (c *V6APIClient) dnsConfigRows(ctx context.Context) (dnsConfigRows, error) {
+	// Fetch configuration which contains dns.hosts and dns.cnameRecords
+	body, err := c.doRequest(ctx, http.MethodGet, "/api/config/dns", nil)
+	if err != nil {
+		return dnsConfigRows{}, fmt.Errorf("fetching config: %w", err)
+	}
+
+	// Response structure for dns config subset
+	// Pi-hole v6 returns: { "config": { "dns": { "hosts": [...], "cnameRecords": [...] } } }
+	var result struct {
+		Config struct {
+			DNS dnsConfigRows `json:"dns"`
+		} `json:"config"`
+	}
+
+	if err := json.Unmarshal(body, &result); err != nil {
+		return dnsConfigRows{}, fmt.Errorf("parsing config: %w", err)
+	}
+
+	return result.Config.DNS, nil
 }
 
 // parseHostEntry parses a dns.hosts entry and returns records.

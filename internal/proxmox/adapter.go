@@ -142,7 +142,10 @@ func NewWorkloadListerAdapter(c *Client, cfg AdapterConfig, logger *slog.Logger)
 
 // ListWorkloads returns Proxmox VMs and LXC containers as platform-agnostic workloads.
 // Applies node, tag, and state filters. Resolves IP addresses via LXC config parsing
-// or the qemu-guest-agent.
+// or the qemu-guest-agent. A guest whose addresses cannot be read this cycle,
+// such as a running VM with an absent agent and an incomplete static fallback,
+// is returned with AddressesUnavailable set, so the reconciler holds that
+// guest's names and continues cleanup for everything else.
 func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.Workload, error) {
 	resources, err := a.client.ListClusterResources(ctx)
 	if err != nil {
@@ -150,7 +153,6 @@ func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.W
 	}
 
 	var result []workload.Workload
-	var incomplete error
 
 	for _, r := range resources {
 		if !a.matchesFilters(r) {
@@ -169,11 +171,25 @@ func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.W
 			StaticOnly:          staticOnly,
 		})
 		if err != nil {
+			var absentAgent *ErrAgentNotRunning
 			var configErr *vmConfigReadError
-			if !errors.As(err, &configErr) || isPermissionDenied(err) || ctx.Err() != nil {
+			// A config denial for a stopped VM remains a hard error. For a running
+			// VM, it means the absent agent's optional fallback is unavailable.
+			fallbackUnavailable := errors.As(err, &absentAgent)
+			configUnavailable := errors.As(err, &configErr) && (!staticOnly || !isPermissionDenied(err))
+			if ctx.Err() != nil || (!fallbackUnavailable && !configUnavailable) {
 				return nil, fmt.Errorf("resolving IP for proxmox resource %s/%d: %w", r.Node, r.VMID, err)
 			}
-			incomplete = errors.Join(incomplete, err)
+			a.logger.Warn("proxmox guest addresses unavailable; keeping its existing records",
+				slog.String(metaKeyNode, r.Node),
+				slog.Int(metaKeyVMID, r.VMID),
+				slog.String("name", r.Name),
+				slog.String(metaKeyStatus, r.Status),
+				slog.String("reason", unavailableReason(err)),
+			)
+			held := toWorkload(r, ResolvedIPs{}, a.cfg.IPVersion)
+			held.AddressesUnavailable = true
+			result = append(result, held)
 			continue
 		}
 
@@ -190,9 +206,6 @@ func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.W
 		result = append(result, w)
 	}
 
-	if incomplete != nil {
-		return result, fmt.Errorf("%w: %w", workload.ErrIncompleteListing, incomplete)
-	}
 	return result, nil
 }
 
@@ -304,4 +317,21 @@ func parseTags(tags string) map[string]string {
 		labels["proxmox.tag/"+tag] = tagLabelValue
 	}
 	return labels
+}
+
+// unavailableReason names why a guest's addresses could not be read without
+// echoing the upstream error text, which can carry part of a response body.
+func unavailableReason(err error) string {
+	var absentAgent *ErrAgentNotRunning
+	var configErr *vmConfigReadError
+	switch {
+	case errors.As(err, &configErr) && isPermissionDenied(err):
+		return "config read denied"
+	case errors.As(err, &configErr):
+		return "config read failed"
+	case errors.As(err, &absentAgent):
+		return "guest agent absent and static config incomplete"
+	default:
+		return "addresses unavailable"
+	}
 }

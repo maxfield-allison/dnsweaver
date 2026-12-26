@@ -13,6 +13,23 @@ import (
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
+func TestAPIRecordRequiresExplicitDisabledStatusAndContent(t *testing.T) {
+	for _, body := range []string{
+		`{"content":"192.0.2.10"}`,
+		`{"content":"192.0.2.10","disabled":null}`,
+		`{"disabled":false}`,
+		`{"content":null,"disabled":false}`,
+		`null`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			var record apiRecord
+			if err := json.Unmarshal([]byte(body), &record); err == nil {
+				t.Error("incomplete record decoded without error")
+			}
+		})
+	}
+}
+
 func TestCanonicalizeAndStrip(t *testing.T) {
 	if got := canonicalize("app.example.com"); got != "app.example.com." {
 		t.Errorf("canonicalize = %q", got)
@@ -38,14 +55,39 @@ func TestTXTQuotingRoundTrip(t *testing.T) {
 		`"quoted"`,
 		// A value containing a backslash.
 		`back\slash`,
+		// The first byte of the UTF-8 character is the final byte of a segment.
+		strings.Repeat("a", 254) + "é\x00",
 	}
 	for _, in := range cases {
 		q := quoteTXT(in)
 		if q[0] != '"' || q[len(q)-1] != '"' {
 			t.Errorf("quoteTXT(%q) not wrapped: %q", in, q)
 		}
-		if got := unquoteTXT(q); got != in {
-			t.Errorf("round-trip failed: in=%q quoted=%q out=%q", in, q, got)
+		if got, err := unquoteTXT(q); err != nil || got != in {
+			t.Errorf("round-trip failed: in=%q quoted=%q out=%q err=%v", in, q, got, err)
+		}
+	}
+}
+
+func TestTXTDecodePowerDNSPresentation(t *testing.T) {
+	cases := []struct {
+		presentation string
+		want         string
+	}{
+		{`bare value`, "bare value"},
+		{`""`, ""},
+		{`"first " "second ""third"`, "first second third"},
+		{`"a\034b" "c\\d" "e\"f"`, `a"bc\de"f`},
+	}
+	for _, tc := range cases {
+		got, err := unquoteTXT(tc.presentation)
+		if err != nil || got != tc.want {
+			t.Errorf("unquoteTXT(%q) = %q, %v, want %q", tc.presentation, got, err, tc.want)
+		}
+	}
+	for _, malformed := range []string{`"unterminated`, `"first" trailing`, `"bad\999"`, `"escaped end\"`} {
+		if _, err := unquoteTXT(malformed); err == nil {
+			t.Errorf("unquoteTXT(%q) accepted malformed presentation", malformed)
 		}
 	}
 }
@@ -292,5 +334,23 @@ func TestClient_PatchRRsets_DeleteOmitsRecords(t *testing.T) {
 	}
 	if strings.Contains(s, `"records"`) {
 		t.Errorf("DELETE body must omit records, got: %s", s)
+	}
+}
+
+func TestGetZoneRejectsPartialResponse(t *testing.T) {
+	for _, status := range []int{http.StatusPartialContent, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if status == http.StatusOK {
+					w.Header().Set("Content-Range", "bytes 0-34/72")
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"name":"example.com.","rrsets":[]}`))
+			}))
+			defer srv.Close()
+			if _, err := NewClient(srv.URL, "fixture", "localhost").GetZone(t.Context(), "example.com"); err == nil {
+				t.Fatal("accepted incomplete inventory")
+			}
+		})
 	}
 }

@@ -92,10 +92,8 @@ func ResolveIPWithInterfacePreferences(ctx context.Context, client *Client, reso
 //
 // A running VM whose guest agent is absent falls back to the static cloud-init
 // ipconfigN address, when its config holds an address for every family the
-// options ask for. Any other guest-agent failure is returned as an error. With
-// no complete static answer, a VM whose guest agent is absent yields empty
-// addresses and a nil error, since that is a common and unremarkable homelab
-// condition.
+// options ask for. An unavailable or incomplete fallback is an error because
+// the VM is still running and its address cannot be determined.
 func ResolveIPs(ctx context.Context, client *Client, resource ClusterResource, logger *slog.Logger, opts ResolveOptions) (ResolvedIPs, error) {
 	switch resource.Type {
 	case resourceTypeLXC:
@@ -283,16 +281,8 @@ func resolveVMFromConfig(cfg *VMConfig, opts ResolveOptions) ResolvedIPs {
 // and only when that address covers every family the options ask for: a partial
 // answer would turn a missing family into a deleted record.
 //
-// Every other agent failure, such as a permission error, a timeout or a server
-// fault, is returned so the caller keeps its last complete snapshot rather than
-// mistaking an unavailable guest for an absent one. When the static address is
-// missing or incomplete, an absent agent yields no address and no error, as it
-// did before the fallback existed. A config read the token is not permitted to
-// make (HTTP 403) is treated the same way, because tokens that predate this
-// fallback may lack the privilege to read it. Any other config read failure, such
-// as a timeout or a 5xx answer, is returned: the VM may hold a static address
-// that the outage hides, and an empty answer would let orphan cleanup delete its
-// record.
+// An empty or unreadable fallback would let orphan cleanup delete records for
+// a running VM. Return the cause so the caller can hold this VM's names.
 func resolveVMAgentFailure(ctx context.Context, client *Client, resource ClusterResource, logger *slog.Logger, opts ResolveOptions, agentErr error) (ResolvedIPs, error) {
 	var notRunning *ErrAgentNotRunning
 	if !errors.As(agentErr, &notRunning) {
@@ -300,37 +290,18 @@ func resolveVMAgentFailure(ctx context.Context, client *Client, resource Cluster
 	}
 
 	static, cfgErr := resolveVMStaticIPs(ctx, client, resource, opts)
-	switch {
-	case cfgErr != nil && !isPermissionDenied(cfgErr):
+	if cfgErr != nil {
 		return ResolvedIPs{}, cfgErr
-	case cfgErr != nil:
-		logger.Debug("static ipconfig fallback unavailable",
-			slog.String("node", resource.Node),
-			slog.Int("vmid", resource.VMID),
-			slog.String("name", resource.Name),
-			slog.String("error", cfgErr.Error()),
-		)
-	case opts.coversWantedFamilies(static):
-		logger.Debug("qemu-guest-agent not running; using the static ipconfig address",
-			slog.String("node", resource.Node),
-			slog.Int("vmid", resource.VMID),
-			slog.String("name", resource.Name),
-		)
-		return static, nil
-	case !static.IsEmpty():
-		logger.Debug("static ipconfig does not cover every wanted address family; not using it",
-			slog.String("node", resource.Node),
-			slog.Int("vmid", resource.VMID),
-			slog.String("name", resource.Name),
-		)
 	}
-
-	logger.Warn("qemu-guest-agent not running; skipping IP resolution",
+	if !opts.coversWantedFamilies(static) {
+		return ResolvedIPs{}, fmt.Errorf("no static ipconfig address covering all requested families: %w", agentErr)
+	}
+	logger.Debug("qemu-guest-agent not running; using the static ipconfig address",
 		slog.String("node", resource.Node),
 		slog.Int("vmid", resource.VMID),
 		slog.String("name", resource.Name),
 	)
-	return ResolvedIPs{}, nil
+	return static, nil
 }
 
 // isPermissionDenied reports whether err is a Proxmox API answer of 403

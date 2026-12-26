@@ -17,6 +17,7 @@ import (
 // - API mode: Uses Pi-hole's Admin API (supports both v5 and v6)
 // - File mode: Uses dnsmasq-style config files (for containerized Pi-hole)
 type Provider struct {
+	stateDir   string
 	name       string
 	url        string // Pi-hole admin URL (API mode, recorded for Identity)
 	configPath string // Pi-hole dnsmasq config path (file mode, recorded for Identity)
@@ -84,6 +85,7 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 	}
 
 	p := &Provider{
+		stateDir:   config.StateDir,
 		name:       name,
 		url:        config.URL,
 		configPath: config.ConfigDir + "/" + config.ConfigFile,

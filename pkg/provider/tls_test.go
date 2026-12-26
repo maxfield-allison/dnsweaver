@@ -2,6 +2,7 @@ package provider
 
 import (
 	"crypto/tls"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +77,13 @@ func TestExtractTLSConfig_SkipVerifySpellings(t *testing.T) {
 		if _, err := extractTLSConfig(map[string]string{"TLS_SKIP_VERIFY": v}, "test"); err == nil {
 			t.Errorf("TLS_SKIP_VERIFY=%q: want an error for an unrecognized value", v)
 		}
+	}
+}
+
+func TestTLSInvalidBooleanDiagnostic(t *testing.T) {
+	const raw = "unexpected-test-input"
+	_, err := extractTLSConfig(map[string]string{"TLS_SKIP_VERIFY": raw}, "demo")
+	if err == nil || strings.Contains(err.Error(), raw) || !strings.Contains(err.Error(), "TLS_SKIP_VERIFY") || !strings.Contains(err.Error(), "demo") {
+		t.Fatal("expected the instance and setting without the invalid TLS value")
 	}
 }

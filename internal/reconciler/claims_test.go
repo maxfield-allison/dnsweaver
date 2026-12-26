@@ -51,7 +51,7 @@ func TestSelectClaimsWithinWorkload_RecordHintSupersedesBareClaim(t *testing.T) 
 		{Name: "app.example.com", Source: "traefik", Metadata: map[string]string{"traefik.entrypoint": "web"}},
 		{Name: "app.example.com", Source: "native", RecordHints: &source.RecordHints{Type: "A", Target: "192.0.2.10"}},
 	}
-	selected := selectClaimsWithinWorkload(hostnames)
+	selected := selectClaimsWithinWorkload(hostnames, nil)
 	if len(selected) != 1 || selected[0].RecordHints == nil || selected[0].RecordHints.Target != "192.0.2.10" {
 		t.Fatalf("selected = %+v, want hinted claim only", selected)
 	}
@@ -65,7 +65,7 @@ func TestSelectClaimsWithinWorkload_PreservesDistinctTargets(t *testing.T) {
 		{Name: "app.example.com", Source: "native", RecordHints: &source.RecordHints{Type: "A", Target: "192.0.2.10"}},
 		{Name: "app.example.com", Source: "native", RecordHints: &source.RecordHints{Type: "A", Target: "192.0.2.11"}},
 	}
-	if selected := selectClaimsWithinWorkload(hostnames); len(selected) != 2 {
+	if selected := selectClaimsWithinWorkload(hostnames, nil); len(selected) != 2 {
 		t.Fatalf("selected = %+v, want two distinct members", selected)
 	}
 }
@@ -76,7 +76,7 @@ func TestSelectClaimsWithinWorkload_BareMetadataReachesEveryDistinctMember(t *te
 		{Name: "app.example.com", Source: "native", RecordHints: &source.RecordHints{Type: "A", Target: "192.0.2.11"}},
 		{Name: "app.example.com", Source: "traefik", Metadata: map[string]string{"traefik.entrypoint": "web"}},
 	}
-	selected := selectClaimsWithinWorkload(hostnames)
+	selected := selectClaimsWithinWorkload(hostnames, nil)
 	if len(selected) != 2 {
 		t.Fatalf("selected = %+v, want two distinct members", selected)
 	}

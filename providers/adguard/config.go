@@ -15,6 +15,9 @@ const DefaultTTL = 300
 
 // Config holds AdGuard Home-specific configuration.
 type Config struct {
+	// StateDir is the persistent directory for one-time upgrade evidence.
+	StateDir string
+
 	// URL is the AdGuard Home web interface URL (e.g., "http://adguard.local:3000").
 	URL string
 
@@ -84,6 +87,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 	prefix := envPrefix(instanceName)
 
 	config := &Config{
+		StateDir: getEnv(prefix + "STATE_DIR"),
 		URL:      getEnv(prefix + "URL"),
 		Username: getEnv(prefix + "USERNAME"),
 		Password: getEnvOrFile(prefix+"PASSWORD", prefix+"PASSWORD_FILE"),
@@ -118,6 +122,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 //   - ttl: Record TTL
 func LoadConfigFromMap(name string, m map[string]string) (*Config, error) {
 	config := &Config{
+		StateDir: getMapValue(m, "state_dir"),
 		URL:      getMapValue(m, "url"),
 		Username: getMapValue(m, "username"),
 		Password: getMapValue(m, "password"),

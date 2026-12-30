@@ -2,10 +2,221 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/maxfield-allison/dnsweaver/internal/matcher"
 )
+
+type atomicOwnedMemberTestDNS struct {
+	*stateTestDNS
+	inserted  bool
+	err       error
+	creates   int
+	deletes   int
+	replaces  int
+	member    Record
+	claim     Record
+	oldMember Record
+	oldClaim  Record
+}
+
+func (d *atomicOwnedMemberTestDNS) CreateOwnedMember(_ context.Context, member, claim Record) (bool, error) {
+	d.creates++
+	d.member, d.claim = member, claim
+	return d.inserted, d.err
+}
+
+func (d *atomicOwnedMemberTestDNS) DeleteOwnedMember(_ context.Context, member, claim Record) error {
+	d.deletes++
+	d.member, d.claim = member, claim
+	return d.err
+}
+
+func (d *atomicOwnedMemberTestDNS) ReplaceOwnedMember(_ context.Context, oldMember, oldClaim, newMember, newClaim Record) error {
+	d.replaces++
+	d.oldMember, d.oldClaim = oldMember, oldClaim
+	d.member, d.claim = newMember, newClaim
+	return d.err
+}
+
+type canonicalizingAtomicTestDNS struct {
+	*atomicOwnedMemberTestDNS
+}
+
+func (*canonicalizingAtomicTestDNS) CanonicalizeOwnedMember(member Record) (Record, error) {
+	member.Target = strings.ToLower(strings.TrimSuffix(member.Target, "."))
+	return member, nil
+}
+
+func TestAtomicProviderInstanceCanonicalizesOnlyRebuiltClaims(t *testing.T) {
+	dns := &canonicalizingAtomicTestDNS{&atomicOwnedMemberTestDNS{stateTestDNS: &stateTestDNS{}, inserted: true}}
+	instance := &ProviderInstance{Provider: dns, InstanceID: "stable", TTL: 300}
+	member := Record{Hostname: "app.example.com", Type: RecordTypeCNAME, Target: "Backend.Example.NET.", TTL: 600}
+	metadata := map[string]string{"note": "keep"}
+	const canonical = "heritage=dnsweaver,instance=stable,note=keep,record-target=YmFja2VuZC5leGFtcGxlLm5ldA,record-type=CNAME,record-version=2"
+
+	if inserted, err := instance.CreateOwnedMember(t.Context(), member, metadata); !inserted || err != nil {
+		t.Fatalf("create = %v, %v", inserted, err)
+	}
+	if dns.member.Target != member.Target || dns.claim.Target != canonical {
+		t.Fatalf("create forwarded member=%+v claim=%+v", dns.member, dns.claim)
+	}
+	if err := instance.DeleteOwnedMember(t.Context(), member, metadata); err != nil {
+		t.Fatal(err)
+	}
+	if dns.member.Target != member.Target || dns.claim.Target != canonical {
+		t.Fatalf("delete forwarded member=%+v claim=%+v", dns.member, dns.claim)
+	}
+	observed := MemberOwnershipRecord(member.Hostname, 120, "stable", member, metadata)
+	if err := instance.DeleteOwnedMemberWithClaim(t.Context(), member, observed); err != nil {
+		t.Fatal(err)
+	}
+	if dns.claim.Target != observed.Target || dns.claim.TTL != observed.TTL {
+		t.Fatalf("exact delete changed observed claim: got %+v want %+v", dns.claim, observed)
+	}
+}
+
+type permissiveAtomicTestDNS struct {
+	*atomicOwnedMemberTestDNS
+}
+
+func (d *permissiveAtomicTestDNS) Capabilities() Capabilities {
+	caps := d.atomicOwnedMemberTestDNS.Capabilities()
+	caps.SupportsNativeUpdate = true
+	return caps
+}
+
+func (*permissiveAtomicTestDNS) CanConfirmInsertionFor(RecordType) bool { return true }
+
+func (*permissiveAtomicTestDNS) InsertionProvenanceFor(RecordType) InsertionProvenance {
+	return ProvenanceConditional
+}
+
+func (d *permissiveAtomicTestDNS) CreateWithOutcome(ctx context.Context, member Record) (bool, error) {
+	err := d.Create(ctx, member)
+	return err == nil, err
+}
+
+func (d *permissiveAtomicTestDNS) Update(_ context.Context, _, _ Record) error {
+	d.writes++
+	return nil
+}
+
+func TestAtomicProviderInstanceRejectsSeparateWrites(t *testing.T) {
+	ctx := t.Context()
+	member := stateTestMember(1)
+	memberClaim := MemberOwnershipRecord(member.Hostname, 300, "stable", member, nil)
+	legacyClaim := OwnershipRecord(member.Hostname, 300, "stable", nil)
+	for _, tc := range []struct {
+		name string
+		run  func(*ProviderInstance) error
+	}{
+		{"CreateMember", func(inst *ProviderInstance) error { _, err := inst.CreateMember(ctx, member, false); return err }},
+		{"CreateMember confirmed", func(inst *ProviderInstance) error { _, err := inst.CreateMember(ctx, member, true); return err }},
+		{"CreateRecord", func(inst *ProviderInstance) error { return inst.CreateRecord(ctx, member.Hostname) }},
+		{"CreateRecordWithValues", func(inst *ProviderInstance) error {
+			return inst.CreateRecordWithValues(ctx, member.Hostname, member.Type, member.Target, member.TTL, nil, nil, nil)
+		}},
+		{"UpdateRecord", func(inst *ProviderInstance) error { return inst.UpdateRecord(ctx, member, member) }},
+		{"DeleteMember", func(inst *ProviderInstance) error { return inst.DeleteMember(ctx, member) }},
+		{"DeleteRecord", func(inst *ProviderInstance) error { return inst.DeleteRecord(ctx, member.Hostname) }},
+		{"DeleteRecordByTarget", func(inst *ProviderInstance) error {
+			return inst.DeleteRecordByTarget(ctx, member.Hostname, member.Type, member.Target)
+		}},
+		{"DeleteSRVRecord", func(inst *ProviderInstance) error {
+			return inst.DeleteSRVRecord(ctx, member.Hostname, member.Target, &SRVData{Port: 443})
+		}},
+		{"CreateOwnershipRecord", func(inst *ProviderInstance) error { return inst.CreateOwnershipRecord(ctx, member.Hostname, nil) }},
+		{"CreateMemberOwnershipRecord", func(inst *ProviderInstance) error {
+			return inst.CreateMemberOwnershipRecord(ctx, member, nil)
+		}},
+		{"DeleteOwnershipRecord", func(inst *ProviderInstance) error { return inst.DeleteOwnershipRecord(ctx, member.Hostname) }},
+		{"DeleteMemberOwnershipRecord", func(inst *ProviderInstance) error {
+			return inst.DeleteMemberOwnershipRecord(ctx, member, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &stateTestDNS{records: []Record{member, memberClaim, legacyClaim}}
+			backend := &permissiveAtomicTestDNS{&atomicOwnedMemberTestDNS{stateTestDNS: raw}}
+			instance := &ProviderInstance{Provider: backend, InstanceID: "stable", TTL: 300, RecordType: member.Type, Target: member.Target}
+			if err := tc.run(instance); !errors.Is(err, ErrAtomicOwnershipRequired) {
+				t.Fatalf("got %v, want ErrAtomicOwnershipRequired", err)
+			}
+			if raw.writes != 0 || backend.creates != 0 || backend.deletes != 0 || backend.replaces != 0 {
+				t.Fatal("standalone operation reached the backend")
+			}
+		})
+	}
+}
+
+func TestCreateOwnedMemberReportsConfirmedOutcome(t *testing.T) {
+	tests := []struct {
+		name        string
+		inserted    bool
+		backendErr  error
+		wantReceipt bool
+	}{
+		{name: "inserted both", inserted: true, wantReceipt: true},
+		{name: "confirmed existing pair"},
+		{name: "backend conflict suppresses insertion receipt", inserted: true, backendErr: ErrConflict},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dns := &atomicOwnedMemberTestDNS{stateTestDNS: &stateTestDNS{}, inserted: tt.inserted, err: tt.backendErr}
+			instance := &ProviderInstance{Provider: dns, InstanceID: "stable", TTL: 300}
+			member := Record{Hostname: "app.example.com", Type: RecordTypeA, Target: "192.0.2.2", TTL: 600}
+
+			inserted, err := instance.CreateOwnedMember(context.Background(), member, map[string]string{"note": "keep"})
+
+			if inserted != tt.wantReceipt || !errors.Is(err, tt.backendErr) {
+				t.Fatalf("CreateOwnedMember() = (%v, %v), want (%v, %v)", inserted, err, tt.wantReceipt, tt.backendErr)
+			}
+			if dns.creates != 1 || dns.writes != 0 || !SameRecordMember(dns.member, member) ||
+				dns.member.Hostname != member.Hostname || dns.member.TTL != member.TTL {
+				t.Fatalf("atomic calls = %d, separate writes = %d, member = %+v", dns.creates, dns.writes, dns.member)
+			}
+			const value = "heritage=dnsweaver,instance=stable,note=keep,record-target=MTkyLjAuMi4y,record-type=A,record-version=2"
+			if dns.claim.Hostname != "_dnsweaver.app.example.com" || dns.claim.Type != RecordTypeTXT || dns.claim.Target != value || dns.claim.TTL != 300 {
+				t.Errorf("claim = %+v", dns.claim)
+			}
+		})
+	}
+}
+
+func TestOwnedMemberRequiresBackendSupportAndInstanceID(t *testing.T) {
+	tests := []struct {
+		name       string
+		hasBackend bool
+		instanceID string
+		wantErr    error
+	}{
+		{name: "empty instance ID", hasBackend: true, wantErr: ErrOwnershipState},
+		{name: "backend lacks interface", instanceID: "stable", wantErr: ErrAtomicOwnershipUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dns := &atomicOwnedMemberTestDNS{stateTestDNS: &stateTestDNS{}, inserted: true}
+			instance := &ProviderInstance{Provider: dns.stateTestDNS, InstanceID: tt.instanceID}
+			if tt.hasBackend {
+				instance.Provider = dns
+			}
+			ctx := context.Background()
+			member := stateTestMember(1)
+
+			if inserted, err := instance.CreateOwnedMember(ctx, member, nil); inserted || !errors.Is(err, tt.wantErr) {
+				t.Errorf("CreateOwnedMember() = (%v, %v), want (false, %v)", inserted, err, tt.wantErr)
+			}
+			if err := instance.DeleteOwnedMember(ctx, member, nil); !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeleteOwnedMember() = %v, want %v", err, tt.wantErr)
+			}
+			if dns.creates != 0 || dns.deletes != 0 || dns.writes != 0 {
+				t.Errorf("held requests reached backend: creates=%d deletes=%d separate writes=%d", dns.creates, dns.deletes, dns.writes)
+			}
+		})
+	}
+}
 
 func TestIsIPAddress(t *testing.T) {
 	tests := []struct {

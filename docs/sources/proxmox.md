@@ -17,15 +17,15 @@ By default, the Proxmox source discovers running VMs and LXC containers. In `gue
 flowchart LR
     A["PVE API<br/>/cluster/resources"] -->|"Poll interval"| B["List VMs / LXC"]
     B -->|"Filter: node / tag / state"| C["Resolve IP"]
-    C -->|"QEMU guest agent (VM)<br/>or net0 config (LXC)"| D["Hostname + IP"]
+    C -->|"QEMU guest agent (VM)<br/>or netN config / live interfaces (LXC)"| D["Hostname + IP"]
     D --> E["Proxmox Source"]
-    E -->|"A record"| F["Reconciler → DNS"]
+    E -->|"A / AAAA record"| F["Reconciler → DNS"]
 ```
 
 1. **Lister** polls `/cluster/resources` and applies node, tag, and state filters
-2. **IP resolver** calls the QEMU guest agent for VMs, or parses `net0` config for LXC containers
+2. **IP resolver** calls the QEMU guest agent for VMs, or reads `netN` config and live interfaces for LXC containers
 3. **Source** maps the VM name + configured domain suffix to a fully-qualified hostname
-4. **Reconciler** creates or updates A records via the matching DNS provider
+4. **Reconciler** creates or updates records via the matching DNS provider
 
 ## Configuration
 
@@ -33,7 +33,7 @@ flowchart LR
 
 | Variable | Required | Default | Description |
 | :------- | :------- | :------ | :---------- |
-| `DNSWEAVER_PROXMOX_URL` | **Yes** | — | PVE API base URL, e.g. `https://pve-00:8006` |
+| `DNSWEAVER_PROXMOX_URL` | **Yes** | — | PVE API base URL, e.g. `https://pve.example.com:8006` |
 | `DNSWEAVER_PROXMOX_TOKEN_ID` | **Yes** | — | API token ID, e.g. `dnsweaver@pve!dnsweaver` |
 | `DNSWEAVER_PROXMOX_TOKEN_SECRET` | **Yes** | — | API token secret (UUID). Supports `_FILE` suffix. |
 | `DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE` | Alt | — | Path to a file containing the token secret (Docker secrets) |
@@ -48,11 +48,11 @@ flowchart LR
 | `DNSWEAVER_PROXMOX_TAG_FILTER` | No | _(all tags)_ | Only include resources with this tag (prefix match) |
 | `DNSWEAVER_PROXMOX_HOSTNAME_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<hostname>` used to override the discovered hostname. The first matching tag wins if multiple tags share the prefix. |
 | `DNSWEAVER_PROXMOX_INTERFACE_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<interface>` that selects a specific guest interface for IP resolution. A matching tag overrides the allow-list and can target an interface even if it is not otherwise allowed. |
-| `DNSWEAVER_PROXMOX_ALLOWED_INTERFACES` | No | — | Comma-separated allow-list of guest interface prefixes to consider when resolving IPs (for example `eth,ens`). Prefix matching is used, so `eth` matches `eth0` and `eth1`. If no allow-listed or tagged interface yields a usable IPv4 address, dnsweaver falls back to the first non-loopback IPv4 address instead of skipping the VM. |
-| `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | PVE resource status filter (`running`, `stopped`, etc.), or `all` to include every guest whatever its status. See [By State](#by-state). |
+| `DNSWEAVER_PROXMOX_ALLOWED_INTERFACES` | No | — | Comma-separated allow-list of guest interface prefixes to consider when resolving IPs (for example `eth,ens`). Prefix matching is used, so `eth` matches `eth0` and `eth1`. If no allow-listed or tagged interface yields a usable address for a requested family, dnsweaver falls back to the first usable address of that family on any interface instead of skipping the VM. |
+| `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | PVE resource status filter (`running`, `stopped`, etc.), or `all` to accept any known status. See [By State](#by-state). |
 | `DNSWEAVER_PROXMOX_IP_VERSION` | No | `ipv4` | Address families to resolve. `ipv4` emits A records, `ipv6` emits AAAA records, `dual` emits both for guests that have both. |
 | `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` | No | — | Domain suffix appended to VM names, e.g. `home.example.com` |
-| `DNSWEAVER_PROXMOX_TARGET_MODE` | No | `guest-ip` | Target resolution mode. `guest-ip` (default) emits an A record per VM IP. `instance` defers record type and target to the matching provider instance — useful for pointing all VMs at a reverse proxy via CNAME. |
+| `DNSWEAVER_PROXMOX_TARGET_MODE` | No | `guest-ip` | Target resolution mode. `guest-ip` (default) emits an A or AAAA record per VM IP. `instance` defers record type and target to the matching provider instance — useful for pointing all VMs at a reverse proxy via CNAME. |
 
 ### Source Registration
 
@@ -69,7 +69,7 @@ DNSWEAVER_SOURCES=proxmox
 
 ## Hostname Resolution
 
-The source determines the DNS hostname for each workload using this logic:
+The source determines the DNS hostname for each workload using this logic. A hostname tag override (see below) takes precedence over these three rules; an override without a dot gets the domain suffix.
 
 1. **VM name contains a dot** — used directly as an FQDN (e.g., `webserver.home.example.com`)
 2. **Domain suffix configured** — appended to the VM name (e.g., `webserver` + `home.example.com` → `webserver.home.example.com`)
@@ -85,8 +85,9 @@ matching `<prefix>+<hostname>` tag it finds and ignores any later matches.
     your PVE tag style allows those characters.
 
 !!! warning "Domain suffix is strongly recommended"
-    Without a domain suffix, only VMs whose names already contain a dot will
-    produce DNS records. Set `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` to ensure all
+    Without a domain suffix, a guest name produces a DNS record only if it
+    already contains a dot. A hostname from a tag is then used as written,
+    with or without a dot. Set `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` to ensure all
     workloads are registered.
 
 ## IP Address Resolution
@@ -178,7 +179,7 @@ same applies to `ip6=auto` under SLAAC.
     PVE resolves the container PID before reading its namespace, so a stopped
     container returns an empty result. On PVE releases that predate the endpoint,
     the lookup fails and dnsweaver falls back to config-derived addresses only,
-    logging at debug level rather than failing the resource.
+    logging at debug level rather than failing the resource. Only that "not implemented" answer (HTTP 501) falls back; any other error from the live lookup fails the whole listing.
 
 ## Dual-Stack (IPv6)
 
@@ -205,7 +206,7 @@ interfaces endpoint passes through the kernel's `inet`/`inet6`.
 
 !!! note "Which addresses are eligible"
     Loopback, link-local (`fe80::/10`), unspecified, multicast, documentation
-    (`2001:db8::/32`), and discard-prefix addresses are skipped. IPv6 unique
+    (`2001:db8::/32`), and discard-prefix addresses are skipped, as are the IPv4 documentation, benchmarking and reserved ranges (for example `192.0.2.0/24`). IPv6 unique
     local addresses (`fc00::/7`) are kept, for the same reason RFC 1918 space is
     kept on the IPv4 side: they are what homelab guests actually use.
 
@@ -213,7 +214,7 @@ When interface selection is configured, dnsweaver resolves VM IPs in this order:
 
 1. A matching interface tag from `DNSWEAVER_PROXMOX_INTERFACE_TAG_PREFIX` (if present)
 2. The first interface whose name matches one of the prefixes in `DNSWEAVER_PROXMOX_ALLOWED_INTERFACES` (if configured)
-3. The first non-loopback IPv4 address found on any interface, as a fallback
+3. The first usable address of each requested family on any interface, as a fallback
 
 This keeps the behavior predictable for multi-interface VMs while still avoiding host-only adapters by default when you configure an allow-list.
 
@@ -223,7 +224,7 @@ This keeps the behavior predictable for multi-interface VMs while still avoiding
 
 | Mode | Record Type | Target | Use Case |
 | :--- | :---------- | :----- | :------- |
-| `guest-ip` *(default)* | `A` | VM's resolved IP | Direct DNS resolution to each VM/LXC |
+| `guest-ip` *(default)* | `A` or `AAAA` | VM's resolved IP | Direct DNS resolution to each VM/LXC |
 | `instance` | _from instance_ | _from instance_ | Point all Proxmox-discovered hostnames at a reverse proxy |
 
 In `instance` mode, the source emits the hostname only (no record-type or target hints).
@@ -239,8 +240,9 @@ every Proxmox workload that matches its `DOMAINS` filter.
 ### Example: CNAME everything to a reverse proxy
 
 ```bash
+DNSWEAVER_PLATFORM=none
 DNSWEAVER_SOURCES=proxmox
-DNSWEAVER_PROXMOX_URL=https://pve-00.home.example.com:8006
+DNSWEAVER_PROXMOX_URL=https://pve.home.example.com:8006
 DNSWEAVER_PROXMOX_TOKEN_ID=dnsweaver@pve!dnsweaver
 DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE=/run/secrets/pve_token
 DNSWEAVER_PROXMOX_DOMAIN_SUFFIX=home.example.com
@@ -248,6 +250,7 @@ DNSWEAVER_PROXMOX_TARGET_MODE=instance         # opt in
 
 DNSWEAVER_INSTANCES=npmplus
 DNSWEAVER_NPMPLUS_TYPE=technitium
+DNSWEAVER_NPMPLUS_ZONE=home.example.com
 DNSWEAVER_NPMPLUS_RECORD_TYPE=CNAME
 DNSWEAVER_NPMPLUS_TARGET=npmplus.home.example.com   # all VMs point here
 DNSWEAVER_NPMPLUS_DOMAINS=*.home.example.com
@@ -307,13 +310,11 @@ For example, a VM tagged `web` will have the label `proxmox.tag/web=true`.
 
 It also exposes the PVE **resource pool** as `proxmox.pool/<pool>=true`, and as the
 `pool` workload metadata key. A VM in the `tenant-alice` pool gets
-`proxmox.pool/tenant-alice=true`. Pools are the closest thing PVE has to a tenant
-boundary, so this is the useful axis for routing records when several groups of
-guests share a cluster. Guests that belong to no pool get neither the label nor the
-metadata key.
+`proxmox.pool/tenant-alice=true`. Guests without a pool have neither the label
+nor the metadata key.
 
-These labels are available for filtering and can be used to route records to specific
-DNS providers via provider label selectors (if supported by your provider configuration).
+No setting filters or routes on these labels. Use `DNSWEAVER_PROXMOX_TAG_FILTER` to
+filter guests by tag.
 
 ## Example: Docker Compose
 
@@ -322,23 +323,41 @@ services:
   dnsweaver:
     image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
+      DNSWEAVER_PLATFORM: none
       DNSWEAVER_SOURCES: proxmox
-      DNSWEAVER_PROXMOX_URL: https://pve-00.home.example.com:8006
+      DNSWEAVER_PROXMOX_TARGET_MODE: instance
+      DNSWEAVER_PROXMOX_URL: https://pve.home.example.com:8006
       DNSWEAVER_PROXMOX_TOKEN_ID: dnsweaver@pve!dnsweaver
       DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE: /run/secrets/pve_token
       # Trust the internal CA that issued the PVE certificate.
       DNSWEAVER_PROXMOX_TLS_CA_FILE: /run/secrets/internal_ca
       DNSWEAVER_PROXMOX_DOMAIN_SUFFIX: home.example.com
       DNSWEAVER_PROXMOX_TAG_FILTER: dnsweaver
+      DNSWEAVER_INSTANCES: npmplus
+      DNSWEAVER_NPMPLUS_TYPE: technitium
+      DNSWEAVER_NPMPLUS_ZONE: home.example.com
+      DNSWEAVER_NPMPLUS_URL: https://technitium.home.example.com
+      DNSWEAVER_NPMPLUS_TOKEN_FILE: /run/secrets/technitium_token
+      DNSWEAVER_NPMPLUS_DOMAINS: "*.home.example.com"
+      DNSWEAVER_NPMPLUS_RECORD_TYPE: CNAME
+      DNSWEAVER_NPMPLUS_TARGET: npmplus.home.example.com
     secrets:
       - pve_token
+      - internal_ca
+      - technitium_token
 
 secrets:
+  technitium_token:
+    file: ./secrets/technitium_token.txt
+  internal_ca:
+    file: ./secrets/internal_ca.pem
   pve_token:
     file: ./secrets/pve_token.txt
 ```
 
 ## Example: Kubernetes Secret
+
+Add the following Secret and pod template settings to an existing dnsweaver Deployment with a configured DNS provider. These settings are for a dedicated Proxmox deployment without Docker or Kubernetes discovery.
 
 ```yaml
 apiVersion: v1
@@ -349,6 +368,10 @@ metadata:
 type: Opaque
 stringData:
   token-secret: "<your-token-secret>"
+  internal_ca.pem: |
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -361,10 +384,12 @@ spec:
       containers:
         - name: dnsweaver
           env:
+            - name: DNSWEAVER_PLATFORM
+              value: none
             - name: DNSWEAVER_SOURCES
               value: proxmox
             - name: DNSWEAVER_PROXMOX_URL
-              value: https://pve-00.home.example.com:8006
+              value: https://pve.home.example.com:8006
             - name: DNSWEAVER_PROXMOX_TOKEN_ID
               value: dnsweaver@pve!dnsweaver
             - name: DNSWEAVER_PROXMOX_TOKEN_SECRET
@@ -376,6 +401,17 @@ spec:
               value: /etc/dnsweaver/tls/internal_ca.pem
             - name: DNSWEAVER_PROXMOX_DOMAIN_SUFFIX
               value: home.example.com
+          volumeMounts:
+            - name: proxmox-ca
+              mountPath: /etc/dnsweaver/tls
+              readOnly: true
+      volumes:
+        - name: proxmox-ca
+          secret:
+            secretName: dnsweaver-proxmox
+            items:
+              - key: internal_ca.pem
+                path: internal_ca.pem
 ```
 
 ## Filtering Workloads
@@ -385,7 +421,7 @@ spec:
 Only include resources from a specific PVE node:
 
 ```bash
-DNSWEAVER_PROXMOX_NODE_FILTER=pve-00
+DNSWEAVER_PROXMOX_NODE_FILTER=node1
 ```
 
 ### By Tag
@@ -400,7 +436,7 @@ DNSWEAVER_PROXMOX_TAG_FILTER=dnsweaver
 Tag resources in PVE under `Options → Tags` in the web UI, or via the API:
 
 ```bash
-pvesh set /nodes/pve-00/qemu/100/config --tags dnsweaver
+pvesh set /nodes/node1/qemu/100/config --tags dnsweaver
 ```
 
 ### By State
@@ -421,6 +457,18 @@ DNSWEAVER_PROXMOX_STATE_FILTER=all
 Only environment variables configure the Proxmox source; there is no YAML file setting.
 
 ## Troubleshooting
+
+### Guest inventory is incomplete
+
+If an in-scope guest has an `unknown` or blank runtime status, or a guest row
+has no node, dnsweaver skips that reconciliation cycle. Existing records stay
+in DNS, and all configured sources in the same dnsweaver instance pause DNS
+creates, updates, and cleanup for that cycle.
+
+Check the guest ID and node reported in the log, then check the guest's status
+in Proxmox. `DNSWEAVER_PROXMOX_NODE_FILTER` excludes guests on other nodes when
+their node is known. The state and tag filters apply after dnsweaver checks
+inventory completeness.
 
 ### VM has no resolved IP
 
@@ -481,6 +529,6 @@ still works but emits a deprecation warning and will be removed in a future majo
 4. Confirm `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` is set if VM names are not already FQDNs
 5. Enable debug logging: `DNSWEAVER_LOG_LEVEL=debug`
 
-### Only LXC records appear, no VMs
+### No records, and the listing fails with 403
 
-If the guest-agent request returns 403, check the token's role. Reading VM addresses requires `VM.GuestAgent.Audit` on PVE 9 or `VM.Monitor` on PVE 8. See [PVE API Token](#pve-api-token) for the role and verification command.
+If the guest-agent request returns 403, the whole Proxmox listing fails and dnsweaver skips that reconciliation for every platform. Check the token's role. Reading VM addresses requires `VM.GuestAgent.Audit` on PVE 9 or `VM.Monitor` on PVE 8. See [PVE API Token](#pve-api-token) for the role and verification command.

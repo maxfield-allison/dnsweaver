@@ -76,6 +76,13 @@ var (
 			Help:      "Number of distinct provider-routed DNS record members in the last reconciliation.",
 		},
 	)
+
+	// RecordsUnowned counts desired members with no local ownership proof.
+	RecordsUnowned = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "records_unowned",
+		Help:      "Existing desired DNS record members without local ownership in the last reconciliation that could count them for this provider.",
+	}, []string{labelProvider})
 )
 
 // Ownership storage metrics.

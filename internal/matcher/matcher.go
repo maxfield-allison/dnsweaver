@@ -92,6 +92,13 @@ func NewDomainMatcher(cfg DomainMatcherConfig) (*DomainMatcher, error) {
 //  2. If any include pattern matches, return true
 //  3. Otherwise return false
 func (m *DomainMatcher) Matches(hostname string) bool {
+	included, _ := m.MatchDomain(hostname)
+	return included
+}
+
+// MatchDomain distinguishes an explicit exclusion from a missing include.
+// Exclusions always take priority.
+func (m *DomainMatcher) MatchDomain(hostname string) (included, excluded bool) {
 	// Normalize hostname to lowercase for matching
 	hostname = strings.ToLower(hostname)
 
@@ -101,18 +108,18 @@ func (m *DomainMatcher) Matches(hostname string) bool {
 	// Check excludes first
 	for _, ex := range m.excludes {
 		if ex.regex.MatchString(hostname) {
-			return false
+			return false, true
 		}
 	}
 
 	// Check includes
 	for _, inc := range m.includes {
 		if inc.regex.MatchString(hostname) {
-			return true
+			return true, false
 		}
 	}
 
-	return false
+	return false, false
 }
 
 // compile converts a pattern to a compiled regex.

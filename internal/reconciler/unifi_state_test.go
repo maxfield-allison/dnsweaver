@@ -396,7 +396,14 @@ func newUniFiStateFixture(t *testing.T, server *httptest.Server, lister *testMoc
 	logger := quietLogger()
 	providers := provider.NewRegistry(logger)
 	providers.SetInstanceID("test-instance")
-	providers.RegisterFactory("unifi", unifi.Factory())
+	initUniFi := unifi.Factory()
+	providers.RegisterFactory("unifi", func(cfg provider.FactoryConfig) (provider.Provider, error) {
+		backend, err := initUniFi(cfg)
+		if err != nil {
+			return nil, err
+		}
+		return confirmedUniFiFixture{backend.(*unifi.Provider)}, nil
+	})
 	if err := providers.CreateInstance(provider.ProviderInstanceConfig{
 		Name:       "unifi",
 		TypeName:   "unifi",
@@ -421,6 +428,26 @@ func newUniFiStateFixture(t *testing.T, server *httptest.Server, lister *testMoc
 	cfg := DefaultConfig()
 	cfg.InstanceID = "test-instance"
 	return New([]workload.Lister{lister}, sources, providers, WithConfig(cfg), WithLogger(logger))
+}
+
+// The serialized fake console reports successful policy creation as insertion.
+// This lets reconciliation tests exercise the resulting managed state.
+type confirmedUniFiFixture struct{ *unifi.Provider }
+
+func (p confirmedUniFiFixture) CanConfirmInsertionFor(typ provider.RecordType) bool {
+	return p.Capabilities().SupportsRecordType(typ)
+}
+
+func (p confirmedUniFiFixture) InsertionProvenanceFor(typ provider.RecordType) provider.InsertionProvenance {
+	if p.CanConfirmInsertionFor(typ) {
+		return provider.ProvenanceConditional
+	}
+	return provider.ProvenanceNone
+}
+
+func (p confirmedUniFiFixture) CreateWithOutcome(ctx context.Context, member provider.Record) (bool, error) {
+	err := p.Create(ctx, member)
+	return err == nil, err
 }
 
 // unifiRecordLabels declares one explicit record on unifiTestHost.

@@ -81,6 +81,15 @@ func TestProvider_List(t *testing.T) {
 			wantCount: 1,
 		},
 		{
+			name: "zone in another case",
+			zone: "Home.local",
+			entries: []rewriteEntry{
+				{Domain: "server.home.local", Answer: "192.168.1.100", Enabled: &enabled},
+				{Domain: "other.example.com", Answer: "10.0.0.1", Enabled: &enabled},
+			},
+			wantCount: 1,
+		},
+		{
 			name: "skip disabled entries",
 			zone: "",
 			entries: []rewriteEntry{
@@ -114,6 +123,8 @@ func TestProvider_List(t *testing.T) {
 				Password: "secret",
 				Zone:     tt.zone,
 				TTL:      300,
+
+				FilterDir: t.TempDir(),
 			}
 
 			p, err := New("test", cfg, WithProviderHTTPClient(server.Client()))
@@ -151,6 +162,8 @@ func TestProvider_List_RecordTypes(t *testing.T) {
 		Username: "admin",
 		Password: "secret",
 		TTL:      300,
+
+		FilterDir: t.TempDir(),
 	}
 
 	p, err := New("test", cfg, WithProviderHTTPClient(server.Client()))
@@ -184,203 +197,6 @@ func TestProvider_List_RecordTypes(t *testing.T) {
 	}
 	if !hasRecord("cname.local", provider.RecordTypeCNAME, "target.example.com") {
 		t.Error("missing CNAME record: cname.local -> target.example.com")
-	}
-}
-
-func TestProvider_Create(t *testing.T) {
-	tests := []struct {
-		name       string
-		record     provider.Record
-		statusCode int
-		wantErr    bool
-		wantSkip   bool // expect silent skip (no API call)
-	}{
-		{
-			name: "A record",
-			record: provider.Record{
-				Hostname: "new.local",
-				Type:     provider.RecordTypeA,
-				Target:   "10.0.0.1",
-			},
-			statusCode: http.StatusOK,
-			wantErr:    false,
-		},
-		{
-			name: "AAAA record",
-			record: provider.Record{
-				Hostname: "new.local",
-				Type:     provider.RecordTypeAAAA,
-				Target:   "2001:db8::1",
-			},
-			statusCode: http.StatusOK,
-			wantErr:    false,
-		},
-		{
-			name: "CNAME record",
-			record: provider.Record{
-				Hostname: "alias.local",
-				Type:     provider.RecordTypeCNAME,
-				Target:   "target.local",
-			},
-			statusCode: http.StatusOK,
-			wantErr:    false,
-		},
-		{
-			name: "TXT record silently skipped",
-			record: provider.Record{
-				Hostname: "txt.local",
-				Type:     provider.RecordTypeTXT,
-				Target:   "some-text",
-			},
-			wantErr:  false,
-			wantSkip: true,
-		},
-		{
-			name: "unsupported SRV record",
-			record: provider.Record{
-				Hostname: "srv.local",
-				Type:     provider.RecordTypeSRV,
-				Target:   "target.local",
-			},
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			called := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				called = true
-				w.WriteHeader(tt.statusCode)
-			}))
-			defer server.Close()
-
-			cfg := &Config{
-				URL:      server.URL,
-				Username: "admin",
-				Password: "secret",
-				TTL:      300,
-			}
-
-			p, err := New("test", cfg, WithProviderHTTPClient(server.Client()))
-			if err != nil {
-				t.Fatalf("New() error: %v", err)
-			}
-
-			err = p.Create(context.Background(), tt.record)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Create() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if tt.wantSkip && called {
-				t.Error("Create() made API call for unsupported record type (expected skip)")
-			}
-		})
-	}
-}
-
-func TestProvider_Delete(t *testing.T) {
-	tests := []struct {
-		name     string
-		record   provider.Record
-		wantErr  bool
-		wantSkip bool
-	}{
-		{
-			name: "A record",
-			record: provider.Record{
-				Hostname: "old.local",
-				Type:     provider.RecordTypeA,
-				Target:   "10.0.0.1",
-			},
-			wantErr: false,
-		},
-		{
-			name: "TXT record silently skipped",
-			record: provider.Record{
-				Hostname: "txt.local",
-				Type:     provider.RecordTypeTXT,
-				Target:   "some-text",
-			},
-			wantErr:  false,
-			wantSkip: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			called := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				called = true
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
-
-			cfg := &Config{
-				URL:      server.URL,
-				Username: "admin",
-				Password: "secret",
-				TTL:      300,
-			}
-
-			p, err := New("test", cfg, WithProviderHTTPClient(server.Client()))
-			if err != nil {
-				t.Fatalf("New() error: %v", err)
-			}
-
-			err = p.Delete(context.Background(), tt.record)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Delete() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if tt.wantSkip && called {
-				t.Error("Delete() made API call for unsupported record type (expected skip)")
-			}
-		})
-	}
-}
-
-func TestProvider_Update(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/control/rewrite/update" {
-			t.Errorf("unexpected path: %s", r.URL.Path)
-		}
-		if r.Method != http.MethodPut {
-			t.Errorf("unexpected method: %s", r.Method)
-		}
-
-		var received rewriteUpdate
-		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
-			t.Errorf("decode error: %v", err)
-		}
-
-		if received.Target.Domain != "server.local" || received.Target.Answer != "10.0.0.1" {
-			t.Errorf("wrong target: %+v", received.Target)
-		}
-		if received.Update.Domain != "server.local" || received.Update.Answer != "10.0.0.2" {
-			t.Errorf("wrong update: %+v", received.Update)
-		}
-
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	cfg := &Config{
-		URL:      server.URL,
-		Username: "admin",
-		Password: "secret",
-		TTL:      300,
-	}
-
-	p, err := New("test", cfg, WithProviderHTTPClient(server.Client()))
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-
-	existing := provider.Record{Hostname: "server.local", Type: provider.RecordTypeA, Target: "10.0.0.1"}
-	desired := provider.Record{Hostname: "server.local", Type: provider.RecordTypeA, Target: "10.0.0.2"}
-
-	err = p.Update(context.Background(), existing, desired)
-	if err != nil {
-		t.Errorf("Update() error = %v", err)
 	}
 }
 

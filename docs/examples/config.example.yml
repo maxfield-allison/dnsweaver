@@ -35,7 +35,8 @@
 #    Example: provider "my-dns" → DNSWEAVER_MY_DNS_TOKEN
 #
 # Secret fields supporting _FILE suffix:
-#   TOKEN, API_KEY, AUTH_TOKEN, PASSWORD
+#   TOKEN, API_KEY, API_SECRET, AUTH_TOKEN, PASSWORD, SSH_PASSWORD, TSIG_SECRET,
+#   DNSUPDATE_TSIG_SECRET, APPLICATION_KEY, APPLICATION_SECRET, CONSUMER_KEY
 #
 # Non-secret fields (env var override only, no _FILE):
 #   URL, ZONE, ZONE_ID, API_EMAIL, TARGET, TTL, MODE, ADOPT_EXISTING,
@@ -69,7 +70,8 @@ server:
   allow_network: false # Required for non-loopback; also restrict access at the network layer
 
 # Hostname sources
-# Order matters: first source with matching hostname wins
+# When sources claim the same hostname, a claim with record options beats a
+# bare one; among bare claims the first is kept.
 sources:
   # Traefik source with optional file-based discovery
   - name: traefik
@@ -78,13 +80,13 @@ sources:
         - /config/traefik/dynamic
       pattern: "*.yml"
       poll_interval: 60s
-      watch_method: auto  # auto, inotify, or poll
+      watch_method: auto  # accepted but unused; files are always polled
 
   # Native dnsweaver labels (no additional config needed)
   - name: dnsweaver
 
 # DNS providers
-# Every provider whose domains match a hostname gets its record
+# Every provider whose domains match a hostname gets the record
 providers:
   # Internal DNS using Technitium
   - name: internal
@@ -113,9 +115,9 @@ providers:
       - "internal.example.com"
       - "*.internal.example.com"
       - "local.example.com"
-      - "*.local.example.com"
+      - "*.local.example.com"       # Handled by Pi-hole
       - "custom.example.com"
-      - "*.custom.example.com"
+      - "*.custom.example.com"      # Handled by the webhook
     record_type: CNAME
     target: lb.example.com          # CNAME target
     ttl: 300
@@ -133,7 +135,7 @@ providers:
     target: 192.168.1.100
     config:
       url: http://pihole.example.com
-      token: ${PIHOLE_TOKEN}
+      password: ${PIHOLE_PASSWORD}
 
   # Webhook provider for custom integrations
   - name: custom

@@ -26,7 +26,8 @@ type FileConfig struct {
 
 	// Multi-instance coordination (preferred location since v0.10.0)
 	// Also accepted under reconciler.instance_id for backward compatibility.
-	InstanceID string `yaml:"instance_id,omitempty"`
+	InstanceID           string `yaml:"instance_id,omitempty"`
+	ClaimUntaggedRecords bool   `yaml:"claim_untagged_records,omitempty"`
 
 	// Docker connection settings
 	Docker *FileDockerConfig `yaml:"docker,omitempty"`
@@ -108,19 +109,21 @@ type FileFileDiscoveryConfig struct {
 
 // FileProviderConfig holds configuration for a DNS provider instance.
 type FileProviderConfig struct {
-	Name                        string            `yaml:"name"`                                     // Unique instance name
-	Type                        string            `yaml:"type"`                                     // technitium, cloudflare, pihole, etc.
-	Domains                     []string          `yaml:"domains,omitempty"`                        // Glob patterns
-	DomainsRegex                []string          `yaml:"domains_regex,omitempty"`                  // Regex patterns
-	ExcludeDomains              []string          `yaml:"exclude_domains,omitempty"`                // Glob exclude patterns
-	ExcludeDomainsRegex         []string          `yaml:"exclude_domains_regex,omitempty"`          // Regex exclude patterns
-	RecordType                  string            `yaml:"record_type,omitempty"`                    // A, AAAA, CNAME
-	Target                      string            `yaml:"target"`                                   // IP or hostname
-	TTL                         int               `yaml:"ttl,omitempty"`                            // Default TTL
-	Mode                        string            `yaml:"mode,omitempty"`                           // managed, authoritative, additive
-	AdoptExisting               *bool             `yaml:"adopt_existing,omitempty"`                 // Override global adoption policy
-	AdoptExistingAllowOverrides bool              `yaml:"adopt_existing_allow_overrides,omitempty"` // Permit workload hints to enable adoption
-	Config                      map[string]string `yaml:"config,omitempty"`                         // Provider-specific settings
+	Name                string   `yaml:"name"`                            // Unique instance name
+	Type                string   `yaml:"type"`                            // technitium, cloudflare, pihole, etc.
+	Domains             []string `yaml:"domains,omitempty"`               // Glob patterns
+	DomainsRegex        []string `yaml:"domains_regex,omitempty"`         // Regex patterns
+	ExcludeDomains      []string `yaml:"exclude_domains,omitempty"`       // Glob exclude patterns
+	ExcludeDomainsRegex []string `yaml:"exclude_domains_regex,omitempty"` // Regex exclude patterns
+	RecordType          string   `yaml:"record_type,omitempty"`           // A, AAAA, CNAME
+	Target              string   `yaml:"target"`                          // IP or hostname
+	TTL                 int      `yaml:"ttl,omitempty"`                   // Default TTL
+	Mode                string   `yaml:"mode,omitempty"`                  // managed, authoritative, additive
+	// Keep the YAML scalars until environment overrides have been applied.
+	AdoptExisting               string            `yaml:"adopt_existing,omitempty"`
+	AdoptExistingAllowOverrides string            `yaml:"adopt_existing_allow_overrides,omitempty"`
+	RequireSelection            yaml.Node         `yaml:"require_selection,omitempty"`
+	Config                      map[string]string `yaml:"config,omitempty"` // Provider-specific settings
 }
 
 // FileServerConfig holds health/metrics server settings.
@@ -354,6 +357,7 @@ func (c *FileConfig) ToGlobalConfig() *GlobalConfig {
 	if c.InstanceID != "" {
 		cfg.InstanceID = c.InstanceID
 	}
+	cfg.ClaimUntaggedRecords = c.ClaimUntaggedRecords
 
 	if c.Docker != nil {
 		if c.Docker.Host != "" {

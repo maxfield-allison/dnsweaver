@@ -4,7 +4,7 @@ This guide covers setting up your local development environment for contributing
 
 ## Prerequisites
 
-- **Go 1.26.9** — [Download](https://go.dev/dl/)
+- **Go 1.26.12** — [Download](https://go.dev/dl/)
 - **Docker** — For testing and running dependencies
 - **golangci-lint** — [Installation](https://golangci-lint.run/usage/install/)
 - **Make** — For running build targets
@@ -17,26 +17,53 @@ dnsweaver/
 │   └── dnsweaver/          # Main application entry point
 ├── internal/
 │   ├── config/             # Configuration loading
+│   ├── configcheck/        # `dnsweaver config check`
 │   ├── docker/             # Docker client and event handling
+│   ├── health/             # Health endpoints
+│   ├── incus/              # Incus client and event watcher
 │   ├── kubernetes/         # Kubernetes watcher and resource converters
-│   └── reconciler/         # Core reconciliation logic
+│   ├── matcher/            # Domain matching
+│   ├── metrics/            # Prometheus metrics
+│   ├── proxmox/            # Proxmox VE client and workload lister
+│   ├── reconciler/         # Core reconciliation logic
+│   ├── settings/           # Boolean setting catalog
+│   ├── target/             # Dynamic target resolution
+│   ├── testutil/           # Shared test helpers
+│   └── watcher/            # Event watcher
 ├── pkg/
 │   ├── dnsupdate/          # RFC 2136 dynamic DNS update utilities
+│   ├── envbool/            # Boolean value parsing
 │   ├── httputil/           # HTTP client utilities
+│   ├── idledger/           # Ledger of backend row IDs
+│   ├── ownedfile/          # Ownership of managed files
 │   ├── provider/           # Provider interface definitions
+│   ├── rowmarker/          # Ownership markers on backend rows
 │   ├── source/             # Source interface definitions
 │   ├── sshutil/            # SSH/SFTP client package
+│   ├── upgradeevidence/    # Evidence for one-time upgrade adoption
 │   └── workload/           # Platform-agnostic workload abstraction
 ├── providers/              # DNS provider implementations
+│   ├── adguard/
 │   ├── cloudflare/
 │   ├── dnsmasq/
+│   ├── opnsense/
+│   ├── ovh/
+│   ├── pfsense/
 │   ├── pihole/
+│   ├── powerdns/
 │   ├── rfc2136/
+│   ├── route53/
 │   ├── technitium/
+│   ├── unifi/
 │   └── webhook/
 ├── sources/                # Hostname extraction sources
+│   ├── caddy/              # caddy-docker-proxy labels
+│   ├── caddyapi/           # Caddy admin API
 │   ├── dnsweaver/          # Native dnsweaver label source
-│   ├── kubernetes/         # Kubernetes annotation source
+│   ├── incus/              # Incus instances
+│   ├── kubernetes/         # Kubernetes resource hostnames
+│   ├── nginxproxy/         # nginx-proxy convention
+│   ├── proxmox/            # Proxmox VE guests
 │   └── traefik/            # Traefik label/file source
 ├── deploy/                 # Deployment manifests (Helm, Kustomize, raw)
 └── docs/                   # Documentation (MkDocs)
@@ -49,7 +76,7 @@ dnsweaver/
 make build
 
 # Build for specific platform
-GOOS=linux GOARCH=amd64 make build
+make build-linux
 
 # Build Docker image
 make docker-build
@@ -78,89 +105,153 @@ go test -v ./...
 
 ### Option 1: Environment Variables (Docker source)
 
+From the repository root, start the [reference webhook receiver](../providers/webhook.md) in one terminal. It serves the webhook protocol, including protocol 2 capability discovery, and keeps records in memory for local testing.
+
 ```bash
+go run ./examples/webhook/cmd/receiver -listen 127.0.0.1:8888
+```
+
+Run dnsweaver in a second terminal with access to Docker:
+
+```bash
+export DNSWEAVER_PLATFORM=docker
 export DNSWEAVER_INSTANCES=test
 export DNSWEAVER_TEST_TYPE=webhook
-export DNSWEAVER_TEST_URL=http://localhost:8888
+export DNSWEAVER_TEST_URL=http://127.0.0.1:8888
 export DNSWEAVER_TEST_RECORD_TYPE=A
 export DNSWEAVER_TEST_TARGET=192.0.2.1
-export DNSWEAVER_TEST_DOMAINS=*.test.local
+export DNSWEAVER_TEST_DOMAINS='*.test.local'
 
 go run ./cmd/dnsweaver
 ```
 
 ### Option 2: Kubernetes Source (local cluster)
 
-Use a local Kubernetes cluster (kind, k3d, minikube) to test the Kubernetes source:
+Keep the reference webhook receiver running on port 8888 and use the same provider settings in the second terminal. Select a kubeconfig whose current context is your local cluster:
 
 ```bash
 export DNSWEAVER_PLATFORM=kubernetes
-export DNSWEAVER_INSTANCES=test
-export DNSWEAVER_TEST_TYPE=webhook
-export DNSWEAVER_TEST_URL=http://localhost:8888
-export DNSWEAVER_TEST_RECORD_TYPE=A
-export DNSWEAVER_TEST_TARGET=192.0.2.1
-export DNSWEAVER_TEST_DOMAINS=*.test.local
-export KUBECONFIG=~/.kube/config
+export DNSWEAVER_K8S_KUBECONFIG="$HOME/.kube/config"
 
 go run ./cmd/dnsweaver
 ```
 
-Then create Ingress or other resources to trigger DNS record creation.
+Create an Ingress in the local cluster to trigger discovery.
 
 ### Option 3: Docker Compose
 
-Create a `docker-compose.dev.yml`:
+For Compose or kind, build a local image of the reference receiver from the repository root:
+
+```bash
+docker build -t dnsweaver-dev-receiver:dev -f - . <<'EOF'
+FROM golang:1.26.12 AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -o /receiver ./examples/webhook/cmd/receiver
+
+FROM scratch
+COPY --from=build /receiver /receiver
+USER 65532:65532
+ENTRYPOINT ["/receiver", "-listen", "0.0.0.0:8080"]
+EOF
+```
+
+Create `docker-compose.dev.yml` in the repository root. dnsweaver reaches the receiver at its Compose service name and container port 8080.
 
 ```yaml
 services:
   dnsweaver:
     build: .
+    depends_on:
+      - webhook-receiver
     environment:
-      - DNSWEAVER_LOG_LEVEL=debug
-      - DNSWEAVER_LOG_FORMAT=text
-      - DNSWEAVER_INSTANCES=test
-      - DNSWEAVER_TEST_TYPE=webhook
-      - DNSWEAVER_TEST_URL=http://webhook-receiver:8080
-      - DNSWEAVER_TEST_RECORD_TYPE=A
-      - DNSWEAVER_TEST_TARGET=192.0.2.1
-      - DNSWEAVER_TEST_DOMAINS=*.test.local
+      DNSWEAVER_LOG_LEVEL: debug
+      DNSWEAVER_LOG_FORMAT: text
+      DNSWEAVER_INSTANCES: test
+      DNSWEAVER_TEST_TYPE: webhook
+      DNSWEAVER_TEST_URL: http://webhook-receiver:8080
+      DNSWEAVER_TEST_RECORD_TYPE: A
+      DNSWEAVER_TEST_TARGET: 192.0.2.1
+      DNSWEAVER_TEST_DOMAINS: "*.test.local"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 
   webhook-receiver:
-    image: traefik/whoami
-    ports:
-      - "8080:80"
+    image: dnsweaver-dev-receiver:dev
 
   test-container:
     image: nginx
     labels:
-      - "traefik.http.routers.test.rule=Host(`test.test.local`)"
+      traefik.http.routers.test.rule: "Host(`test.test.local`)"
 ```
 
 ```bash
 docker compose -f docker-compose.dev.yml up --build
 ```
 
-### Kubernetes Development
+### Kubernetes Development with kind
 
-For testing the Kubernetes source, use a local cluster:
+Build the receiver image from Option 3, then load both development images into a disposable kind cluster:
 
 ```bash
-# Create a local cluster with kind
 kind create cluster --name dnsweaver-dev
-
-# Deploy dnsweaver from local build
 make docker-build
-kind load docker-image dnsweaver:dev --name dnsweaver-dev
-kubectl apply -k deploy/kustomize/base
+kind load docker-image ghcr.io/maxfield-allison/dnsweaver:dev dnsweaver-dev-receiver:dev --name dnsweaver-dev
 
-# Watch logs
-kubectl logs -n dnsweaver deploy/dnsweaver -f
+kubectl --context kind-dnsweaver-dev create namespace dnsweaver
+kubectl --context kind-dnsweaver-dev -n dnsweaver run webhook-receiver \
+  --image=dnsweaver-dev-receiver:dev --image-pull-policy=Never --port=8080
+kubectl --context kind-dnsweaver-dev -n dnsweaver expose pod webhook-receiver --port=8080
+```
 
-# Create a test Ingress to trigger DNS record creation
-kubectl apply -f - <<EOF
+From the repository root, create a local overlay that selects the loaded image for the `dnsweaver` Deployment and gives it a provider:
+
+```bash
+overlay=$(mktemp -d deploy/kustomize/dnsweaver-dev.XXXXXX)
+cat > "$overlay/kustomization.yaml" <<'EOF'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+patches:
+  - target:
+      kind: Deployment
+      name: dnsweaver
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: dnsweaver
+      spec:
+        template:
+          spec:
+            containers:
+              - name: dnsweaver
+                image: ghcr.io/maxfield-allison/dnsweaver:dev
+                imagePullPolicy: Never
+                env:
+                  - name: DNSWEAVER_INSTANCES
+                    value: test
+                  - name: DNSWEAVER_TEST_TYPE
+                    value: webhook
+                  - name: DNSWEAVER_TEST_URL
+                    value: http://webhook-receiver:8080
+                  - name: DNSWEAVER_TEST_RECORD_TYPE
+                    value: A
+                  - name: DNSWEAVER_TEST_TARGET
+                    value: "192.0.2.1"
+                  - name: DNSWEAVER_TEST_DOMAINS
+                    value: "*.test.local"
+EOF
+
+kubectl --context kind-dnsweaver-dev apply -k "$overlay"
+kubectl --context kind-dnsweaver-dev -n dnsweaver rollout status deployment/dnsweaver
+```
+
+Create a test Ingress to trigger DNS discovery:
+
+```bash
+kubectl --context kind-dnsweaver-dev -n dnsweaver apply -f - <<'EOF'
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -178,7 +269,11 @@ spec:
                 port:
                   number: 80
 EOF
+
+kubectl --context kind-dnsweaver-dev -n dnsweaver logs deployment/dnsweaver
 ```
+
+The Ingress supplies a hostname for discovery. The test record points to the configured documentation address `192.0.2.1`.
 
 ## Code Style
 
@@ -262,24 +357,7 @@ func TestConfig_Validate(t *testing.T) {
 
 ### Mock HTTP Servers
 
-```go
-func TestClient_CreateRecord(t *testing.T) {
-    server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        if r.Method == "POST" && r.URL.Path == "/api/records" {
-            w.WriteHeader(http.StatusCreated)
-            return
-        }
-        w.WriteHeader(http.StatusNotFound)
-    }))
-    defer server.Close()
-
-    client := NewClient(server.URL, "test-token")
-    err := client.CreateRecord(context.Background(), record)
-    if err != nil {
-        t.Fatalf("unexpected error: %v", err)
-    }
-}
-```
+Use `httptest.NewServer` to test requests without a running DNS service. For an example that checks the request and inventory contracts, see `providers/webhook/guide_example_test.go`.
 
 ## Adding a Boolean Setting
 
@@ -289,7 +367,8 @@ variable name, default, one-line description and how dnsweaver 3.x reads it. To 
 1. Add a `define(Spec{...})` entry to the catalog.
 2. Read a global setting through `setBool` in `applyGlobalEnv`, which checks the value for a
    migration warning before parsing it. For a per-provider setting, make sure the loader puts
-   the value in `ProviderConfig` and read it through `spec.Read`.
+   the value in `ProviderConfig` and read it through `spec.ReadStrict`. `spec.Read` gives the 3.x
+   reading and belongs to the migration checker.
    `TestNoBooleanParsingOutsideTheCatalog` catches common hand-written parsers.
 3. Regenerate the reference table with
    `go test ./internal/settings -run TestDocsTableIsCurrent -update`. Without that step the

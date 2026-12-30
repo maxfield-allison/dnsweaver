@@ -22,9 +22,14 @@ func Factory() provider.Factory {
 			Logger:    cfg.HTTP.Logger,
 		})
 
-		return New(cfg.Name, providerCfg,
+		p, err := New(cfg.Name, providerCfg,
 			WithProviderHTTPClient(httpClient),
 			WithProviderLogger(cfg.HTTP.Logger),
 		)
+		if err != nil {
+			return nil, err
+		}
+		p.dryRun = cfg.DryRun
+		return p, nil
 	}
 }

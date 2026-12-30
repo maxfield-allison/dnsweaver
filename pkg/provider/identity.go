@@ -1,5 +1,7 @@
 package provider
 
+import "strings"
+
 // ProviderIdentity uniquely identifies the backend store that a provider
 // writes to. Two ProviderInstances that share the same Identity AND
 // RecordType resolve to the same physical record set; if both attempt to
@@ -21,6 +23,27 @@ type ProviderIdentity struct {
 	Type     string
 	Endpoint string
 	Zone     string
+}
+
+// ZoneFiltered is implemented by providers that keep the names of all zones in
+// one store. FilteredStore returns what identifies that store among the ones with
+// the same Type in their identity, and the zone that limits which names the instance lists, or "" if it
+// lists them all. On other providers, each zone is a store of its own.
+type ZoneFiltered interface {
+	FilteredStore() (store, zone string)
+}
+
+// NormalizeZone writes a zone the way that DNS compares it: without regard to
+// case or a dot at its end.
+func NormalizeZone(zone string) string {
+	return strings.ToLower(strings.TrimSuffix(zone, "."))
+}
+
+// zonesOverlap reports whether one name can be in both zones. An empty zone
+// holds every name.
+func zonesOverlap(a, b string) bool {
+	a, b = NormalizeZone(a), NormalizeZone(b)
+	return a == "" || b == "" || a == b || strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a)
 }
 
 // Identifiable is implemented by providers that can report their backend

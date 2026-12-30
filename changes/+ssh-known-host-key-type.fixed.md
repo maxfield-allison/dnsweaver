@@ -1,0 +1,1 @@
+dnsmasq over SSH now asks the server for a key type that is in your `known_hosts` file. A file with only the Ed25519 key, as the setup guide creates it, used to fail with a key mismatch when the server also had an ECDSA or RSA key.

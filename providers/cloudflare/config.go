@@ -1,6 +1,7 @@
 package cloudflare
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -20,6 +21,14 @@ type Config struct {
 	Zone    string // Zone name for lookup (used if ZoneID is empty)
 	TTL     int    // Record TTL (defaults to DefaultTTL)
 	Proxied bool   // Whether to proxy records through Cloudflare (default: true)
+
+	// InstanceID is the dnsweaver instance ID, written into the comment of
+	// records this instance creates.
+	InstanceID string
+
+	// OwnershipMarker is where ownership is kept: txt (the default when empty)
+	// or comment.
+	OwnershipMarker string
 }
 
 // Validate checks that all required configuration is present.
@@ -33,18 +42,28 @@ func (c *Config) Validate() error {
 	if c.ZoneID == "" && c.Zone == "" {
 		errs = append(errs, "ZONE_ID or ZONE is required")
 	}
-	if c.TTL < 0 {
-		errs = append(errs, "TTL must be non-negative")
+	if err := validateTTL(c.TTL); err != nil {
+		errs = append(errs, err.Error())
 	}
-	// Cloudflare minimum TTL is 60 seconds (1 = automatic)
-	if c.TTL > 0 && c.TTL < 60 && c.TTL != 1 {
-		errs = append(errs, "TTL must be at least 60 seconds (or 1 for automatic)")
+
+	if _, err := ParseOwnershipMarker(c.OwnershipMarker); err != nil {
+		errs = append(errs, err.Error())
 	}
 
 	if len(errs) > 0 {
 		return fmt.Errorf("cloudflare config validation failed: %s", strings.Join(errs, "; "))
 	}
 
+	return nil
+}
+
+func validateTTL(ttl int) error {
+	if ttl < 0 {
+		return errors.New("TTL must be non-negative")
+	}
+	if ttl > 1 && ttl < 60 {
+		return errors.New("TTL must be at least 60 seconds (or 1 for automatic)")
+	}
 	return nil
 }
 
@@ -60,6 +79,7 @@ func (c *Config) Validate() error {
 //   - ZONE: Zone name for lookup (optional if ZONE_ID is set)
 //   - TTL: Record TTL (optional, defaults to 300)
 //   - PROXIED: Enable Cloudflare proxy (optional, defaults to true)
+//   - OWNERSHIP_MARKER: Where ownership is kept, txt or comment (optional, defaults to txt)
 func LoadConfig(instanceName string) (*Config, error) {
 	prefix := envPrefix(instanceName)
 
@@ -69,6 +89,8 @@ func LoadConfig(instanceName string) (*Config, error) {
 		Zone:    getEnv(prefix + "ZONE"),
 		TTL:     DefaultTTL,
 		Proxied: true,
+
+		OwnershipMarker: getEnv(prefix + "OWNERSHIP_MARKER"),
 	}
 
 	// Parse optional TTL
@@ -82,7 +104,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 
 	// Parse optional PROXIED flag
 	proxiedVar := settings.Proxied.EnvName(prefix)
-	proxied, err := settings.Proxied.Read(proxiedVar, getEnv(proxiedVar), config.Proxied)
+	proxied, err := settings.Proxied.ReadStrict(proxiedVar, getEnv(proxiedVar), config.Proxied)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
@@ -135,6 +157,7 @@ func getEnvOrFile(directKey, fileKey string) string {
 //   - ZONE: Zone name for lookup (optional if ZONE_ID is set)
 //   - TTL: Record TTL (optional, defaults to 300)
 //   - PROXIED: Enable Cloudflare proxy (optional, defaults to true)
+//   - OWNERSHIP_MARKER: Where ownership is kept, txt or comment (optional, defaults to txt)
 func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, error) {
 	cfg := &Config{
 		Token:   config["TOKEN"],
@@ -142,6 +165,8 @@ func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, 
 		Zone:    config["ZONE"],
 		TTL:     DefaultTTL,
 		Proxied: true,
+
+		OwnershipMarker: config["OWNERSHIP_MARKER"],
 	}
 
 	// Parse optional TTL
@@ -154,7 +179,7 @@ func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, 
 	}
 
 	// Parse optional PROXIED flag
-	proxied, err := settings.Proxied.Read(settings.Proxied.Name, config[settings.Proxied.Name], cfg.Proxied)
+	proxied, err := settings.Proxied.ReadStrict(settings.Proxied.Name, config[settings.Proxied.Name], cfg.Proxied)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}

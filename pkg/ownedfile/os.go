@@ -64,6 +64,11 @@ func (OS) Stat(path string) (os.FileInfo, error) {
 	return os.Stat(path)
 }
 
+// Lstat returns file info without following symlinks.
+func (OS) Lstat(path string) (os.FileInfo, error) {
+	return os.Lstat(path)
+}
+
 // MkdirAll creates a directory tree.
 func (OS) MkdirAll(path string, perm os.FileMode) error {
 	return os.MkdirAll(path, perm) //nolint:gosec // G301: dnsmasq and AdGuard read the directory as other users

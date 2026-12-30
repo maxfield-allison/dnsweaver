@@ -4,9 +4,9 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,10 +30,6 @@ func TestProviderListCNAMEAnswers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			listener, err := new(net.ListenConfig).Listen(ctx, "tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
 			var members []dns.RR
 			for _, text := range []string{
 				"alias.example.com. 300 IN CNAME target.example.com.",
@@ -47,53 +43,24 @@ func TestProviderListCNAMEAnswers(t *testing.T) {
 				}
 				members = append(members, rr)
 			}
-			ready := make(chan struct{})
-			server := &dns.Server{
-				Listener: listener, Net: "tcp",
-				NotifyStartedFunc: func() { close(ready) },
-				Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
-					reply := new(dns.Msg)
-					reply.SetReply(request)
-					reply.Authoritative = true
-					q := request.Question[0]
-					switch q.Name {
-					case "_dnsweaver-catalog-0.example.com.":
-						reply.Answer = []dns.RR{&dns.TXT{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300}, Txt: tc.hosts}}
-					case "alias.example.com.":
-						reply.Answer = append(reply.Answer, dns.Copy(members[0]))
-						for _, rr := range members[1:] {
-							if rr.Header().Rrtype == q.Qtype {
-								reply.Answer = append(reply.Answer, dns.Copy(rr))
-							}
-						}
-					case "target.example.com.":
-						for _, rr := range members[1:] {
-							if rr.Header().Rrtype == q.Qtype {
-								reply.Answer = append(reply.Answer, dns.Copy(rr))
-							}
-						}
-					}
-					if err := w.WriteMsg(reply); err != nil {
-						t.Error(err)
-					}
-				}),
-			}
-			done := make(chan error, 1)
-			go func() { done <- server.ActivateAndServe() }()
-			t.Cleanup(func() {
-				if err := server.Shutdown(); err != nil {
-					t.Error(err)
+			addr := ownershipDNSServer(t, func(reply *dns.Msg) {
+				q := reply.Question[0]
+				if q.Name != "alias.example.com." {
+					return
 				}
-				if err := <-done; err != nil {
-					t.Error(err)
+				reply.Answer = []dns.RR{dns.Copy(members[0])}
+				for _, rr := range members[1:] {
+					if rr.Header().Rrtype == q.Qtype {
+						reply.Answer = append(reply.Answer, dns.Copy(rr))
+					}
 				}
 			})
-			select {
-			case <-ready:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
+			catalog := &dns.TXT{
+				Hdr: dns.RR_Header{Name: "_dnsweaver-catalog-0.example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300},
+				Txt: tc.hosts,
 			}
-			p, err := New("test", &Config{Server: listener.Addr().String(), Zone: "example.com.", UseTCP: true, Timeout: 2, TTL: 300}, WithProviderLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+			seedOwnershipFixtureRRs(t, addr, "example.com.", append(members, catalog)...)
+			p, err := New("test", &Config{Server: addr, Zone: "example.com.", UseTCP: true, Timeout: 2, TTL: 300}, WithProviderLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -113,5 +80,107 @@ func TestProviderListCNAMEAnswers(t *testing.T) {
 				t.Fatalf("List() = %v; want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestProviderListRejectsIncompleteInventory(t *testing.T) {
+	for _, mode := range []string{"direct", "legacy", "compact"} {
+		for _, failure := range []string{"refused", "referral", "non-authoritative", "mismatch", "no SOA"} {
+			t.Run(mode+"/"+failure, func(t *testing.T) {
+				checkIncompleteInventory(t, mode, failure)
+			})
+		}
+	}
+}
+
+func checkIncompleteInventory(t *testing.T, mode, failure string) {
+	t.Helper()
+	const host = "app.example.com."
+	addr := ownershipDNSServer(t, func(reply *dns.Msg) {
+		q := &reply.Question[0]
+		if q.Name != host || q.Qtype != dns.TypeAAAA {
+			return
+		}
+		switch failure {
+		case "refused":
+			reply.Rcode = dns.RcodeRefused
+		case "referral":
+			reply.Ns = []dns.RR{&dns.NS{Hdr: dns.RR_Header{Name: host, Rrtype: dns.TypeNS, Class: dns.ClassINET}, Ns: "ns.example.com."}}
+		case "non-authoritative":
+			reply.Authoritative = false
+		case "mismatch":
+			q.Name = "other.example.com."
+		case "no SOA":
+			reply.Ns = nil
+		}
+	})
+	catalog := &dns.TXT{
+		Hdr: dns.RR_Header{Name: "_dnsweaver-catalog-0.example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300},
+		Txt: []string{"app.example.com"},
+	}
+	address, err := dns.NewRR("app.example.com. 300 IN A 192.0.2.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOwnershipFixtureRRs(t, addr, "example.com.", catalog, address)
+	p, err := New("test", &Config{Server: addr, Zone: "example.com.", UseTCP: true, Timeout: 2, TTL: 300}, WithProviderLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch mode {
+	case "legacy":
+		p.EnableLegacyOwnership()
+	case "compact":
+		p.EnableCompactOwnership()
+	}
+	records, err := p.List(t.Context())
+	if records != nil || err == nil || !strings.Contains(err.Error(), "AAAA for managed hostname app.example.com:") {
+		t.Fatalf("incomplete AAAA after a successful A lookup returned %v, %v", records, err)
+	}
+}
+
+func TestProviderListAliasWithDelegatedTarget(t *testing.T) {
+	for _, target := range []string{"service.child.example.com.", "hop.example.com."} {
+		t.Run(target, func(t *testing.T) {
+			checkDelegatedAlias(t, target)
+		})
+	}
+}
+
+func checkDelegatedAlias(t *testing.T, target string) {
+	t.Helper()
+	const alias = "app.example.com."
+	const destination = "service.child.example.com."
+	addr := ownershipDNSServer(t, func(reply *dns.Msg) {
+		if reply.Question[0].Name != alias {
+			return
+		}
+		reply.Answer = []dns.RR{&dns.CNAME{
+			Hdr:    dns.RR_Header{Name: alias, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 300},
+			Target: target,
+		}}
+		if target != destination {
+			reply.Answer = append(reply.Answer, &dns.CNAME{
+				Hdr:    dns.RR_Header{Name: target, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 300},
+				Target: destination,
+			})
+		}
+		reply.Ns = []dns.RR{&dns.NS{
+			Hdr: dns.RR_Header{Name: "child.example.com.", Rrtype: dns.TypeNS, Class: dns.ClassINET},
+			Ns:  "ns.child.example.com.",
+		}}
+	})
+	seedOwnershipFixtureRRs(t, addr, "example.com.", &dns.TXT{
+		Hdr: dns.RR_Header{Name: "_dnsweaver-catalog-0.example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 300},
+		Txt: []string{"app.example.com"},
+	}, &dns.CNAME{Hdr: dns.RR_Header{Name: alias, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 300}, Target: target})
+	p, err := New("test", &Config{Server: addr, Zone: "example.com.", UseTCP: true, Timeout: 2, TTL: 300}, WithProviderLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.EnableLegacyOwnership()
+	records, err := p.List(t.Context())
+	if err != nil || len(records) != 1 || records[0].Hostname != "app.example.com" || records[0].Type != provider.RecordTypeCNAME || records[0].Target != strings.TrimSuffix(target, ".") {
+		t.Fatalf("expected the managed alias only, got %v, %v", records, err)
 	}
 }

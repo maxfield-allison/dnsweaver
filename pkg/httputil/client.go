@@ -271,14 +271,15 @@ var sensitiveQueryParams = map[string]bool{
 	"apikey":   true,
 }
 
-// sanitizeURL returns a URL string with sensitive query parameters redacted
-// and control characters neutralized. This prevents credentials from appearing
-// in debug logs and blocks log injection/forging via CR/LF or other control
-// characters embedded in a URL.
+// sanitizeURL returns a URL for a log line: no user information, sensitive
+// query parameters redacted, and no control characters.
 func sanitizeURL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
+
+	sanitized := *u
+	sanitized.User = nil
 
 	query := u.Query()
 	redacted := false
@@ -288,14 +289,9 @@ func sanitizeURL(u *url.URL) string {
 			redacted = true
 		}
 	}
-
-	if !redacted {
-		return stripControlChars(u.String())
+	if redacted {
+		sanitized.RawQuery = query.Encode()
 	}
-
-	// Rebuild URL with redacted query
-	sanitized := *u
-	sanitized.RawQuery = query.Encode()
 	return stripControlChars(sanitized.String())
 }
 

@@ -16,6 +16,13 @@ import (
 type mockFileSystem struct {
 	files map[string][]byte
 	dirs  map[string]bool
+
+	// locked is set while a caller holds Lock. A write made while it is clear
+	// is counted in unlockedWrites, so a test can show every write was locked.
+	locked         bool
+	locks          int
+	unlockedWrites int
+	lockErr        error
 }
 
 func newMockFileSystem() *mockFileSystem {
@@ -33,8 +40,23 @@ func (m *mockFileSystem) ReadFile(path string) ([]byte, error) {
 }
 
 func (m *mockFileSystem) WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if !m.locked {
+		m.unlockedWrites++
+	}
 	m.files[path] = data
 	return nil
+}
+
+func (m *mockFileSystem) Lock(_ context.Context, _ string) (func() error, error) {
+	if m.lockErr != nil {
+		return nil, m.lockErr
+	}
+	m.locked = true
+	m.locks++
+	return func() error {
+		m.locked = false
+		return nil
+	}, nil
 }
 
 type mockFileInfo struct {
@@ -42,9 +64,14 @@ type mockFileInfo struct {
 	isDir bool
 }
 
-func (m mockFileInfo) Name() string       { return m.name }
-func (m mockFileInfo) Size() int64        { return 0 }
-func (m mockFileInfo) Mode() fs.FileMode  { return 0755 }
+func (m mockFileInfo) Name() string { return m.name }
+func (m mockFileInfo) Size() int64  { return 0 }
+func (m mockFileInfo) Mode() fs.FileMode {
+	if m.isDir {
+		return fs.ModeDir | 0755
+	}
+	return 0644
+}
 func (m mockFileInfo) ModTime() time.Time { return time.Now() }
 func (m mockFileInfo) IsDir() bool        { return m.isDir }
 func (m mockFileInfo) Sys() interface{}   { return nil }
@@ -57,6 +84,10 @@ func (m *mockFileSystem) Stat(path string) (os.FileInfo, error) {
 		return mockFileInfo{name: path, isDir: false}, nil
 	}
 	return nil, os.ErrNotExist
+}
+
+func (m *mockFileSystem) Lstat(path string) (os.FileInfo, error) {
+	return m.Stat(path)
 }
 
 func (m *mockFileSystem) MkdirAll(path string, perm os.FileMode) error {
@@ -308,7 +339,7 @@ address=/app.other.com/10.0.0.101
 cname=www.example.com,app.example.com
 `
 
-	client := NewClient("/etc/dnsmasq.d", "test.conf", "echo reload", "example.com")
+	client := NewClient("/etc/dnsmasq.d", "test.conf", "echo reload", "Example.com")
 
 	got, err := client.parseConfigContent(content)
 	if err != nil {

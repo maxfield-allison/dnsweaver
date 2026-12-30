@@ -1,0 +1,1 @@
+**Breaking:** Cloudflare and OVHcloud now check the effective instance `TTL`, including inherited values. Replace Cloudflare values of `2` to `59` seconds that older builds accepted by mistake with `1` (automatic) or at least `60` seconds. Use at least `60` seconds for OVHcloud instances.

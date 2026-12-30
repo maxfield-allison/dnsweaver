@@ -40,6 +40,22 @@ func NewWorkloadListerAdapter(c *Client) *WorkloadListerAdapter {
 	return &WorkloadListerAdapter{client: c}
 }
 
+// Scope returns the startup scope that backs this adapter's inventory.
+func (a *WorkloadListerAdapter) Scope() DiscoveryScope {
+	return a.client.Scope()
+}
+
+// DockerScopeID identifies the startup scope without exposing daemon identities.
+// Explicit modes have no automatic scope identifier.
+func (a *WorkloadListerAdapter) DockerScopeID() string {
+	return a.Scope().id()
+}
+
+// DockerLegacyAuto reports a compatibility connection without mixed-scope authority.
+func (a *WorkloadListerAdapter) DockerLegacyAuto() bool {
+	return a.Scope().legacyAuto
+}
+
 // ListWorkloads returns all Docker workloads converted to platform-agnostic workloads.
 func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.Workload, error) {
 	dockerWorkloads, err := a.client.ListWorkloads(ctx)

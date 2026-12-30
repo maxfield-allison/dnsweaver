@@ -1,10 +1,7 @@
 package settings
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"log/slog"
 	"strings"
 	"testing"
 
@@ -137,7 +134,7 @@ func TestAudit(t *testing.T) {
 func TestAudit_ReplacementKeepsTodaysValueUnderFour0(t *testing.T) {
 	spellings := []string{"true", "false", "1", "0", "yes", "no", "on", "off", "ture", " true", "true ", "2", "y"}
 	for _, spec := range All() {
-		if spec.Scope == ScopeLibrary {
+		if spec.Scope == ScopeLibrary || spec.NewInFourZero {
 			continue
 		}
 		for _, current := range []bool{true, false} {
@@ -212,9 +209,42 @@ func TestCatalogEntriesAreComplete(t *testing.T) {
 		if s.Scope != ScopeGlobal && strings.HasPrefix(s.Name, "DNSWEAVER_") {
 			t.Errorf("per-instance setting %s must be the key only", s.Name)
 		}
-		if len(s.Legacy.True) == 0 {
+		if !s.NewInFourZero && len(s.Legacy.True) == 0 {
 			t.Errorf("%s lists no spelling that reads as true", key)
 		}
+	}
+}
+
+func TestUpgradeWritersPausedCatalog(t *testing.T) {
+	variable := "DNSWEAVER_LOCAL_UPGRADE_WRITERS_PAUSED"
+	spec, _, ok := Match(variable)
+	if !ok || spec != UpgradeWritersPaused || spec.Default || !spec.AppliesToType("adguard") ||
+		!spec.AppliesToType("pihole") || spec.AppliesToType("powerdns") {
+		t.Fatal("writer-pause setting has the wrong scope or default")
+	}
+	if got, err := spec.ReadStrict(variable, " YES ", false); err != nil || !got {
+		t.Fatalf("4.0 writer-pause setting = %t, %v", got, err)
+	}
+	if finding := spec.Audit(variable, "YES", false); finding != nil {
+		t.Fatal("a valid new setting generated a legacy migration warning")
+	}
+	if finding := spec.Audit(variable, "wrong", false); finding == nil || !finding.Unrecognized {
+		t.Fatal("invalid new setting did not generate a configuration finding")
+	}
+}
+
+func TestDNSUpdateAutoProvisionAudit(t *testing.T) {
+	const variable = "DNSWEAVER_DNS_DNSUPDATE_AUTOPROVISION"
+	spec, _, ok := Match(variable)
+	if !ok || spec != DNSUpdateAutoProvision {
+		t.Fatal("autoprovision setting is missing from the catalog")
+	}
+	if finding := spec.AuditStandalone(variable, "false"); finding != nil {
+		t.Error("valid false generated a 3.x migration finding")
+	}
+	finding := spec.AuditStandalone(variable, "misplaced-sensitive-value")
+	if finding == nil || !finding.Unrecognized || finding.Replacement != "" || finding.Today != "ignored by stock 3.x" {
+		t.Fatal("invalid autoprovision value must generate a finding without a 3.x rewrite")
 	}
 }
 
@@ -242,39 +272,6 @@ func TestReadingDescribe(t *testing.T) {
 	for _, tt := range tests {
 		if got := tt.reading.Describe(); got != tt.want {
 			t.Errorf("Describe() = %q, want %q", got, tt.want)
-		}
-	}
-}
-
-func TestLogFindings_OneWarningPerFindingWithTheFacts(t *testing.T) {
-	findings := []Finding{
-		*UseTCP.Audit("DNSWEAVER_NS_USE_TCP", "yes", false),
-		*DryRun.Audit("DNSWEAVER_DRY_RUN", "ture", false),
-	}
-	var buf bytes.Buffer
-
-	LogFindings(slog.New(slog.NewJSONHandler(&buf, nil)), findings)
-
-	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("got %d log lines, want 2:\n%s", len(lines), buf.String())
-	}
-	var first map[string]any
-	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]string{
-		"level":       "WARN",
-		"variable":    "DNSWEAVER_NS_USE_TCP",
-		"value":       "yes",
-		"today":       "dnsweaver 3.x does not recognize it and uses false",
-		"in_4_0":      "dnsweaver 4.0 will read it as true",
-		"replacement": "false",
-		"guide":       "docs/upgrading/4.0.md",
-	}
-	for key, value := range want {
-		if first[key] != value {
-			t.Errorf("%s = %v, want %q", key, first[key], value)
 		}
 	}
 }
@@ -321,19 +318,27 @@ func TestAuditStandalone(t *testing.T) {
 func TestInvalidValuesStayOutOfMigrationOutput(t *testing.T) {
 	const raw = "misplaced-setting-value"
 	for _, spec := range []*Spec{DryRun, TLSSkipVerify, UseTCP} {
-		finding := spec.Audit(spec.Name, raw, false)
-		if finding == nil || !finding.Unrecognized {
-			t.Fatalf("missing finding for %s", spec.Name)
-		}
-		var buf bytes.Buffer
-		LogFindings(slog.New(slog.NewJSONHandler(&buf, nil)), []Finding{*finding})
-		for _, output := range []string{buf.String(), finding.Message()} {
-			if strings.Contains(output, raw) || !strings.Contains(output, "[invalid]") || !strings.Contains(output, spec.Name) {
-				t.Errorf("unsafe or incomplete diagnostic for %s", spec.Name)
+		t.Run(spec.Name, func(t *testing.T) {
+			for _, finding := range []*Finding{
+				spec.Audit(spec.Name, raw, false),
+				spec.AuditStandalone(spec.Name, raw),
+			} {
+				if finding == nil || !finding.Unrecognized {
+					t.Fatal("missing invalid-value finding")
+				}
+				if got := finding.DisplayValue(); got != "[invalid]" {
+					t.Error("display value must be [invalid]")
+				}
+				if output := finding.Message(); strings.Contains(output, raw) || !strings.Contains(output, "[invalid]") || !strings.Contains(output, spec.Name) {
+					t.Error("unsafe or incomplete diagnostic")
+				}
 			}
-		}
+			if _, err := spec.ReadStrict(spec.Name, raw, false); err == nil || strings.Contains(err.Error(), raw) || !strings.Contains(err.Error(), spec.Name) {
+				t.Error("expected a setting-specific strict error without the supplied value")
+			}
+		})
 	}
 	if _, err := TLSSkipVerify.Read("TLS_SKIP_VERIFY", raw, false); err == nil || strings.Contains(err.Error(), raw) || !strings.Contains(err.Error(), "TLS_SKIP_VERIFY") {
-		t.Error("expected a setting-specific error without the supplied value")
+		t.Error("expected a setting-specific legacy error without the supplied value")
 	}
 }

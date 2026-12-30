@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 )
 
 // ConfigError provides a structured configuration error with actionable guidance.
@@ -20,6 +22,13 @@ type ConfigError struct {
 
 	// Example shows a valid value for this field.
 	Example string
+
+	providerBoolean providerBooleanField
+}
+
+type providerBooleanField struct {
+	instance string
+	spec     *settings.Spec
 }
 
 // Error implements the error interface with a human-readable, multi-line message.

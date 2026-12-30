@@ -1,0 +1,1 @@
+Cloudflare instances using `ZONE` and `ZONE_ID` for the same zone now recognize each other's records. Configure both instances to use the same ownership mode and the same `REQUIRE_SELECTION` setting. dnsweaver retries a failed zone lookup and no longer selects the parent zone when that lookup fails.

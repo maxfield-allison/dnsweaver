@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/maxfield-allison/dnsweaver/internal/metrics"
@@ -21,6 +22,164 @@ import (
 // =============================================================================
 
 // --- Metric Emission ---
+
+func TestReconcile_RecordsUnowned(t *testing.T) {
+	src := newTestMockSource("native",
+		*hintedA("app.example.com", "192.0.2.10"),
+		*hintedA("app.example.com", "192.0.2.10"),
+		*hintedA("app.example.com", "192.0.2.11"),
+	)
+	r, dns, instances := liveSetHarness(t, setTestCapabilities(false, false), src,
+		[]workload.Workload{{ID: "app", Platform: workload.PlatformDocker}})
+	dns.records = []provider.Record{{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.10", TTL: 300}}
+	lister := r.listers[0].(*testMockWorkloadLister)
+
+	reconcile := func(want float64) {
+		t.Helper()
+		safetyReconcile(t, r)
+		assertRecordsUnowned(t, "dns", want)
+	}
+	reconcile(1) // One existing unowned member, one confirmed create.
+	reconcile(1) // The confirmed create remains owned.
+
+	src.hostnames = nil
+	lister.SetListError(workload.ErrIncompleteListing)
+	reconcile(1)
+	lister.SetListError(nil)
+	dns.listErr = errors.New("incomplete provider inventory")
+	reconcile(1)
+	dns.listErr = nil
+
+	src.hostnames = source.Hostnames{*hintedA("new.example.com", "192.0.2.12")}
+	dns.createFn = func(context.Context, provider.Record) error { return errors.New("write failed") }
+	reconcile(1)
+	dns.createFn = nil
+
+	r.SetDryRun(true)
+	r.config.AdoptExisting = true
+	src.hostnames = append(src.hostnames, *hintedA("app.example.com", "192.0.2.10"))
+	reconcile(1) // Neither the planned create nor opting into adoption gives ownership in dry run.
+	if len(dns.created) != 1 {
+		t.Fatalf("dry run wrote a record: %+v", dns.created)
+	}
+	r.SetDryRun(false)
+	src.hostnames = nil
+	reconcile(0)
+
+	r.config.OwnershipTracking = false
+	safetyReconcile(t, r)
+	if _, present := recordsUnowned(t, "dns"); present {
+		t.Fatal("published an unowned count with ownership tracking disabled")
+	}
+
+	r.config.OwnershipTracking = true
+	r.config.AdoptExisting = false
+	instance, _ := instances.Get("dns")
+	instance.Mode = provider.ModeAdditive
+	src.hostnames = source.Hostnames{*hintedA("app.example.com", "192.0.2.10")}
+	reconcile(1)
+	reconcile(1) // Additive mode remembering a match is not proof of ownership.
+	instance.Mode = provider.ModeAuthoritative
+	safetyReconcile(t, r)
+	if _, present := recordsUnowned(t, "dns"); present {
+		t.Fatal("published an unowned count in authoritative mode")
+	}
+}
+
+// One provider that cannot be counted must not keep the others from reporting.
+func TestReconcile_RecordsUnownedPerProvider(t *testing.T) {
+	foreign := func(target string) provider.Record {
+		return provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: target, TTL: 300}
+	}
+
+	t.Run("workload names no provider", func(t *testing.T) {
+		r, lister, backends := instanceSelectionHarness(t)
+		requireExternalSelection(t, r)
+		delete(lister.workloads[0].Labels, "dnsweaver.instances")
+		backends[0].AddRecord(foreign("192.0.2.1"))
+		safetyReconcile(t, r)
+		assertRecordsUnowned(t, "internal", 1)
+		assertRecordsUnowned(t, "external", 0)
+	})
+
+	t.Run("other provider fails", func(t *testing.T) {
+		r, _, backends := instanceSelectionHarness(t)
+		backends[0].AddRecord(foreign("192.0.2.1"))
+		backends[1].AddRecord(foreign("192.0.2.1"))
+		safetyReconcile(t, r)
+		assertRecordsUnowned(t, "internal", 1)
+		assertRecordsUnowned(t, "external", 1)
+
+		backends[0].records, backends[1].records = nil, nil
+		backends[1].listErr = errors.New("provider down")
+		safetyReconcile(t, r)
+		assertRecordsUnowned(t, "internal", 0)
+		assertRecordsUnowned(t, "external", 1)
+
+		backends[1].listErr = nil
+		backends[1].createFn = func(context.Context, provider.Record) error { return errors.New("write failed") }
+		safetyReconcile(t, r)
+		assertRecordsUnowned(t, "external", 1)
+
+		backends[1].createFn = nil
+		safetyReconcile(t, r)
+		assertRecordsUnowned(t, "external", 0)
+	})
+}
+
+// Identical rows need as many proofs as there are rows, with or without row IDs,
+// and an owned row with the same content at another name is no proof.
+func TestReconcile_RecordsUnownedAmongDuplicates(t *testing.T) {
+	wanted, elsewhere := ownedA("app.example.com", "192.0.2.10"), ownedA("other.example.com", "192.0.2.10")
+	for name, tt := range map[string]struct {
+		owned, foreign []provider.Record
+		want           float64
+	}{
+		"none owned, same content owned at another name": {[]provider.Record{elsewhere}, []provider.Record{wanted, wanted}, 1},
+		"one owned":  {[]provider.Record{wanted}, []provider.Record{wanted}, 1},
+		"both owned": {[]provider.Record{wanted, wanted}, nil, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			backend := newRowBackend("dns")
+			backend.seedOwned(tt.owned...)
+			for _, record := range tt.foreign {
+				backend.AddRecord(record)
+			}
+			h := newOwnedHarness(t, backend, hintedA("app.example.com", "192.0.2.10"), hintedA("other.example.com", "192.0.2.10"))
+			h.reconcile(h.restart())
+			assertRecordsUnowned(t, "dns", tt.want)
+		})
+	}
+}
+
+func assertRecordsUnowned(t *testing.T, name string, want float64) {
+	t.Helper()
+	got, present := recordsUnowned(t, name)
+	if !present || got != want {
+		t.Fatalf("records_unowned{provider=%q} = %v (present: %t), want %v", name, got, present, want)
+	}
+}
+
+func recordsUnowned(t *testing.T, name string) (float64, bool) {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "dnsweaver_records_unowned" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "provider" && label.GetValue() == name {
+					return metric.GetGauge().GetValue(), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
 
 func TestReconcile_MetricsEmittedOnSuccess(t *testing.T) {
 	// After a successful reconciliation, Prometheus metrics should be updated.
@@ -388,16 +547,6 @@ func TestReconcile_DryRunOrphanCleanupReportsActions(t *testing.T) {
 		WithConfig(cfg),
 		WithLogger(logger),
 	)
-
-	// Seed one known hostname as orphan
-	r.mu.Lock()
-	r.knownHostnames = map[string]struct{}{
-		"orphan.example.com": {},
-	}
-	r.hostnameProviders = map[string][]string{
-		"orphan.example.com": {"test-dns"},
-	}
-	r.mu.Unlock()
 
 	result, err := r.Reconcile(context.Background())
 	if err != nil {

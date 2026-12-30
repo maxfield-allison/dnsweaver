@@ -26,28 +26,30 @@ make test-integration
 | `pkg/*/` | Unit tests (public API) | — |
 | `providers/*/` | Provider unit tests (HTTP mocks) | — |
 | `sources/*/` | Source unit tests | — |
-| `pkg/dnsupdate/` | RFC 2136 integration tests | `integration` |
+| `pkg/dnsupdate/`, selected `providers/*/` and `internal/reconciler/` | Integration fixtures | `integration` |
 
 ## Shared Test Harness
 
 The `internal/testutil` package provides reusable test infrastructure:
 
+The following snippets are fragments for use inside a test. Import `context`,
+`github.com/maxfield-allison/dnsweaver/internal/testutil` and
+`github.com/maxfield-allison/dnsweaver/pkg/provider` as needed.
+
 ### Record Builders
 
 ```go
-import "github.com/maxfield-allison/dnsweaver/internal/testutil"
-
 rec := testutil.ARecord("app.example.com", "192.0.2.1")
 txt := testutil.TXTRecord("app.example.com", "heritage=dnsweaver")
-own := testutil.OwnershipRecord("app.example.com")
-srv := testutil.SRVRecord("_http._tcp.app.example.com", "app.example.com", 80)
+own := testutil.OwnershipRecord("app.example.com", "example-owner")
+srv := testutil.SRVRecord("_http._tcp.app.example.com", "app.example.com", 80, 10, 0)
 ```
 
 ### Mock Provider
 
 ```go
-mock := testutil.NewMockProvider("test-provider", "example.com.")
-mock.AddRecords(
+mock := testutil.NewMockProvider("test-provider")
+mock.AddRecord(
     testutil.ARecord("app.example.com", "192.0.2.1"),
 )
 mock.SetCreateFunc(func(ctx context.Context, rec provider.Record) error {
@@ -57,31 +59,33 @@ mock.SetCreateFunc(func(ctx context.Context, rec provider.Record) error {
 
 ### Assertions
 
+Here `err` and `records` come from the operation under test. Use the error
+assertion that matches its expected outcome.
+
 ```go
 testutil.RequireNoError(t, err)
 testutil.RequireError(t, err)
 testutil.RequireErrorContains(t, err, "connection refused")
-testutil.AssertEqual(t, got, want)
-testutil.AssertLen(t, records, 3)
-testutil.AssertRecordExists(t, records, "app.example.com", "A")
+testutil.AssertEqual(t, "provider name", mock.Name(), "test-provider")
+testutil.AssertLen(t, "records", records, 3)
+testutil.AssertRecordExists(t, records, "app.example.com", provider.RecordTypeA)
 ```
 
 ### Conformance Suite
 
 ```go
-// Run standard behavioral tests for any Provider implementation
-testutil.RunProviderConformance(t, myProvider)
+// factory is a testutil.ProviderFactory.
+testutil.RunProviderConformance(t, "provider-name", factory)
 
-// Run CRUD round-trip tests
-testutil.RunProviderCRUDConformance(t, myProvider)
+// serverURL points to a stateful test backend.
+testutil.RunProviderCRUDConformance(t, "provider-name", factory, serverURL)
 ```
 
 ### Mock Server (HTTP)
 
 ```go
 server := testutil.NewMockServer(t)
-server.Handle("/api/zones/list", testutil.JSONResponse(200, zonesPayload))
-defer server.Close()
+server.Handle("/api/zones/list", testutil.JSONResponse(200, map[string]any{"status": "ok"}))
 // Use server.URL as the provider API endpoint
 ```
 
@@ -115,7 +119,9 @@ Integration tests that require external infrastructure use build tags:
 package mypackage_test
 ```
 
-Run with: `go test -tags=integration ./...`
+The build tag makes the integration tests available. `make test-integration` also
+filters for names matching `TestIntegration`. Select other tagged suites by name
+with their own fixture configuration. See [integration coverage](TEST-CASES.md#integration-tests).
 
 ## Templates
 

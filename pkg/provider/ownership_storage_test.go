@@ -85,9 +85,189 @@ func stateTestMarker(owner string, r Record) Record {
 	return MemberOwnershipRecord(r.Hostname, 300, owner, r, map[string]string{"proxied": "true", "note": "preserve"})
 }
 
+func TestCompactOwnershipForwardsAtomicMembersOnlyInLegacyMode(t *testing.T) {
+	tests := []struct {
+		name          string
+		legacy        bool
+		atomicBackend bool
+		instanceID    string
+		foreignClaim  bool
+		backendErr    error
+		wantErr       error
+		wantCalls     int
+	}{
+		{name: "legacy forwards", legacy: true, atomicBackend: true, instanceID: "stable", wantCalls: 1},
+		{name: "compact mode holds", atomicBackend: true, instanceID: "stable", wantErr: ErrAtomicOwnershipUnsupported},
+		{name: "legacy requires an atomic backend", legacy: true, instanceID: "stable", wantErr: ErrAtomicOwnershipUnsupported},
+		{name: "legacy rejects a different owner", legacy: true, atomicBackend: true, instanceID: "foreign", wantErr: ErrOwnershipState},
+		{name: "legacy holds a foreign claim", legacy: true, atomicBackend: true, instanceID: "stable", foreignClaim: true, wantErr: ErrConflict},
+		{name: "legacy propagates backend conflict", legacy: true, atomicBackend: true, instanceID: "stable", backendErr: ErrConflict, wantErr: ErrConflict, wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			member := stateTestMember(1)
+			dns := &atomicOwnedMemberTestDNS{stateTestDNS: &stateTestDNS{}, inserted: true, err: tt.backendErr}
+			if tt.foreignClaim {
+				dns.records = []Record{stateTestMarker("foreign", member)}
+			}
+			var backend Provider = dns.stateTestDNS
+			if tt.atomicBackend {
+				backend = dns
+			}
+			wrapped, err := NewCompactOwnershipProvider(backend, "stable", "example.com", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrapped.legacy = tt.legacy
+			instance := &ProviderInstance{Provider: wrapped, InstanceID: tt.instanceID, TTL: 300}
+			ctx := context.Background()
+			metadata := map[string]string{"proxied": "true", "note": "preserve"}
+			expectedClaim := stateTestMarker(tt.instanceID, member)
+			assertForwarded := func(operation string, calls int) {
+				t.Helper()
+				if calls != tt.wantCalls || dns.writes != 0 {
+					t.Fatalf("%s made %d atomic calls and %d separate writes, want %d and 0", operation, calls, dns.writes, tt.wantCalls)
+				}
+				if calls > 0 && (dns.claim.Hostname != expectedClaim.Hostname || dns.claim.Type != expectedClaim.Type ||
+					dns.claim.Target != expectedClaim.Target || dns.claim.TTL != expectedClaim.TTL ||
+					dns.member.Hostname != member.Hostname || !SameRecordMember(dns.member, member)) {
+					t.Fatalf("%s forwarded member %+v and claim %+v, want %+v and %+v", operation, dns.member, dns.claim, member, expectedClaim)
+				}
+			}
+
+			if inserted, err := instance.CreateOwnedMember(ctx, member, metadata); inserted != (tt.wantErr == nil) || !errors.Is(err, tt.wantErr) {
+				t.Errorf("CreateOwnedMember() = (%v, %v), want (%v, %v)", inserted, err, tt.wantErr == nil, tt.wantErr)
+			}
+			assertForwarded("create", dns.creates)
+			dns.member, dns.claim = Record{}, Record{}
+
+			if err := instance.DeleteOwnedMember(ctx, member, metadata); !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeleteOwnedMember() = %v, want %v", err, tt.wantErr)
+			}
+			assertForwarded("delete", dns.deletes)
+		})
+	}
+}
+
+func TestCompactOwnershipForwardsAtomicReplacementOnlyInLegacyMode(t *testing.T) {
+	oldMember := stateTestMember(1)
+	newMember := oldMember
+	newMember.Target = "192.0.2.99"
+	oldClaim := stateTestMarker("stable", oldMember)
+	newClaim := stateTestMarker("stable", newMember)
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			backend := &atomicOwnedMemberTestDNS{stateTestDNS: &stateTestDNS{}}
+			wrapped, err := NewCompactOwnershipProvider(backend, "stable", "example.com", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrapped.legacy = legacy
+			err = wrapped.ReplaceOwnedMember(t.Context(), oldMember, oldClaim, newMember, newClaim)
+			if !legacy {
+				if !errors.Is(err, ErrAtomicOwnershipUnsupported) || backend.replaces != 0 {
+					t.Fatalf("compact replacement = %v, calls=%d; want unsupported and no call", err, backend.replaces)
+				}
+				return
+			}
+			if err != nil || backend.replaces != 1 || backend.writes != 0 ||
+				!SameRecordMember(backend.oldMember, oldMember) || backend.oldClaim.Target != oldClaim.Target ||
+				!SameRecordMember(backend.member, newMember) || backend.claim.Target != newClaim.Target {
+				t.Fatalf("legacy replacement = %v, calls=%d, separate writes=%d, old=%+v, new=%+v", err,
+					backend.replaces, backend.writes, backend.oldMember, backend.member)
+			}
+		})
+	}
+}
+
 type limitedStateTestDNS struct {
 	*stateTestDNS
 	valueBytes int
+}
+
+type migrationReadTestDNS struct {
+	*stateTestDNS
+	failName string
+	err      error
+}
+
+type migrationTXTOnlyStateDNS struct{ *stateTestDNS }
+
+func (d migrationTXTOnlyStateDNS) ListOwnershipState(ctx context.Context) ([]Record, error) {
+	records, err := d.List(ctx)
+	return slices.DeleteFunc(records, func(record Record) bool { return record.Type != RecordTypeTXT }), err
+}
+
+func (d *migrationReadTestDNS) ReadOwnershipMigrationRecord(ctx context.Context, name string) ([]Record, error) {
+	if name == d.failName {
+		return nil, d.err
+	}
+	records, err := d.List(ctx)
+	return slices.DeleteFunc(records, func(record Record) bool { return record.Hostname != name }), err
+}
+
+func TestMigrationChecksAllCompactDestinationsBeforeFirstWrite(t *testing.T) {
+	for _, destination := range []string{"later page", "manifest", "occupied page", "alias omitted from TXT snapshot"} {
+		t.Run(destination, func(t *testing.T) {
+			const owner = "local"
+			ctx := t.Context()
+			backend := &migrationReadTestDNS{stateTestDNS: &stateTestDNS{}, err: errors.New("destination read failed")}
+			entries := make([]OwnershipEntry, 0, 20)
+			for i := range 20 {
+				var opaque strings.Builder
+				for part := range 8 {
+					fmt.Fprintf(&opaque, "%x", sha256.Sum256(fmt.Appendf(nil, "member-%d-part-%d", i, part)))
+				}
+				member := stateTestMember(i)
+				marker := MemberOwnershipRecord(member.Hostname, 300, owner, member, map[string]string{"opaque": opaque.String()})
+				backend.records = append(backend.records, marker)
+				entries = append(entries, OwnershipEntry{Name: marker.Hostname, Value: marker.Target})
+			}
+			var adapter Provider = backend
+			if destination == "alias omitted from TXT snapshot" {
+				adapter = migrationTXTOnlyStateDNS{backend.stateTestDNS}
+			}
+			p, err := NewCompactOwnershipProvider(adapter, owner, "example.com", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := p.snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := p.planPublication(ctx, snapshot, entries)
+			if err != nil || len(plan.pages) < 2 {
+				t.Fatalf("fixture must plan multiple pages, got %d, %v", len(plan.pages), err)
+			}
+			backend.failName = plan.manifest.Hostname
+			wantErr := backend.err
+			if destination == "later page" {
+				backend.failName = plan.pages[1].Hostname
+			}
+			if destination == "occupied page" || destination == "alias omitted from TXT snapshot" {
+				backend.failName = ""
+				conflict := Record{Hostname: plan.pages[1].Hostname, Type: RecordTypeTXT, Target: "different payload", TTL: 300}
+				if destination == "alias omitted from TXT snapshot" {
+					conflict.Type = RecordTypeCNAME
+					conflict.Target = "keep.example.com"
+				}
+				backend.records = append(backend.records, conflict)
+				wantErr = ErrOwnershipState
+			}
+			before := slices.Clone(backend.records)
+			for _, apply := range []bool{false, true} {
+				held, err := p.PrepareOwnershipMigration(ctx, nil, apply)
+				if held || !errors.Is(err, wantErr) || backend.writes != 0 || !slices.EqualFunc(backend.records, before, RecordEquals) {
+					t.Fatalf("apply=%t migration got held=%t err=%v writes=%d records=%d", apply, held, err, backend.writes, len(backend.records))
+				}
+			}
+			backend.failName = ""
+			backend.records = backend.records[:len(entries)]
+			if err := p.MigrateOwnership(ctx); err != nil || backend.writes == 0 {
+				t.Fatalf("available destinations did not allow migration: %v, writes=%d", err, backend.writes)
+			}
+		})
+	}
 }
 
 func (d *limitedStateTestDNS) OwnershipTXTValueBytes() int { return d.valueBytes }
@@ -297,6 +477,111 @@ func TestCompactOwnershipSharedReleaseAndForeignProtection(t *testing.T) {
 	}
 	if err := b.Delete(ctx, stateTestMarker("b", member)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type sharedReleaseTestDNS struct {
+	*stateTestDNS
+	own, peer             Record
+	withdrawPeer          bool
+	withdrawn             bool
+	readError, writeError error
+	restoreAttempts       int
+}
+
+func (d *sharedReleaseTestDNS) List(ctx context.Context) ([]Record, error) {
+	if d.withdrawn && d.readError != nil {
+		return nil, d.readError
+	}
+	return d.stateTestDNS.List(ctx)
+}
+
+func (d *sharedReleaseTestDNS) Create(ctx context.Context, record Record) error {
+	if d.withdrawn {
+		d.restoreAttempts++
+		if d.writeError != nil {
+			return d.writeError
+		}
+	}
+	return d.stateTestDNS.Create(ctx, record)
+}
+
+func (d *sharedReleaseTestDNS) Delete(ctx context.Context, record Record) error {
+	if err := d.stateTestDNS.Delete(ctx, record); err != nil {
+		return err
+	}
+	if record.Target != d.own.Target {
+		return nil
+	}
+	d.withdrawn = true
+	if d.withdrawPeer {
+		return d.stateTestDNS.Delete(ctx, d.peer)
+	}
+	return nil
+}
+
+func TestSharedReleaseRechecksLegacyMarkersAfterWithdrawal(t *testing.T) {
+	readError := errors.New("ownership read failed")
+	writeError := errors.New("ownership publication failed")
+	for _, tc := range []struct {
+		name          string
+		hostnameClaim bool
+		withdrawPeer  bool
+		readError     error
+		writeError    error
+		wantError     error
+		wantAttempts  int
+	}{
+		{name: "remaining member claim"},
+		{name: "remaining hostname claim", hostnameClaim: true},
+		{name: "loss of last claim", withdrawPeer: true, wantAttempts: 1},
+		{name: "second snapshot fails", withdrawPeer: true, readError: readError, wantError: readError},
+		{name: "republication fails", withdrawPeer: true, writeError: writeError, wantError: writeError, wantAttempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			member := stateTestMember(1)
+			own := stateTestMarker("a", member)
+			own.TTL = 120
+			peer := stateTestMarker("b", member)
+			if tc.hostnameClaim {
+				peer = OwnershipRecord(member.Hostname, 300, "b", nil)
+			}
+			dns := &sharedReleaseTestDNS{
+				stateTestDNS: &stateTestDNS{records: []Record{member, own, peer}},
+				own:          own, peer: peer, withdrawPeer: tc.withdrawPeer,
+				readError: tc.readError, writeError: tc.writeError,
+			}
+			p, err := NewCompactOwnershipProvider(dns, "a", "example.com", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.legacy = true
+
+			retained, err := p.ReleaseSharedOwnership(ctx, member)
+			if retained != !tc.withdrawPeer || !errors.Is(err, tc.wantError) {
+				t.Fatalf("retained = %v, err = %v; want %v, %v", retained, err, !tc.withdrawPeer, tc.wantError)
+			}
+			if err != nil && (!strings.Contains(err.Error(), member.Hostname) || !strings.Contains(err.Error(), "may be left without an owner")) {
+				t.Fatalf("error did not identify the record and possible ownership loss: %v", err)
+			}
+			if dns.restoreAttempts != tc.wantAttempts {
+				t.Fatalf("restoration writes = %d; want %d", dns.restoreAttempts, tc.wantAttempts)
+			}
+			records, _ := dns.stateTestDNS.List(ctx)
+			want := []Record{member}
+			switch {
+			case !tc.withdrawPeer:
+				want = append(want, peer)
+			case tc.wantError == nil:
+				want = append(want, own)
+			}
+			if !slices.EqualFunc(records, want, func(a, b Record) bool {
+				return a.Hostname == b.Hostname && SameRecordMember(a, b) && a.TTL == b.TTL
+			}) {
+				t.Fatalf("records = %v; want %v", records, want)
+			}
+		})
 	}
 }
 
@@ -578,6 +863,124 @@ func TestCompactOwnershipCorruptOrForkedStatePreventsDataMutations(t *testing.T)
 			}
 			if writes != dns.writes {
 				t.Fatal("mutated DNS using ambiguous state")
+			}
+		})
+	}
+}
+
+// Two claims for one answer are the supported shared state, and they are also
+// what an uncertain verification can leave behind: a writer whose read-back
+// failed keeps its claim beside the other writer's. This pins why that is safe
+// in the per-host (legacy) layout a paired write uses: each owner can withdraw
+// only its own claim, the answer stays while the other claim covers it, and the
+// last claim's withdrawal lets the answer go.
+func TestTwoLegacyClaimsForOneAnswerAreWithdrawnOneAtATime(t *testing.T) {
+	ctx := context.Background()
+	dns := &stateTestDNS{}
+	a, b := stateTestProvider(t, dns, "a"), stateTestProvider(t, dns, "b")
+	a.legacy, b.legacy = true, true
+	member := stateTestMember(1)
+	if err := a.Create(ctx, member); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []*CompactOwnershipProvider{a, b} {
+		if err := p.Create(ctx, stateTestMarker(p.owner, member)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if released, err := a.ReleaseSharedOwnership(ctx, member); err != nil || !released {
+		t.Fatalf("first owner's release = %v, %v; want the answer retained for the second", released, err)
+	}
+	raw, _ := dns.List(ctx)
+	if !exactOwnershipRecordPresent(raw, member) || !exactOwnershipRecordPresent(raw, stateTestMarker("b", member)) {
+		t.Fatalf("records after the first release = %+v; want the answer and the second owner's claim", raw)
+	}
+	if exactOwnershipRecordPresent(raw, stateTestMarker("a", member)) {
+		t.Error("the first owner's claim survived its own release")
+	}
+	if released, err := b.ReleaseSharedOwnership(ctx, member); err != nil || released {
+		t.Fatalf("last owner's release = %v, %v; want no retention, so the caller deletes the answer", released, err)
+	}
+}
+
+// unreadableStateDNS fails at the write that stop matches, or stops answering
+// after it once reads more reads are done.
+type unreadableStateDNS struct {
+	*stateTestDNS
+	stop            func(Record) bool
+	unsent, refused bool
+	stopped         bool
+	reads           int
+}
+
+func (*unreadableStateDNS) ReportsWrites() {}
+
+func (d *unreadableStateDNS) Create(ctx context.Context, record Record) error {
+	if d.stop != nil && d.stop(record) {
+		d.stopped = true
+	}
+	if d.stopped && d.unsent {
+		return errors.New("connection refused")
+	}
+	ReportWrite(ctx)
+	if d.stopped && d.refused {
+		return errors.New("refused")
+	}
+	return d.stateTestDNS.Create(ctx, record)
+}
+
+func (d *unreadableStateDNS) List(ctx context.Context) ([]Record, error) {
+	if d.stopped {
+		if d.reads == 0 {
+			return nil, fmt.Errorf("%w: page unreadable: %w", ErrOwnershipState, ErrNotFound)
+		}
+		d.reads--
+	}
+	return d.stateTestDNS.List(ctx)
+}
+
+// Claims change with the manifest. The error of a failed withdrawal says which
+// side of that it happened on.
+func TestCompactOwnershipWithdrawalErrorsSayWhetherItCounts(t *testing.T) {
+	manifest := func(record Record) bool {
+		_, err := DecodeOwnershipManifest(record.Target)
+		return err == nil
+	}
+	for _, tc := range []struct {
+		name        string
+		dns         unreadableStateDNS
+		sent, known bool
+	}{
+		{"page unreadable", unreadableStateDNS{stop: func(record Record) bool { return !manifest(record) }}, false, true},
+		{"manifest never sent", unreadableStateDNS{stop: manifest, unsent: true}, false, true},
+		{"manifest refused", unreadableStateDNS{stop: manifest, refused: true}, false, false},
+		{"manifest unreadable", unreadableStateDNS{stop: manifest}, true, true},
+		{"new state unreadable", unreadableStateDNS{stop: manifest, reads: 1}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dns := &tc.dns
+			dns.stateTestDNS = &stateTestDNS{}
+			stop := dns.stop
+			dns.stop = nil
+			p, err := NewCompactOwnershipProvider(dns, "a", "example.com", slog.New(slog.DiscardHandler), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 2 {
+				if err = p.Create(t.Context(), stateTestMarker("a", stateTestMember(i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dns.stop = stop
+
+			err = p.Delete(t.Context(), stateTestMarker("a", stateTestMember(0)))
+
+			if sent, known := WriteSent(err); err == nil || !dns.stopped || sent != tc.sent || known != tc.known {
+				t.Fatalf("%v: sent = %t, known = %t; want %t, %t", err, sent, known, tc.sent, tc.known)
+			}
+			if errors.Is(err, ErrNotFound) {
+				t.Fatalf("%v: a page that was not found says nothing about the claim", err)
 			}
 		})
 	}

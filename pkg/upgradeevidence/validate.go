@@ -41,20 +41,34 @@ func (d document) validate() error {
 	if !validLabel(d.ProducerVersion) || !validLabel(d.InstanceID) || !validIdentity(d.Identity) {
 		return errors.New("invalid upgrade evidence producer version, instance ID or provider identity")
 	}
-	if d.Candidates == nil || d.Verified == nil || d.Finished != (len(d.Verified) == len(d.Candidates)) {
+	if d.Candidates == nil || d.Verified == nil || d.Finished != d.settled() {
 		return errors.New("invalid upgrade evidence progress")
 	}
 	if err := validateCandidates(d.Candidates); err != nil {
 		return err
 	}
+	if !validIndices(d.Verified, len(d.Candidates)) {
+		return errors.New("invalid upgrade evidence verification index")
+	}
+	if !validIndices(d.Skipped, len(d.Candidates)) || slices.ContainsFunc(d.Skipped, func(index int) bool {
+		_, verified := slices.BinarySearch(d.Verified, index)
+		return verified
+	}) {
+		return errors.New("invalid upgrade evidence skip index")
+	}
+	return nil
+}
+
+// validIndices requires sorted, unique candidate indices.
+func validIndices(indices []int, candidates int) bool {
 	last := -1
-	for _, index := range d.Verified {
-		if index <= last || index >= len(d.Candidates) {
-			return errors.New("invalid upgrade evidence verification index")
+	for _, index := range indices {
+		if index <= last || index >= candidates {
+			return false
 		}
 		last = index
 	}
-	return nil
+	return true
 }
 
 func validateCandidates(candidates []Candidate) error {

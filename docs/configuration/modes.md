@@ -36,22 +36,27 @@ dnsweaver reconciles names that a source declares or that it has a record of man
 
 **How ownership works:**
 
-When `ownership_tracking: true` (default), dnsweaver creates a TXT record alongside each DNS record to track ownership:
+With ownership tracking enabled, TXT-capable providers using `legacy` storage can identify each managed member. For example, an A record for instance `internal-mgr` has a marker like this:
 
 ```
 app.home.example.com       A      192.0.2.100
-_dnsweaver.app.home.example.com  TXT    "dnsweaver-id=abc123"
+_dnsweaver.app.home.example.com  TXT    "heritage=dnsweaver,instance=internal-mgr,record-target=MTkyLjAuMi4xMDA,record-type=A,record-version=2"
 ```
 
 With ownership tracking enabled and adoption disabled, dnsweaver checks ownership before deleting records when containers stop. [Technitium HTTPS companions](#technitium-https-companions) follow the record they accompany.
 
 !!! note "Providers Without TXT Support"
-    Some providers (AdGuard Home, Pi-hole, dnsmasq) cannot store TXT records, so dnsweaver
-    cannot write ownership markers there. On these providers managed mode relies on what the
-    running process created or adopted, and that memory is lost on restart. A record written
-    before a restart counts as unowned, and dnsweaver leaves it in place even when its type and
-    target match the instance's configured values and even after its workload goes away.
-    Matching the configured target alone does not grant authority over an existing record. See
+    AdGuard Home, Pi-hole, dnsmasq, OPNsense and pfSense have no ownership TXT records, so the
+    proof lives somewhere else: in the instance's own file (dnsmasq, Pi-hole file mode, AdGuard
+    Home) or in a marker written with each row (OPNsense, pfSense, Pi-hole API mode). Those
+    providers keep ownership across a restart. A record that carries no such proof, such as one
+    3.x wrote into a shared file, counts as unowned. dnsweaver leaves it in place even when its
+    type and target match the instance's configured values and even after its workload goes away.
+    Matching the configured target alone does not grant authority over an existing record.
+
+    UniFi and OVHcloud store ownership TXT records, and also need a persistent `STATE_DIR` for the
+    IDs of the records they create. Without it dnsweaver adds no new workload records
+    there. It still manages records that already have an ownership TXT record. See
     [Records Left Behind by a Restart](multi-instance.md#records-left-behind-by-a-restart) for
     how to clean such records up, and each provider's documentation for details.
 
@@ -77,7 +82,8 @@ In this mode, for each record type at a managed name:
 - At a managed name, authoritative mode can remove an undeclared non-TXT record of the managed type, including one you added by hand. On providers with shared ownership, dnsweaver keeps the answer while another instance still has a claim on it.
 - When the last source declaration disappears, the same rule applies. Deleting a TXT value still requires proof that dnsweaver owns that value.
 - A pre-existing record whose type cannot coexist with the configured one (for example a CNAME where an A record is configured, or the reverse) is deleted and replaced by the configured record. With ownership tracking enabled, managed mode replaces a conflicting A, AAAA or CNAME record only if dnsweaver owns that record or adoption is enabled for the declaration. With ownership tracking disabled, managed mode can replace a hand-made record even when adoption is off. Additive mode never replaces it.
-- Authoritative mode takes over a matching non-TXT record without adoption. An existing TXT value needs ownership evidence or permitted adoption before dnsweaver can manage it.
+- When the target of a CNAME that dnsweaver owns changes, AdGuard Home, Cloudflare, dnsmasq, RFC 2136, Route 53 and Technitium replace it in one step. On the other providers dnsweaver deletes the old CNAME and then creates the new one, so the name has no answer for a moment. Where dnsweaver could not confirm that it created the new one, such as on UniFi or OVHcloud without `STATE_DIR`, it keeps the old CNAME and says so. If the create fails, it tries to put the old CNAME back and reports a restore that failed or that it could not confirm. After a failed replacement, check the answer your server gives. Additive mode changes the target only where the provider can do it in one step.
+- Authoritative mode can take over a matching non-TXT record without adoption. With ownership tracking on, [webhooks require proof for each A, AAAA, CNAME and SRV record at a name with a hostname-only marker](../providers/webhook.md#review-records-with-hostname-only-ownership) even when you enable adoption or use authoritative mode. An existing TXT value needs ownership evidence or permitted adoption before dnsweaver can manage it.
 
 **What it leaves alone:**
 
@@ -86,7 +92,7 @@ In this mode, for each record type at a managed name:
 - TXT values dnsweaver cannot prove it owns.
 - Record types the provider does not support.
 
-**Restart on providers without TXT support.** AdGuard Home, Pi-hole and dnsmasq cannot store ownership markers. After a restart, authoritative mode has no record of what the previous process wrote. A record written before the restart at a name that no source declares any more therefore stays until you remove it, as in managed mode (see [Records Left Behind by a Restart](multi-instance.md#records-left-behind-by-a-restart)). Names that sources still declare are fully reconciled, including undeclared records beside them.
+**After a restart.** dnsmasq, Pi-hole file mode and AdGuard Home keep dnsweaver's records in a file or filter list that only this instance writes. After a restart dnsweaver reads that file back, so it removes a record whose name no source declares any more. Pi-hole API mode, OPNsense and pfSense mark each row they write and list those rows after a restart. UniFi and OVHcloud read their ownership TXT records and the file of record IDs in `STATE_DIR`. Records that dnsweaver 3.x wrote into a shared file or as AdGuard rewrites are not in the owned file; see [Upgrading to 4.0](../upgrading/4.0.md).
 
 **When to use:**
 
@@ -97,7 +103,7 @@ In this mode, for each record type at a managed name:
 **Safeguards:**
 
 - Removals wait while source or provider discovery is incomplete, and the mass-removal circuit breaker applies as in managed mode
-- `DNSWEAVER_CLEANUP_ORPHANS=false` leaves undeclared records in place. Updates still run. On providers without in-place updates, changing a CNAME target deletes the old record before creating its replacement.
+- `DNSWEAVER_CLEANUP_ORPHANS=false` leaves undeclared records in place. Updates still run, including a changed target of a CNAME that dnsweaver owns, even where that means deleting the old CNAME first. A provider that cannot confirm the new CNAME keeps the old target, and additive mode changes it only in one step.
 - TXT ownership records are still created for audit trail
 - Dry-run mode (`DNSWEAVER_DRY_RUN=true`) logs what would be deleted
 
@@ -107,7 +113,7 @@ With `AUTO_HTTPS_RECORDS` enabled (the default), removing the last address recor
 
 ## Additive Mode
 
-**Behavior:** dnsweaver only creates records, never deletes them — even for stopped containers.
+**Behavior:** dnsweaver adds records and leaves them in place when a workload stops. It can still retarget an owned CNAME if the provider can confirm the update in place.
 
 ```yaml
 - name: public-dns
@@ -174,9 +180,9 @@ These global settings interact with operational modes:
 
 | Setting | Effect |
 |---------|--------|
-| `DNSWEAVER_CLEANUP_ORPHANS` | `false` leaves undeclared records in place. Updates still run. On providers without in-place updates, changing a CNAME target deletes the old record before creating its replacement. |
+| `DNSWEAVER_CLEANUP_ORPHANS` | `false` leaves undeclared records in place. Updates still run, including a changed target of a CNAME that dnsweaver owns, even where that means deleting the old CNAME first. A provider that cannot confirm the new CNAME keeps the old target, and additive mode changes it only in one step. |
 | `DNSWEAVER_CLEANUP_ON_STOP` | Docker only: if `false`, retain records for every existing container until removal. With the default `true`, paused and restarting containers still count as running. Proxmox and Incus use their own state filters. |
-| `DNSWEAVER_OWNERSHIP_TRACKING` | If `false`, dnsweaver can't distinguish its own records from others |
+| `DNSWEAVER_OWNERSHIP_TRACKING` | If `false`, dnsweaver no longer creates ownership TXT records for its answers. It can still withdraw or restore one that exists when it changes or deletes that answer. Providers that mark rows, keep IDs or use their own file can still prove which records are theirs after a restart. On the others, managed mode can change or remove a record you added by hand. |
 | `DNSWEAVER_ADOPT_EXISTING` | Sets the default for adopting existing records in managed mode. With ownership tracking on and adoption off, dnsweaver skips unowned address records and conflicting CNAMEs. [Technitium HTTPS companions](#technitium-https-companions) follow the managed record they accompany. |
 | `DNSWEAVER_{NAME}_ADOPT_EXISTING` | Overrides the global adoption policy for one provider instance. |
 | `DNSWEAVER_{NAME}_ADOPT_EXISTING_ALLOW_OVERRIDES` | Lets workload labels enable adoption for one provider instance. Defaults to `false`. Workload labels may always disable adoption. |

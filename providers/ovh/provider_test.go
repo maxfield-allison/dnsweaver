@@ -123,7 +123,11 @@ func TestProvider_List(t *testing.T) {
 		}
 		// Record list by type.
 		ft := r.URL.Query().Get("fieldType")
-		_ = json.NewEncoder(w).Encode(byType[ft])
+		ids := byType[ft]
+		if ids == nil {
+			ids = []int64{}
+		}
+		_ = json.NewEncoder(w).Encode(ids)
 	})
 	defer srv.Close()
 
@@ -215,7 +219,7 @@ func TestProvider_CreateSRV(t *testing.T) {
 
 	p := testProvider(t, srv.URL)
 	err := p.Create(context.Background(), provider.Record{
-		Hostname: "_minecraft._tcp.example.com",
+		Hostname: "_minecraft._tcp.Example.COM",
 		Type:     provider.RecordTypeSRV,
 		Target:   "mc.example.com",
 		SRV:      &provider.SRVData{Priority: 10, Weight: 20, Port: 25565},
@@ -225,6 +229,9 @@ func TestProvider_CreateSRV(t *testing.T) {
 	}
 	if created.Target != "10 20 25565 mc.example.com" {
 		t.Errorf("unexpected SRV target: %q", created.Target)
+	}
+	if created.SubDomain != "_minecraft._tcp" {
+		t.Errorf("subdomain = %q, want _minecraft._tcp", created.SubDomain)
 	}
 }
 
@@ -295,59 +302,6 @@ func TestProvider_Delete_NotFound(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestProvider_ApexSkipsSameValueAtAnotherName(t *testing.T) {
-	for _, method := range []string{http.MethodDelete, http.MethodPut} {
-		for _, present := range []bool{false, true} {
-			t.Run(method+"/present="+strconv.FormatBool(present), func(t *testing.T) {
-				var writes []string
-				srv := ovhMux(t, func(w http.ResponseWriter, r *http.Request) {
-					switch {
-					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/record"):
-						ids := []int64{41}
-						if present {
-							ids = append(ids, 42)
-						}
-						_ = json.NewEncoder(w).Encode(ids)
-					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/record/41"):
-						_ = json.NewEncoder(w).Encode(ovhRecord{ID: 41, SubDomain: "app", FieldType: "A", Target: "192.0.2.10"})
-					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/record/42"):
-						_ = json.NewEncoder(w).Encode(ovhRecord{ID: 42, FieldType: "A", Target: "192.0.2.10"})
-					case r.Method == method || strings.HasSuffix(r.URL.Path, "/refresh"):
-						writes = append(writes, r.URL.Path)
-						w.WriteHeader(http.StatusOK)
-					default:
-						t.Errorf("unexpected call: %s %s", r.Method, r.URL.Path)
-					}
-				})
-				defer srv.Close()
-
-				p := testProvider(t, srv.URL)
-				apex := provider.Record{Hostname: "example.com", Type: provider.RecordTypeA, Target: "192.0.2.10"}
-				var err, wantErr error
-				if method == http.MethodDelete {
-					err = p.Delete(t.Context(), apex)
-				} else {
-					desired := apex
-					desired.Target = "192.0.2.20"
-					err = p.Update(t.Context(), apex, desired)
-					if !present {
-						wantErr = provider.ErrNotFound
-					}
-				}
-				if !errors.Is(err, wantErr) {
-					t.Errorf("error = %v, want %v", err, wantErr)
-				}
-				if !present && len(writes) != 0 {
-					t.Fatalf("missing apex caused writes: %v", writes)
-				}
-				if present && (len(writes) != 2 || !strings.HasSuffix(writes[0], "/record/42") || !strings.HasSuffix(writes[1], "/refresh")) {
-					t.Fatalf("writes = %v, want only apex record 42 then refresh", writes)
-				}
-			})
-		}
 	}
 }
 
@@ -527,5 +481,62 @@ func TestFactory_InvalidConfig(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error for incomplete config")
+	}
+}
+
+func TestProvider_Delete_ApexLeavesSameValueAtAnotherName(t *testing.T) {
+	// The apex lookup sends no subdomain filter, so the listing holds every A
+	// record in the zone. The "app" record has the lower ID and the same value.
+	f := newZoneFixture(t)
+	f.zone.seed(7, "app", "A", "10.0.0.1")
+	f.zone.seed(8, "", "A", "10.0.0.1")
+	p := f.providerWith("", "")
+
+	err := p.Delete(context.Background(), provider.Record{Hostname: "example.com", Type: provider.RecordTypeA, Target: "10.0.0.1"})
+	if err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+
+	if _, held := f.zone.get(7); !held {
+		t.Error("deleting the apex record deleted the record at app")
+	}
+	if _, held := f.zone.get(8); held {
+		t.Error("the apex record was not deleted")
+	}
+}
+
+func TestProvider_ApexUpdateAndAbsentApexLeaveSameValueAtAnotherName(t *testing.T) {
+	for _, operation := range []string{"update", "update absent", "delete absent"} {
+		t.Run(operation, func(t *testing.T) {
+			f := newZoneFixture(t)
+			f.zone.seed(7, "app", "A", "10.0.0.1")
+			if operation == "update" {
+				f.zone.seed(8, "", "A", "10.0.0.1")
+			}
+			p := f.providerWith("", "")
+			existing := provider.Record{Hostname: "example.com", Type: provider.RecordTypeA, Target: "10.0.0.1"}
+			var err error
+			switch operation {
+			case "delete absent":
+				err = p.Delete(t.Context(), existing)
+			default:
+				desired := existing
+				desired.Target = "10.0.0.2"
+				err = p.Update(t.Context(), existing, desired)
+			}
+			if operation == "update absent" {
+				if !errors.Is(err, provider.ErrNotFound) {
+					t.Errorf("Update absent apex = %v, want ErrNotFound", err)
+				}
+			} else if err != nil {
+				t.Error(err)
+			}
+			if app, ok := f.zone.get(7); !ok || app.SubDomain != "app" || app.Target != "10.0.0.1" {
+				t.Errorf("sibling = %+v, present %t, want app with 10.0.0.1", app, ok)
+			}
+			if apex, ok := f.zone.get(8); operation == "update" && (!ok || apex.SubDomain != "" || apex.Target != "10.0.0.2") {
+				t.Errorf("apex = %+v, present %t, want apex with 10.0.0.2", apex, ok)
+			}
+		})
 	}
 }

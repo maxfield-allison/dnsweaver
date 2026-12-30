@@ -6,10 +6,12 @@
 // Usage:
 //
 //	PDNS_URL=http://localhost:8081 PDNS_KEY=secret123 PDNS_ZONE=example.test \
-//	    go test -tags integration -v ./providers/powerdns/
+//	    PDNS_DNS=localhost:53 go test -tags integration -v ./providers/powerdns/
 //
 // The configured zone must already exist on the server (the provider never
-// creates zones). The test cleans up the records it creates.
+// creates zones), and the server must run with dnsupdate=yes: every write is a
+// signed DNS UPDATE to PDNS_DNS, and the provider creates its own TSIG key.
+// The test cleans up the records it creates.
 package powerdns
 
 import (
@@ -22,11 +24,14 @@ import (
 
 func itProvider(t *testing.T) (*Provider, string) {
 	t.Helper()
-	url, key, zone := os.Getenv("PDNS_URL"), os.Getenv("PDNS_KEY"), os.Getenv("PDNS_ZONE")
-	if url == "" || key == "" || zone == "" {
-		t.Skip("set PDNS_URL, PDNS_KEY, PDNS_ZONE to run integration tests")
+	url, key, zone, dnsAddr := os.Getenv("PDNS_URL"), os.Getenv("PDNS_KEY"), os.Getenv("PDNS_ZONE"), os.Getenv("PDNS_DNS")
+	if url == "" || key == "" || zone == "" || dnsAddr == "" {
+		t.Skip("set PDNS_URL, PDNS_KEY, PDNS_ZONE, PDNS_DNS to run integration tests")
 	}
-	p, err := New("pdns-it", &Config{URL: url, APIKey: key, Zone: zone, ServerID: "localhost", TTL: 120})
+	if os.Getenv("PDNS_DNSUPDATE") == "no" {
+		t.Skip("this server runs with dnsupdate=no")
+	}
+	p, err := New("pdns-it", &Config{URL: url, APIKey: key, Zone: zone, ServerID: "localhost", TTL: 120, DNSUpdateServer: dnsAddr})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

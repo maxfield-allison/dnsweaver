@@ -153,7 +153,7 @@ func TestConvertFileProvider(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg, errs := convertFileProvider(tt.input, tt.defaultTTL)
+			cfg, errs := convertFileProvider(tt.input, tt.defaultTTL, true)
 
 			if len(errs) != tt.wantErrCnt {
 				t.Errorf("error count = %d, want %d; errors: %v", len(errs), tt.wantErrCnt, errs)

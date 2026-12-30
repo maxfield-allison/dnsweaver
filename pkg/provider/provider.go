@@ -89,7 +89,7 @@ func MakeOwnershipValue(instanceID string, metadata map[string]string) string {
 	return b.String()
 }
 
-// ParseOwnershipValue parses an ownership TXT record value.
+// ParseOwnershipValue parses an ownership TXT record with an unambiguous owner.
 // Returns whether the record is a dnsweaver ownership record, the instance ID (if present),
 // and any additional metadata key-value pairs.
 // Examples:
@@ -99,35 +99,86 @@ func MakeOwnershipValue(instanceID string, metadata map[string]string) string {
 //	"heritage=dnsweaver,instance=pi5-dns,proxied=true" -> (true, "pi5-dns", {"proxied": "true"})
 //	"some other value"                               -> (false, "", nil)
 func ParseOwnershipValue(value string) (isOwned bool, instanceID string, metadata map[string]string) {
-	if !strings.HasPrefix(value, ownershipHeritage) {
+	if !IsDnsweaverOwned(value) {
 		return false, "", nil
 	}
 	rest := value[len(ownershipHeritage):]
 	if rest == "" {
 		return true, "", nil
 	}
-	if !strings.HasPrefix(rest, ",") {
-		return false, "", nil
-	}
 	// Parse comma-separated key=value pairs
-	for _, part := range strings.Split(rest[1:], ",") {
-		kv := strings.SplitN(part, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		switch kv[0] {
-		case keyInstance:
-			instanceID = kv[1]
-		case keyHeritage:
-			// Skip reserved key
+	instanceSeen, cut, cutAtEnd, aboutMember := false, false, false, false
+	for _, field := range OwnershipFields(rest[1:]) {
+		cut = cut || !field.Assigned
+		_, end, continued := cutLast(field.Value, ",")
+		cutAtEnd = continued && startsOwnershipKey(end)
+		switch {
+		case !field.Assigned || field.Name == keyHeritage:
+			// Reserved, or a part that says nothing.
+		case field.Name == keyInstance:
+			// A missing instance tag is the legacy format. An explicit empty
+			// tag must never be mistaken for that legacy owner.
+			if instanceSeen || field.Value == "" {
+				return false, "", nil
+			}
+			instanceSeen = true
+			instanceID = field.Value
 		default:
+			about := isMemberOwnershipKey(field.Name)
+			if _, duplicate := metadata[field.Name]; duplicate && about {
+				return false, "", nil
+			}
 			if metadata == nil {
 				metadata = make(map[string]string)
 			}
-			metadata[kv[0]] = kv[1]
+			metadata[field.Name] = field.Value
+			aboutMember = aboutMember || about
 		}
 	}
+	if _, versioned := metadata[keyRecordVersion]; cut || (cutAtEnd || aboutMember) && !versioned {
+		// dnsweaver writes every field with a value, and a version with the
+		// fields about a record. A marker that was cut off must not pass for
+		// an old one, which covers the whole name.
+		if metadata == nil {
+			metadata = make(map[string]string)
+		}
+		metadata[keyRecordVersion] = ""
+	}
 	return true, instanceID, metadata
+}
+
+// OwnershipField is one field of a marker as it is written. A part without "="
+// is not assigned.
+type OwnershipField struct {
+	Name, Value string
+	Assigned    bool
+}
+
+// OwnershipFields splits a marker into its fields, in their order and with
+// repeated ones. A record setting is written as it is, so its value can contain
+// a comma: a part without "=" after a setting belongs to that setting.
+func OwnershipFields(marker string) []OwnershipField {
+	var fields []OwnershipField
+	for part := range strings.SplitSeq(marker, ",") {
+		name, value, assigned := strings.Cut(part, "=")
+		if last := len(fields) - 1; !assigned && last >= 0 && fields[last].isSetting() {
+			fields[last].Value += "," + part
+			continue
+		}
+		fields = append(fields, OwnershipField{Name: name, Value: value, Assigned: assigned})
+	}
+	return fields
+}
+
+func (f OwnershipField) isSetting() bool {
+	return f.Assigned && f.Name != keyHeritage && f.Name != keyInstance && !isMemberOwnershipKey(f.Name)
+}
+
+func cutLast(text, separator string) (before, after string, found bool) {
+	if i := strings.LastIndex(text, separator); i >= 0 {
+		return text[:i], text[i+len(separator):], true
+	}
+	return text, "", false
 }
 
 // MatchesOwnership checks if a TXT record value matches our instance's ownership.
@@ -141,11 +192,11 @@ func MatchesOwnership(value, ourInstanceID string) bool {
 	return recordInstanceID == ourInstanceID
 }
 
-// IsDnsweaverOwned checks if a TXT record value indicates ownership by any dnsweaver instance.
-// This is used for discovery/recovery regardless of which instance created the record.
+// IsDnsweaverOwned recognizes the ownership format even when its owner fields
+// are ambiguous. Callers must separately validate a marker before using it
+// as authority.
 func IsDnsweaverOwned(value string) bool {
-	isOwned, _, _ := ParseOwnershipValue(value)
-	return isOwned
+	return value == ownershipHeritage || strings.HasPrefix(value, ownershipHeritage+",")
 }
 
 // MakeMemberOwnershipValue returns a versioned ownership marker for one DNS
@@ -183,7 +234,7 @@ func MakeMemberOwnershipValue(instanceID string, record Record, metadata map[str
 func ParseMemberOwnershipValue(value string) (isOwned bool, instanceID string, member *Record, metadata map[string]string) {
 	isOwned, instanceID, fields := ParseOwnershipValue(value)
 	if !isOwned {
-		return false, "", nil, nil
+		return IsDnsweaverOwned(value), "", nil, nil
 	}
 	if fields[keyRecordVersion] != memberOwnershipVersion {
 		return true, instanceID, nil, fields
@@ -336,19 +387,32 @@ func parseOwnershipUint16(value string) (uint16, bool) {
 	return uint16(parsed), err == nil
 }
 
+// startsOwnershipKey reports whether text can be the start of a field that
+// dnsweaver writes itself.
+func startsOwnershipKey(text string) bool {
+	const prefix = "record-"
+	return strings.HasPrefix(text, prefix) || text == prefix[:min(len(text), len(prefix))]
+}
+
+func isMemberOwnershipKey(key string) bool {
+	switch key {
+	case keyRecordVersion, keyRecordType, keyRecordTarget,
+		keyRecordSRVPriority, keyRecordSRVWeight, keyRecordSRVPort,
+		keyRecordHTTPSPriority, keyRecordHTTPSTargetName, keyRecordHTTPSALPN,
+		keyRecordMXPreference:
+		return true
+	default:
+		return false
+	}
+}
+
 func stripMemberOwnershipFields(fields map[string]string) map[string]string {
 	if len(fields) == 0 {
 		return nil
 	}
 	metadata := make(map[string]string, len(fields))
 	for key, value := range fields {
-		switch key {
-		case keyRecordVersion, keyRecordType, keyRecordTarget,
-			keyRecordSRVPriority, keyRecordSRVWeight, keyRecordSRVPort,
-			keyRecordHTTPSPriority, keyRecordHTTPSTargetName, keyRecordHTTPSALPN,
-			keyRecordMXPreference:
-			continue
-		default:
+		if !isMemberOwnershipKey(key) {
 			metadata[key] = value
 		}
 	}
@@ -577,7 +641,7 @@ func OwnershipRecordName(hostname string) string {
 // IsOwnershipRecord returns true if the hostname is an ownership TXT record.
 func IsOwnershipRecord(hostname string) bool {
 	return len(hostname) > len(OwnershipPrefix)+1 &&
-		hostname[:len(OwnershipPrefix)+1] == OwnershipPrefix+"."
+		strings.EqualFold(hostname[:len(OwnershipPrefix)+1], OwnershipPrefix+".")
 }
 
 // ExtractHostnameFromOwnership extracts the original hostname from an ownership record name.

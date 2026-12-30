@@ -1,0 +1,1 @@
+Set `DNSWEAVER_{NAME}_REQUIRE_SELECTION=true` to require workloads to name a provider before publishing there. Enabling it keeps existing answers for matching unlabelled workloads. Select another instance to move a record.

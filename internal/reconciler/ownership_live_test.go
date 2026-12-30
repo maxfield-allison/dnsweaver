@@ -111,7 +111,7 @@ func liveNative(cfg liveOwnershipConfig) (provider.Provider, error) {
 			client.Transport = liveHTTPTrace{transport, filepath.Join(cfg.Output, fmt.Sprintf("http-%d.jsonl", os.Getpid()))}
 			opts = append(opts, cloudflare.WithProviderHTTPClient(client))
 		}
-		return cloudflare.New("live", &cloudflare.Config{Zone: cfg.Zone, ZoneID: cfg.ZoneID, Token: strings.TrimSpace(string(token)), TTL: 300}, opts...)
+		return cloudflare.New("live", &cloudflare.Config{Zone: cfg.Zone, ZoneID: cfg.ZoneID, Token: strings.TrimSpace(string(token)), TTL: 300, InstanceID: cfg.Owners[cfg.Actor]}, opts...)
 	case "technitium":
 		return technitium.New("live", &technitium.Config{URL: cfg.URL, Zone: cfg.Zone, Token: strings.TrimSpace(string(token)), TTL: 300, AutoHTTPSRecords: cfg.AutoHTTPS, AutoHTTPSALPN: "h2"}, technitium.WithProviderLogger(quietLogger()))
 	default:

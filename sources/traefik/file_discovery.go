@@ -24,10 +24,9 @@ import (
 //
 // Returns extracted hostnames with router context.
 func (p *Parser) DiscoverFromFiles(ctx context.Context, paths []string, pattern string) ([]HostnameExtraction, error) {
-	// Split pattern into individual patterns (comma-separated)
-	patterns := strings.Split(pattern, ",")
-	for i := range patterns {
-		patterns[i] = strings.TrimSpace(patterns[i])
+	patterns, err := parseFilePatterns(pattern)
+	if err != nil {
+		return nil, err
 	}
 
 	var allFiles []string
@@ -88,6 +87,24 @@ func (p *Parser) DiscoverFromFiles(ctx context.Context, paths []string, pattern 
 	}
 
 	return allExtractions, nil
+}
+
+// ValidateFilePattern checks every component of a Traefik file pattern.
+func ValidateFilePattern(pattern string) error {
+	_, err := parseFilePatterns(pattern)
+	return err
+}
+
+func parseFilePatterns(pattern string) ([]string, error) {
+	patterns := strings.Split(pattern, ",")
+	for i, item := range patterns {
+		patterns[i] = strings.TrimSpace(item)
+		// Match validates the glob syntax regardless of whether the name matches.
+		if _, err := filepath.Match(patterns[i], ""); err != nil {
+			return nil, fmt.Errorf("invalid file pattern at position %d: %w", i+1, err)
+		}
+	}
+	return patterns, nil
 }
 
 // findFilesInDir finds all files matching the patterns in a directory.

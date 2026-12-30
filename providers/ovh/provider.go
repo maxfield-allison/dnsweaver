@@ -3,11 +3,14 @@ package ovh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
@@ -21,6 +24,14 @@ type Provider struct {
 	client     *Client
 	httpClient *http.Client
 	logger     *slog.Logger
+
+	// stateDir and instanceID locate the file of record IDs this instance
+	// created (see owned.go). An empty stateDir means no ID is kept.
+	stateDir   string
+	instanceID string
+
+	refreshMu      sync.Mutex
+	pendingRefresh string // used only without STATE_DIR
 }
 
 // ProviderOption is a functional option for configuring the Provider.
@@ -62,6 +73,9 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 		endpoint: config.Endpoint,
 		ttl:      config.TTL,
 		logger:   slog.Default(),
+
+		stateDir:   config.StateDir,
+		instanceID: config.InstanceID,
 	}
 
 	for _, opt := range opts {
@@ -115,7 +129,7 @@ func (p *Provider) Identity() provider.ProviderIdentity {
 	return provider.ProviderIdentity{
 		Type:     "ovh",
 		Endpoint: p.endpoint,
-		Zone:     p.zone,
+		Zone:     provider.NormalizeZone(p.zone),
 	}
 }
 
@@ -159,7 +173,10 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 		}
 
 		for _, id := range ids {
-			rec, err := p.client.GetRecord(ctx, p.zone, id)
+			rec, err := p.client.getListedRecord(ctx, p.zone, id, fieldType, "")
+			if errors.Is(err, provider.ErrNotFound) {
+				continue // removed since the listing
+			}
 			if err != nil {
 				return nil, fmt.Errorf("getting %s record %d: %w", fieldType, id, err)
 			}
@@ -176,38 +193,32 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
-// Create adds a new DNS record.
-func (p *Provider) Create(ctx context.Context, record provider.Record) error {
-	ttl := p.effectiveTTL(record.TTL)
-	subDomain := p.toSubDomain(record.Hostname)
+// IdentifiesRows implements provider.RowIdentifier: OVH gives every record an ID.
+func (p *Provider) IdentifiesRows() {}
 
-	target, err := p.toOVHTarget(record)
+// Create adds a new DNS record. With STATE_DIR set, an A, AAAA or CNAME record
+// the zone already holds is reported as provider.ErrConflict.
+func (p *Provider) Create(ctx context.Context, record provider.Record) error {
+	inserted, err := p.CreateWithOutcome(ctx, record)
 	if err != nil {
 		return err
 	}
-
-	if _, err := p.client.CreateRecord(ctx, p.zone, string(record.Type), subDomain, target, ttl); err != nil {
-		return fmt.Errorf("creating %s record: %w", record.Type, err)
+	if !inserted {
+		return fmt.Errorf("creating %s record: %w", record.Type, provider.ErrConflict)
 	}
-
-	if err := p.client.RefreshZone(ctx, p.zone); err != nil {
-		return fmt.Errorf("refreshing zone after create: %w", err)
-	}
-
-	p.logger.Info("created record",
-		slog.String("provider", p.name),
-		slog.String("hostname", record.Hostname),
-		slog.String("type", string(record.Type)),
-		slog.String("target", target),
-		slog.Int("ttl", ttl),
-	)
-
 	return nil
 }
 
-// Delete removes a DNS record.
+// Delete removes a DNS record. Without STATE_DIR it removes the record that
+// matches by name, type and value, and by ID when the caller knows it. With
+// STATE_DIR set, a data record is removed only by an ID the file names, and
+// only while OVH still holds it as the record dnsweaver wrote.
 func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
-	rec, err := p.findRecord(ctx, record)
+	if p.tracksRecordID(record) {
+		return p.deleteOwned(ctx, record)
+	}
+
+	rec, err := p.storedRecord(ctx, record)
 	if err != nil {
 		return err
 	}
@@ -219,12 +230,14 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 		return nil // Record doesn't exist, nothing to delete.
 	}
 
-	if err := p.client.DeleteRecord(ctx, p.zone, rec.ID); err != nil {
+	if err := p.stageChange(ctx, func() error {
+		return p.client.DeleteRecord(ctx, p.zone, rec.ID)
+	}); err != nil {
 		return fmt.Errorf("deleting %s record: %w", record.Type, err)
 	}
 
-	if err := p.client.RefreshZone(ctx, p.zone); err != nil {
-		return fmt.Errorf("refreshing zone after delete: %w", err)
+	if _, err := p.refreshPending(ctx); err != nil {
+		return provider.OutcomeUnknown(fmt.Errorf("refreshing zone after delete: %w", err))
 	}
 
 	p.logger.Info("deleted record",
@@ -240,7 +253,14 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 // Update modifies an existing DNS record in place.
 // This implements the provider.Updater interface for native update support.
 func (p *Provider) Update(ctx context.Context, existing, desired provider.Record) error {
-	rec, err := p.findRecord(ctx, existing)
+	var rec *ovhRecord
+	var err error
+	if p.tracksRecordID(existing) {
+		rec, err = p.updateTarget(ctx, existing)
+	}
+	if err == nil && rec == nil {
+		rec, err = p.findRecord(ctx, existing)
+	}
 	if err != nil {
 		return err
 	}
@@ -256,12 +276,16 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 		return err
 	}
 
-	if err := p.client.UpdateRecord(ctx, p.zone, rec.ID, subDomain, target, ttl); err != nil {
+	provider.ReportRow(ctx, desired, recordID(rec.ID))
+	if err := p.stageChange(ctx, func() error {
+		return p.client.UpdateRecord(ctx, p.zone, rec.ID, subDomain, target, ttl)
+	}); err != nil {
 		return fmt.Errorf("updating %s record: %w", desired.Type, err)
 	}
+	p.refreshEntry(ctx, rec.ID, desired)
 
-	if err := p.client.RefreshZone(ctx, p.zone); err != nil {
-		return fmt.Errorf("refreshing zone after update: %w", err)
+	if _, err := p.refreshPending(ctx); err != nil {
+		return provider.OutcomeUnknown(fmt.Errorf("refreshing zone after update: %w", err))
 	}
 
 	p.logger.Info("updated record",
@@ -276,11 +300,41 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 	return nil
 }
 
+// storedRecord returns the row that record names by ID, while it still holds
+// that record. Another row with the same content was written by somebody else.
+// Without an ID it is any row that holds the record.
+func (p *Provider) storedRecord(ctx context.Context, record provider.Record) (*ovhRecord, error) {
+	if record.ProviderID == "" {
+		return p.findRecord(ctx, record)
+	}
+	id, err := strconv.ParseInt(record.ProviderID, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("%q is not a record ID: %w", record.ProviderID, err)
+	}
+	rec, err := p.client.GetRecord(ctx, p.zone, id)
+	if errors.Is(err, provider.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading record %d: %w", id, err)
+	}
+	target, err := p.toOVHTarget(record)
+	if err != nil {
+		return nil, fmt.Errorf("rendering record target: %w", err)
+	}
+	if rec.FieldType != string(record.Type) || !strings.EqualFold(rec.SubDomain, p.toSubDomain(record.Hostname)) ||
+		!ovhTargetsEqual(record.Type, rec.Target, target) {
+		return nil, fmt.Errorf("record %d no longer holds %s %s: %w", id, record.Type, record.Hostname, provider.ErrConflict)
+	}
+	return rec, nil
+}
+
 // findRecord locates the OVH record matching the given record's hostname, type,
 // and (when set) target. Returns nil if no match is found.
 func (p *Provider) findRecord(ctx context.Context, record provider.Record) (*ovhRecord, error) {
 	subDomain := p.toSubDomain(record.Hostname)
-	ids, err := p.client.ListRecordIDs(ctx, p.zone, string(record.Type), subDomain)
+	subDomainFilter := exactLookupSubDomainFilter(subDomain)
+	ids, err := p.client.ListRecordIDs(ctx, p.zone, string(record.Type), subDomainFilter)
 	if err != nil {
 		return nil, fmt.Errorf("finding record: %w", err)
 	}
@@ -294,11 +348,14 @@ func (p *Provider) findRecord(ctx context.Context, record provider.Record) (*ovh
 	}
 
 	for _, id := range ids {
-		rec, err := p.client.GetRecord(ctx, p.zone, id)
+		rec, err := p.client.getListedRecord(ctx, p.zone, id, string(record.Type), subDomainFilter)
+		if errors.Is(err, provider.ErrNotFound) {
+			continue // removed since the listing
+		}
 		if err != nil {
 			return nil, fmt.Errorf("getting record %d: %w", id, err)
 		}
-		// An apex lookup has no subdomain filter and can return other names.
+		// The API subdomain filter can return other owners, so check the exact name.
 		if strings.EqualFold(rec.SubDomain, subDomain) && ovhTargetsEqual(record.Type, rec.Target, wantTarget) {
 			return rec, nil
 		}
@@ -358,6 +415,11 @@ func (p *Provider) toProviderRecord(rec *ovhRecord) provider.Record {
 // toOVHTarget renders the OVH target string for a record.
 // SRV records are encoded as "priority weight port target".
 func (p *Provider) toOVHTarget(record provider.Record) (string, error) {
+	if record.Type == provider.RecordTypeTXT &&
+		!provider.IsOwnershipRecord(normalizeName(record.Hostname)) && !provider.IsOwnershipStateRecord(record.Hostname) &&
+		(!utf8.ValidString(record.Target) || unquoteTXT(record.Target) != record.Target) {
+		return "", fmt.Errorf("the OVH API cannot store a workload TXT value with invalid UTF-8 or surrounding double quotes losslessly")
+	}
 	if record.Type == provider.RecordTypeSRV {
 		if record.SRV == nil {
 			return "", fmt.Errorf("creating SRV record: SRV data is required")
@@ -380,17 +442,8 @@ func (p *Provider) effectiveTTL(recordTTL int) int {
 // toSubDomain converts an FQDN into an OVH subdomain relative to the zone.
 // Example (zone "example.com"): "app.example.com" -> "app", "example.com" -> "".
 func (p *Provider) toSubDomain(hostname string) string {
-	host := strings.TrimSuffix(hostname, ".")
-	zone := strings.TrimSuffix(p.zone, ".")
-
-	if host == zone {
-		return ""
-	}
-	if suffix := "." + zone; strings.HasSuffix(host, suffix) {
-		return strings.TrimSuffix(host, suffix)
-	}
-	// Already relative (or outside the zone); return as-is.
-	return host
+	subdomain, _ := provider.ZoneRelativeName(p.zone, hostname)
+	return subdomain
 }
 
 // toFQDN converts an OVH subdomain into an FQDN within the zone.
@@ -436,4 +489,11 @@ func unquoteTXT(s string) string {
 var (
 	_ provider.Provider = (*Provider)(nil)
 	_ provider.Updater  = (*Provider)(nil)
+
+	_ provider.InsertionCapability = (*Provider)(nil)
+	_ provider.OwnedMemberLister   = (*Provider)(nil)
+	_ provider.OwnedMemberAdopter  = (*Provider)(nil)
 )
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

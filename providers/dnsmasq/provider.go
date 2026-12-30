@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
+	"sync"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
@@ -20,6 +22,12 @@ type Provider struct {
 	client        *Client
 	transport     *sshTransport // non-nil when SSH mode is active (owns the connection)
 	logger        *slog.Logger
+	offline       bool // configuration check only: open no SSH connection
+
+	activationMu sync.Mutex // serializes file mutations and activation attempts
+	pending      bool
+	startup      bool
+	uncertain    *uncertainWrite
 }
 
 // ProviderOption is a functional option for configuring the Provider.
@@ -35,7 +43,8 @@ func WithProviderLogger(logger *slog.Logger) ProviderOption {
 }
 
 // WithReloadOnWrite enables automatic dnsmasq reload after writes.
-// Default is true.
+// Default is true. Pass false only when the caller handles activation separately.
+// Writes still require an explicit activation command.
 func WithReloadOnWrite(reload bool) ProviderOption {
 	return func(p *Provider) {
 		p.reloadOnWrite = reload
@@ -46,6 +55,14 @@ func WithReloadOnWrite(reload bool) ProviderOption {
 func WithClient(client *Client) ProviderOption {
 	return func(p *Provider) {
 		p.client = client
+	}
+}
+
+// WithOfflineCheck builds the provider without opening the SSH connection. Use
+// it only to check configuration.
+func WithOfflineCheck() ProviderOption {
+	return func(p *Provider) {
+		p.offline = true
 	}
 }
 
@@ -61,7 +78,7 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 
 	p := &Provider{
 		name:          name,
-		configPath:    config.ConfigDir + "/" + config.ConfigFile,
+		configPath:    config.ConfigFilePath(),
 		sshHost:       config.SSHHost,
 		zone:          config.Zone,
 		ttl:           config.TTL,
@@ -75,13 +92,13 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 
 	// Create client if not provided via options (testing)
 	if p.client == nil {
-		clientOpts := []ClientOption{WithLogger(p.logger)}
+		clientOpts := []ClientOption{WithLogger(p.logger), WithOwner(config.InstanceID)}
 
 		// When SSH mode is enabled, establish the remote transport now and back
 		// the client with it. Connecting here is intentional fail-fast behavior:
 		// a configured-but-unreachable remote returns an error instead of
 		// silently writing files and running the reload command locally.
-		if config.IsSSHEnabled() {
+		if config.IsSSHEnabled() && !p.offline {
 			transport, err := newSSHTransport(context.Background(), config, p.logger)
 			if err != nil {
 				return nil, fmt.Errorf("dnsmasq provider %q: SSH mode is configured but the transport could not be established: %w", name, err)
@@ -92,11 +109,19 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 
 		p.client = NewClient(
 			config.ConfigDir,
-			config.ConfigFile,
-			config.ReloadCommand,
+			config.ManagedFile(),
+			strings.TrimSpace(config.ReloadCommand),
 			config.Zone,
 			clientOpts...,
 		)
+	}
+
+	if p.activationConfigured() {
+		// The previous process may have stopped after writing the managed file
+		// but before activating it. Let a complete writable cycle check it.
+		p.startup = p.reloadOnWrite
+	} else {
+		p.logger.Warn("dnsmasq writes held until RELOAD_COMMAND is configured", slog.String("provider", p.name))
 	}
 
 	return p, nil
@@ -147,17 +172,19 @@ func (p *Provider) Identity() provider.ProviderIdentity {
 	return provider.ProviderIdentity{
 		Type:     "dnsmasq",
 		Endpoint: host + ":" + p.configPath,
-		Zone:     p.zone,
+		Zone:     provider.NormalizeZone(p.zone),
 	}
 }
 
+// FilteredStore returns the store and the zone that limits what List returns.
+func (p *Provider) FilteredStore() (store, zone string) { return p.Identity().Endpoint, p.zone }
+
 // Capabilities returns the provider's feature support.
-// dnsmasq is file-based: no TXT ownership (files can't store arbitrary TXT records),
-// no native update (file rewrite), only A and CNAME records.
+// Owned files support a checked, single-rename CNAME replacement.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
 		SupportsOwnershipTXT: false, // File-based, can't store ownership TXT
-		SupportsNativeUpdate: false, // Requires file rewrite (delete+create)
+		SupportsNativeUpdate: p.CanConfirmCNAMEUpdate(),
 		SupportedRecordTypes: []provider.RecordType{
 			provider.RecordTypeA,
 			provider.RecordTypeCNAME,
@@ -201,8 +228,61 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
+// CanConfirmInsertionFor reports whether a write of this type can report that
+// it inserted the record. The managed file is the container this instance owns
+// and the write happens under the file lock, so a create that adds the line is
+// an insertion and a create that finds the line already there is not.
+func (p *Provider) CanConfirmInsertionFor(recordType provider.RecordType) bool {
+	if !p.client.Owned() {
+		return false
+	}
+	switch recordType {
+	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
+		return true
+	default:
+		return false
+	}
+}
+
+// InsertionProvenanceFor names the proof dnsmasq offers that dnsweaver wrote a
+// record: it writes only to a file it owns, so everything in that file is its
+// own. See Client.ListOwned for when a file counts as owned.
+func (p *Provider) InsertionProvenanceFor(recordType provider.RecordType) provider.InsertionProvenance {
+	if p.CanConfirmInsertionFor(recordType) {
+		return provider.ProvenanceContainer
+	}
+	return provider.ProvenanceNone
+}
+
+// ListOwnedMembers returns the records in the file this instance owns, with
+// hostnames as written. A file that is absent, or that does not carry this
+// instance's header, has none; the reason is logged.
+func (p *Provider) ListOwnedMembers(ctx context.Context) ([]provider.Record, error) {
+	owned, err := p.client.ListOwned(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing owned records: %w", err)
+	}
+	records := make([]provider.Record, 0, len(owned))
+	for _, r := range owned {
+		records = append(records, provider.Record{
+			Hostname:   r.Hostname,
+			Type:       r.Type,
+			Target:     r.Target,
+			TTL:        p.ttl,
+			ProviderID: fmt.Sprintf("%s:%s:%s", r.Hostname, r.Type, r.Target),
+		})
+	}
+	return records, nil
+}
+
 // Create adds a new DNS record to the dnsmasq config.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
+	_, err := p.CreateWithOutcome(ctx, record)
+	return err
+}
+
+// CreateWithOutcome distinguishes a new file entry from a successful no-op.
+func (p *Provider) CreateWithOutcome(ctx context.Context, record provider.Record) (bool, error) {
 	// Validate record type
 	switch record.Type {
 	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
@@ -212,13 +292,13 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		// For now, skip TXT records (ownership tracking uses different mechanism)
 		p.logger.Debug("skipping TXT record (not supported by dnsmasq provider)",
 			slog.String("hostname", record.Hostname))
-		return nil
+		return false, nil
 	case provider.RecordTypeSRV:
 		// dnsmasq supports srv-host= directive
 		// SRV support deferred to post-v1.0 (#133)
-		return fmt.Errorf("SRV records not yet supported by dnsmasq provider")
+		return false, fmt.Errorf("SRV records not yet supported by dnsmasq provider")
 	default:
-		return fmt.Errorf("unsupported record type: %s", record.Type)
+		return false, fmt.Errorf("unsupported record type: %s", record.Type)
 	}
 
 	rec := dnsmasqRecord{
@@ -227,17 +307,22 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		Target:   record.Target,
 	}
 
-	if err := p.client.Create(ctx, rec); err != nil {
-		return fmt.Errorf("creating %s record: %w", record.Type, err)
+	p.activationMu.Lock()
+	defer p.activationMu.Unlock()
+	if err := p.checkWritable(); err != nil {
+		return false, err
 	}
 
-	// Reload dnsmasq if configured
-	if p.reloadOnWrite {
-		if err := p.client.Reload(ctx); err != nil {
-			p.logger.Warn("failed to reload dnsmasq",
-				slog.String("error", err.Error()))
-			// Don't fail the create, just warn
-		}
+	inserted, err := p.client.createWithOutcome(ctx, rec)
+	if err != nil {
+		return false, p.holdUncertainWrite(fmt.Errorf("creating %s record: %w", record.Type, err))
+	}
+
+	if !inserted {
+		return false, nil
+	}
+	if err := p.activateAfterWrite(ctx); err != nil {
+		return true, err
 	}
 
 	p.logger.Info("created record",
@@ -247,7 +332,7 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		slog.String("target", record.Target),
 	)
 
-	return nil
+	return true, nil
 }
 
 // Delete removes a DNS record from the dnsmasq config.
@@ -265,17 +350,21 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 		Target:   record.Target,
 	}
 
-	if err := p.client.Delete(ctx, rec); err != nil {
-		return fmt.Errorf("deleting %s record: %w", record.Type, err)
+	p.activationMu.Lock()
+	defer p.activationMu.Unlock()
+	if err := p.checkWritable(); err != nil {
+		return err
 	}
 
-	// Reload dnsmasq if configured
-	if p.reloadOnWrite {
-		if err := p.client.Reload(ctx); err != nil {
-			p.logger.Warn("failed to reload dnsmasq",
-				slog.String("error", err.Error()))
-			// Don't fail the delete, just warn
-		}
+	removed, err := p.client.deleteWithOutcome(ctx, rec)
+	if err != nil {
+		return p.holdUncertainWrite(fmt.Errorf("deleting %s record: %w", record.Type, err))
+	}
+	if !removed {
+		return nil
+	}
+	if err := p.activateAfterWrite(ctx); err != nil {
+		return err
 	}
 
 	p.logger.Info("deleted record",
@@ -297,5 +386,13 @@ func (p *Provider) Close() error {
 	return nil
 }
 
-// Ensure Provider implements provider.Provider at compile time.
-var _ provider.Provider = (*Provider)(nil)
+// Ensure Provider implements the provider contracts at compile time.
+var (
+	_ provider.Provider            = (*Provider)(nil)
+	_ provider.Updater             = (*Provider)(nil)
+	_ provider.InsertionCapability = (*Provider)(nil)
+	_ provider.OwnedMemberLister   = (*Provider)(nil)
+)
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

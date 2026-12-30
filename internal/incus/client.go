@@ -147,8 +147,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 // populate Error.
 type apiResponse struct {
 	Type       string          `json:"type"`
+	Status     string          `json:"status"`
 	StatusCode int             `json:"status_code"`
 	Error      string          `json:"error"`
+	ErrorCode  int             `json:"error_code"`
 	Metadata   json.RawMessage `json:"metadata"`
 }
 
@@ -170,6 +172,9 @@ type Instance struct {
 
 	// Project is the Incus project the instance belongs to.
 	Project string `json:"project"`
+
+	// Location is the cluster member hosting the instance, when reported.
+	Location string `json:"location"`
 
 	// Config holds the instance configuration keys (including user.* keys).
 	Config map[string]string `json:"config"`
@@ -206,10 +211,15 @@ type InstanceAddress struct {
 	Scope string `json:"scope"`
 }
 
+// instanceStatusError is Incus's instance status for an unavailable member or
+// an instance it could not render.
+const instanceStatusError = 112
+
 // ListInstances returns all instances (containers and VMs) in the configured
 // project (or across all projects when AllProjects is set), including their
 // runtime network state. The state is required for IP resolution, so
-// recursion=2 is always requested.
+// recursion=2 is always requested. An unavailable instance makes the list
+// incomplete because its labels and network state cannot be read.
 func (c *Client) ListInstances(ctx context.Context) ([]Instance, error) {
 	q := url.Values{}
 	q.Set("recursion", "2")
@@ -220,17 +230,39 @@ func (c *Client) ListInstances(ctx context.Context) ([]Instance, error) {
 		q.Set("project", c.project)
 	}
 
-	var instances []Instance
-	if err := c.get(ctx, "/1.0/instances?"+q.Encode(), &instances); err != nil {
+	var rows []*Instance
+	if err := c.get(ctx, "/1.0/instances?"+q.Encode(), &rows); err != nil {
 		return nil, fmt.Errorf("listing instances: %w", err)
 	}
+	if rows == nil {
+		return nil, fmt.Errorf("listing instances: expected a metadata array")
+	}
 
+	instances := make([]Instance, 0, len(rows))
+	for i, instance := range rows {
+		if instance == nil {
+			return nil, fmt.Errorf("listing instances: null instance at index %d", i)
+		}
+		status := strings.TrimSpace(instance.Status)
+		if status == "" || instance.StatusCode == instanceStatusError ||
+			strings.EqualFold(status, "Error") || strings.EqualFold(status, "Unknown") {
+			project := instance.Project
+			if project == "" && !c.allProjects {
+				project = c.project
+				if project == "" {
+					project = defaultProject
+				}
+			}
+			return nil, fmt.Errorf("listing instances: incomplete state for instance %q in project %q at location %q (index %d)",
+				instance.Name, project, instance.Location, i)
+		}
+		instances = append(instances, *instance)
+	}
 	return instances, nil
 }
 
-// get performs a GET request to the given API path, unwraps the Incus response
-// envelope, and decodes the metadata payload into dst. The path must start
-// with "/".
+// get performs a GET request to the given API path and decodes the metadata
+// from a synchronous success response into dst. The path must start with "/".
 func (c *Client) get(ctx context.Context, path string, dst any) error {
 	reqURL := c.baseURL + path
 
@@ -270,8 +302,8 @@ func (c *Client) get(ctx context.Context, path string, dst any) error {
 	if decodeErr != nil {
 		return fmt.Errorf("decoding response envelope from %s: %w", path, decodeErr)
 	}
-	if env.Type == "error" {
-		return fmt.Errorf("incus api error for %s: %s", path, env.Error)
+	if env.Type != "sync" || env.Status != "Success" || env.StatusCode != http.StatusOK || env.Error != "" || env.ErrorCode != 0 {
+		return fmt.Errorf("incus api error for %s: expected a synchronous success response", path)
 	}
 
 	if err := json.Unmarshal(env.Metadata, dst); err != nil {

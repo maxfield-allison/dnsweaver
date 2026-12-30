@@ -1,0 +1,1 @@
+Require authenticated replies to RFC 2136 updates sent with a TSIG key, including catalog changes and ownership checks. When a sent change has no authenticated acknowledgement, DNSweaver treats its outcome as unknown and does not resend the update.

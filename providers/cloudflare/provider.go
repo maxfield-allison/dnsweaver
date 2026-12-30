@@ -3,6 +3,7 @@ package cloudflare
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -25,10 +27,20 @@ type Provider struct {
 	client     *Client
 	httpClient *http.Client // Custom HTTP client (optional)
 	logger     *slog.Logger
+	comment    string // Written on records this instance creates
+	instanceID string
 
-	// zoneIDOnce ensures zone ID lookup happens only once
-	zoneIDOnce        sync.Once
-	zoneIDErr         error
+	ownsByComment bool        // OWNERSHIP_MARKER=comment (see comment.go)
+	proofSettled  atomic.Bool // No proof is left to move since this process started
+
+	marksMu  sync.Mutex // guards marked and released (see readMarks)
+	marked   memberSet  // records the last listing showed with the owner mark
+	released memberSet  // records whose listed mark was since removed
+
+	legacyWrites bool // Claims are per-host TXT records (see EnableLegacyOwnership)
+
+	// zoneMu guards zoneID, which a successful lookup fills in.
+	zoneMu            sync.Mutex
 	ownershipZoneMu   sync.Mutex
 	ownershipZoneName string
 }
@@ -73,6 +85,18 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	marker, err := ParseOwnershipMarker(config.OwnershipMarker)
+	if err != nil {
+		return nil, err
+	}
+	ownsByComment := marker == OwnershipMarkerComment
+	if ownsByComment && config.InstanceID == "" {
+		return nil, errors.New("OWNERSHIP_MARKER=comment needs an instance ID: set DNSWEAVER_INSTANCE_ID")
+	}
+	mark := createdMark
+	if ownsByComment {
+		mark = ownerMark
+	}
 
 	p := &Provider{
 		name:    name,
@@ -81,6 +105,10 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 		ttl:     config.TTL,
 		proxied: config.Proxied,
 		logger:  slog.Default(),
+		comment: commentMark(mark, config.InstanceID),
+
+		instanceID:    config.InstanceID,
+		ownsByComment: ownsByComment,
 	}
 
 	for _, opt := range opts {
@@ -117,6 +145,8 @@ func NewFromMap(name string, config map[string]string) (*Provider, error) {
 		Zone:    config["ZONE"],
 		TTL:     DefaultTTL,
 		Proxied: true,
+
+		OwnershipMarker: config["OWNERSHIP_MARKER"],
 	}
 
 	// Parse TTL if provided
@@ -128,7 +158,7 @@ func NewFromMap(name string, config map[string]string) (*Provider, error) {
 	}
 
 	// Parse PROXIED if provided
-	proxied, err := settings.Proxied.Read(settings.Proxied.Name, config[settings.Proxied.Name], cfg.Proxied)
+	proxied, err := settings.Proxied.ReadStrict(settings.Proxied.Name, config[settings.Proxied.Name], cfg.Proxied)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", name, err)
 	}
@@ -149,11 +179,13 @@ func (p *Provider) Type() string {
 
 // Identity returns the backend identity for this provider instance.
 // Cloudflare zone IDs are globally unique across the Cloudflare API, so the
-// zone alone is sufficient to disambiguate backends. When only a zone name
-// was supplied, that is used instead (the lookup happens lazily on first
-// API call). See provider.ProviderIdentity, issue #88.
+// zone alone is sufficient to disambiguate backends. Factory looks the ID up for
+// a zone name. Only an offline check still shows the name here. See
+// provider.ProviderIdentity, issue #88.
 func (p *Provider) Identity() provider.ProviderIdentity {
+	p.zoneMu.Lock()
 	zone := p.zoneID
+	p.zoneMu.Unlock()
 	if zone == "" {
 		zone = p.zone
 	}
@@ -163,11 +195,11 @@ func (p *Provider) Identity() provider.ProviderIdentity {
 	}
 }
 
-// Capabilities returns the provider's feature support.
-// Cloudflare supports all features: TXT ownership, native update, and all record types.
+// Capabilities returns the provider's feature support. With ownership kept in
+// record comments, dnsweaver writes no TXT claims.
 func (p *Provider) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
-		SupportsOwnershipTXT: true,
+		SupportsOwnershipTXT: !p.ownsByComment,
 		SupportsNativeUpdate: true,
 		SupportedRecordTypes: []provider.RecordType{
 			provider.RecordTypeA,
@@ -188,21 +220,18 @@ func (p *Provider) Zone() string {
 
 // ZoneID returns the resolved zone ID, looking it up if necessary.
 func (p *Provider) ZoneID(ctx context.Context) (string, error) {
-	// If zone ID was explicitly configured, use it
+	p.zoneMu.Lock()
+	defer p.zoneMu.Unlock()
 	if p.zoneID != "" {
 		return p.zoneID, nil
 	}
 
-	// Lazy lookup zone ID from zone name
-	p.zoneIDOnce.Do(func() {
-		p.zoneID, p.zoneIDErr = p.client.GetZoneID(ctx, p.zone)
-	})
-
-	if p.zoneIDErr != nil {
-		return "", p.zoneIDErr
+	zoneID, err := p.client.GetZoneID(ctx, p.zone)
+	if err != nil {
+		return "", err
 	}
-
-	return p.zoneID, nil
+	p.zoneID = zoneID
+	return zoneID, nil
 }
 
 // Ping checks connectivity to the Cloudflare API against the configured zone.
@@ -223,134 +252,18 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	}
 
 	var records []provider.Record
-
-	// Fetch A records
-	aRecords, err := p.client.ListRecords(ctx, zoneID, "A")
-	if err != nil {
-		return nil, fmt.Errorf("listing A records: %w", err)
-	}
-	for _, r := range aRecords {
-		records = append(records, provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeA,
-			Target:     r.Content,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-			Metadata:   proxiedMetadata(r.Proxied),
-		})
-	}
-
-	// Fetch AAAA records
-	aaaaRecords, err := p.client.ListRecords(ctx, zoneID, "AAAA")
-	if err != nil {
-		return nil, fmt.Errorf("listing AAAA records: %w", err)
-	}
-	for _, r := range aaaaRecords {
-		records = append(records, provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeAAAA,
-			Target:     r.Content,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-			Metadata:   proxiedMetadata(r.Proxied),
-		})
-	}
-
-	// Fetch CNAME records
-	cnameRecords, err := p.client.ListRecords(ctx, zoneID, "CNAME")
-	if err != nil {
-		return nil, fmt.Errorf("listing CNAME records: %w", err)
-	}
-	for _, r := range cnameRecords {
-		records = append(records, provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeCNAME,
-			Target:     r.Content,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-			Metadata:   proxiedMetadata(r.Proxied),
-		})
-	}
-
-	// Fetch TXT records
-	txtRecords, err := p.client.ListRecords(ctx, zoneID, "TXT")
-	if err != nil {
-		return nil, fmt.Errorf("listing TXT records: %w", err)
-	}
-	for _, r := range txtRecords {
-		content, contentErr := listedTXTContent(r.Name, r.Content)
-		if contentErr != nil {
-			return nil, contentErr
+	for _, recordType := range p.Capabilities().SupportedRecordTypes {
+		rows, err := p.client.ListRecords(ctx, zoneID, string(recordType))
+		if err != nil {
+			return nil, fmt.Errorf("listing %s records: %w", recordType, err)
 		}
-		records = append(records, provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeTXT,
-			Target:     content,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-		})
-	}
-
-	// Fetch SRV records
-	srvRecords, err := p.client.ListRecords(ctx, zoneID, "SRV")
-	if err != nil {
-		return nil, fmt.Errorf("listing SRV records: %w", err)
-	}
-	for _, r := range srvRecords {
-		rec := provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeSRV,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-		}
-		// Cloudflare returns SRV data in the Data field
-		if r.Data != nil {
-			rec.Target = r.Data.Target
-			rec.SRV = &provider.SRVData{
-				Priority: r.Data.Priority,
-				Weight:   r.Data.Weight,
-				Port:     r.Data.Port,
+		for _, row := range rows {
+			record, err := listedRecord(row)
+			if err != nil {
+				return nil, err
 			}
-		} else {
-			// Fallback: parse Content if Data is not present
-			rec.Target = r.Content
+			records = append(records, record)
 		}
-		records = append(records, rec)
-	}
-
-	// Fetch MX records
-	mxRecords, err := p.client.ListRecords(ctx, zoneID, "MX")
-	if err != nil {
-		return nil, fmt.Errorf("listing MX records: %w", err)
-	}
-	for _, r := range mxRecords {
-		rec := provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeMX,
-			Target:     r.Content,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-			MX:         &provider.MXData{},
-		}
-		if r.Priority != nil {
-			rec.MX.Preference = *r.Priority
-		}
-		records = append(records, rec)
-	}
-
-	// Fetch NS records
-	nsRecords, err := p.client.ListRecords(ctx, zoneID, "NS")
-	if err != nil {
-		return nil, fmt.Errorf("listing NS records: %w", err)
-	}
-	for _, r := range nsRecords {
-		records = append(records, provider.Record{
-			Hostname:   r.Name,
-			Type:       provider.RecordTypeNS,
-			Target:     r.Content,
-			TTL:        r.TTL,
-			ProviderID: r.ID,
-		})
 	}
 
 	p.logger.Debug("listed records",
@@ -360,6 +273,41 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	)
 
 	return records, nil
+}
+
+// listedRecord converts a stored record to the form the reconciler compares.
+func listedRecord(row dnsRecord) (provider.Record, error) {
+	record := provider.Record{
+		Hostname:   row.Name,
+		Type:       provider.RecordType(row.Type),
+		Target:     row.Content,
+		TTL:        row.TTL,
+		ProviderID: row.ID,
+	}
+	switch record.Type {
+	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
+		record.Metadata = proxiedMetadata(row.Proxied)
+	case provider.RecordTypeTXT:
+		content, err := listedTXTContent(row.Name, row.Content)
+		if err != nil {
+			return provider.Record{}, err
+		}
+		record.Target = content
+	case provider.RecordTypeSRV:
+		// Without the structured data, Content is all there is to report.
+		if row.Data != nil {
+			record.Target = row.Data.Target
+			record.SRV = &provider.SRVData{Priority: row.Data.Priority, Weight: row.Data.Weight, Port: row.Data.Port}
+		}
+	case provider.RecordTypeMX:
+		record.MX = &provider.MXData{}
+		if row.Priority != nil {
+			record.MX.Preference = *row.Priority
+		}
+	default:
+		// Every other type is content-only.
+	}
+	return record, nil
 }
 
 // OwnershipZone resolves the name even when configuration supplies only an ID.
@@ -397,6 +345,32 @@ func (p *Provider) ListOwnershipState(ctx context.Context) ([]provider.Record, e
 			return nil, err
 		}
 		records = append(records, provider.Record{Hostname: r.Name, Type: provider.RecordTypeTXT, Target: content, TTL: r.TTL, ProviderID: r.ID})
+	}
+	return records, nil
+}
+
+// ListOwnershipMigrationState returns the full paginated TXT and CNAME
+// inventories. A CNAME at a reserved name blocks TXT publication there.
+func (p *Provider) ListOwnershipMigrationState(ctx context.Context) ([]provider.Record, error) {
+	records, err := p.ListOwnershipState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	zoneID, err := p.ZoneID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	aliases, err := p.client.ListRecords(ctx, zoneID, "CNAME")
+	if err != nil {
+		return nil, fmt.Errorf("listing migration CNAME records: %w", err)
+	}
+	for _, alias := range aliases {
+		if alias.Name == "" || alias.Type != "CNAME" {
+			return nil, fmt.Errorf("invalid record in migration CNAME inventory")
+		}
+		records = append(records, provider.Record{
+			Hostname: alias.Name, Type: provider.RecordTypeCNAME, Target: alias.Content, TTL: alias.TTL, ProviderID: alias.ID,
+		})
 	}
 	return records, nil
 }
@@ -501,10 +475,12 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 		}
 	default:
 		recordType := string(record.Type)
-		err = p.client.CreateRecord(ctx, zoneID, recordType, record.Hostname, apiContent(record), ttl, proxied)
+		var id string
+		id, err = p.client.CreateRecord(ctx, zoneID, recordType, record.Hostname, apiContent(record), ttl, proxied)
 		if err != nil {
 			return fmt.Errorf("creating %s record: %w", recordType, err)
 		}
+		provider.ReportRow(ctx, record, id)
 	}
 
 	p.logger.Info("created record",
@@ -539,6 +515,9 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 		)
 		return nil // Record doesn't exist, nothing to delete
 	}
+	if p.ownsByComment && !provider.IsOwnershipRecord(record.Hostname) && !p.ownsRow(*apiRecord) {
+		return fmt.Errorf("deleting %s record %s: %w: its comment no longer names this instance as the owner", record.Type, record.Hostname, provider.ErrConflict)
+	}
 
 	err = p.client.DeleteRecord(ctx, zoneID, apiRecord.ID)
 	if err != nil {
@@ -564,12 +543,24 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 	}
 
 	// Resolve the exact existing member before updating it.
-	apiRecord, err := p.findRecord(ctx, zoneID, existing)
+	find := p.findRecord
+	if existing.Type == provider.RecordTypeCNAME {
+		// A name has one CNAME. Replacing it needs the target dnsweaver read,
+		// or a change made since then would be lost.
+		find = p.storedRow
+	}
+	apiRecord, err := find(ctx, zoneID, existing)
 	if err != nil {
 		return fmt.Errorf("finding record: %w", err)
 	}
 	if apiRecord == nil {
 		return provider.ErrNotFound
+	}
+	if p.ownsByComment && !p.ownsRow(*apiRecord) && (p.ReleasedMember(existing) || p.releaseIfMarked(existing)) {
+		return fmt.Errorf("updating %s record %s: %w: its comment no longer names this instance as the owner", existing.Type, existing.Hostname, provider.ErrConflict)
+	}
+	if owner, _ := commentOwner(apiRecord.Comment); p.ownsByComment && owner != "" && !p.ownsRow(*apiRecord) {
+		return fmt.Errorf("updating %s record %s: %w: its comment names %s as the owner", existing.Type, existing.Hostname, provider.ErrConflict, owner)
 	}
 
 	ttl := desired.TTL
@@ -586,6 +577,7 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 		ttl = 1
 	}
 
+	provider.ReportRow(ctx, desired, apiRecord.ID)
 	switch desired.Type {
 	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME, provider.RecordTypeTXT, provider.RecordTypeNS:
 		err = p.client.UpdateRecord(ctx, zoneID, apiRecord.ID, string(desired.Type), desired.Hostname, apiContent(desired), ttl, proxied)
@@ -610,9 +602,15 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 			return fmt.Errorf("deleting old SRV record for update: %w", err)
 		}
 		// Create new record
-		if err := p.client.CreateSRVRecord(ctx, zoneID, desired.Hostname, desired.SRV.Priority, desired.SRV.Weight, desired.SRV.Port, desired.Target, ttl); err != nil {
+		request, err := p.createRequest(desired)
+		if err != nil {
+			return err
+		}
+		stored, err := p.client.createMarkedRecord(ctx, zoneID, request)
+		if err != nil {
 			return fmt.Errorf("creating new SRV record for update: %w", err)
 		}
+		provider.ReportRow(ctx, desired, stored.ID)
 	default:
 		return fmt.Errorf("unsupported record type: %s", desired.Type)
 	}
@@ -633,7 +631,12 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 // findRecord resolves the Cloudflare API record for one logical DNS member.
 // ProviderID is authoritative when the record came from List. Records built by
 // cleanup paths may not carry an ID, so those are matched by their full value.
+// With ownership in comments the record is always read back, because its comment
+// decides whether it may change.
 func (p *Provider) findRecord(ctx context.Context, zoneID string, record provider.Record) (*dnsRecord, error) {
+	if p.ownsByComment {
+		return p.storedRow(ctx, zoneID, record)
+	}
 	if record.ProviderID != "" {
 		return &dnsRecord{ID: record.ProviderID}, nil
 	}
@@ -715,6 +718,13 @@ var _ provider.Provider = (*Provider)(nil)
 
 // Ensure Provider implements provider.Updater at compile time.
 var _ provider.Updater = (*Provider)(nil)
+
+// IdentifiesRows implements provider.RowIdentifier: Cloudflare gives every
+// record an ID.
+func (p *Provider) IdentifiesRows() {}
+
+// Ensure Provider implements provider.InsertionCapability at compile time.
+var _ provider.InsertionCapability = (*Provider)(nil)
 
 // Ensure Provider implements provider.RecordComparer at compile time.
 var _ provider.RecordComparer = (*Provider)(nil)
@@ -831,3 +841,6 @@ func isNonRoutableTarget(record provider.Record) bool {
 func proxiedMetadata(proxied bool) map[string]string {
 	return map[string]string{"proxied": strconv.FormatBool(proxied)}
 }
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

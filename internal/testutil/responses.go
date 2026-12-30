@@ -89,24 +89,6 @@ func CloudflareRecord(id, recordType, name, content string, ttl int, proxied boo
 	}
 }
 
-// --- Pi-hole v5 response builders ---
-
-// PiholeV5DNSList returns a Pi-hole v5 custom DNS list response.
-// Each entry is [IP, hostname].
-func PiholeV5DNSList(entries ...[]string) map[string]any {
-	data := make([][]string, len(entries))
-	copy(data, entries)
-	return map[string]any{"data": data}
-}
-
-// PiholeV5CNAMEList returns a Pi-hole v5 CNAME list response.
-// Each entry is [alias, target].
-func PiholeV5CNAMEList(entries ...[]string) map[string]any {
-	data := make([][]string, len(entries))
-	copy(data, entries)
-	return map[string]any{"data": data}
-}
-
 // --- Pi-hole v6 response builders ---
 
 // PiholeV6AuthSuccess returns a Pi-hole v6 authentication success response.

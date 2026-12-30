@@ -5,7 +5,7 @@ description: Complete reference for every dnsweaver environment variable — ins
 
 # Environment Variables Reference
 
-All configuration is via environment variables with the `DNSWEAVER_` prefix. Variables support the `_FILE` suffix for [secrets management](secrets.md) (Docker secrets, Kubernetes Secrets, or any file-based injection).
+All configuration is via environment variables with the `DNSWEAVER_` prefix. Secret settings also accept a `_FILE` suffix for [secrets management](secrets.md) (Docker secrets, Kubernetes Secrets, or any file-based injection).
 
 Settings that take `true` or `false` are listed with their defaults, and with how dnsweaver 3.x reads each value, in the [boolean settings reference](boolean-settings.md). Run `dnsweaver config check` to see which of your values dnsweaver 4.0 will read differently ([upgrading to 4.0](../upgrading/4.0.md)).
 
@@ -27,7 +27,7 @@ dnsweaver --config /etc/dnsweaver/config.yml
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DNSWEAVER_INSTANCES` | *(required)* | Comma-separated list of provider instance names |
+| `DNSWEAVER_INSTANCES` | *(empty)* | Comma-separated list of provider instance names. Required when you configure providers with environment variables. If you set it beside a YAML file, it replaces that file's `providers` list. |
 | `DNSWEAVER_LOG_LEVEL` | `info` | Logging level: `debug`, `info`, `warn`, `error` |
 | `DNSWEAVER_LOG_FORMAT` | `json` | Log format: `json`, `text` |
 | `DNSWEAVER_LOG_FILE` | *(empty)* | Path to log file (empty = stdout only) |
@@ -57,7 +57,7 @@ dnsweaver --config /etc/dnsweaver/config.yml
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DNSWEAVER_DOCKER_HOST` | `unix:///var/run/docker.sock` | Docker host (socket path or TCP URL) |
+| `DNSWEAVER_DOCKER_HOST` | `DOCKER_HOST` if set, else `unix:///var/run/docker.sock` | Docker host (socket path or TCP URL) |
 | `DNSWEAVER_DOCKER_MODE` | `auto` | Docker mode: `auto`, `swarm`, `standalone` |
 | `DNSWEAVER_DOCKER_GID` | _(unset)_ | Explicitly add the unprivileged `dnsweaver` user to this group GID so it can read a socket whose GID can't be auto-detected (e.g. a root-owned socket on Synology: set `0`). The process still drops privileges; a [socket proxy](../sources/docker.md#socket-proxy-recommended-for-security) is stronger. |
 | `DNSWEAVER_DOCKER_CONNECT_TIMEOUT` | `30s` | How long to retry the initial Docker connection before failing hard (Go duration). Set `0` for strict fail-fast (exit on the first error). Useful with a label-driven [socket proxy](../sources/docker.md#socket-proxy-recommended-for-security) that authorizes dnsweaver a few seconds after startup. |
@@ -71,7 +71,7 @@ environment:
   - DNSWEAVER_DOCKER_HOST=tcp://socket-proxy:2375
 ```
 
-The socket proxy only needs read-only access to containers, services, and events.
+The socket proxy only needs read-only access to containers, events, info and ping, plus services on a Swarm manager. See the [Docker source](../sources/docker.md#socket-proxy-recommended-for-security).
 
 ## Platform Settings
 
@@ -79,13 +79,14 @@ The socket proxy only needs read-only access to containers, services, and events
 |----------|---------|-------------|
 | `DNSWEAVER_PLATFORM` | `docker` | Platform mode: `docker`, `kubernetes`, `both`, or `none` |
 | `DNSWEAVER_INSTANCE_ID` | *(empty)* | Unique instance identifier for multi-instance coordination |
+| `DNSWEAVER_CLAIM_UNTAGGED_RECORDS` | `false` | Transfer matching untagged TXT ownership markers when setting an instance ID for the first time. Requires `DNSWEAVER_INSTANCE_ID`. See the [takeover steps](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time). |
 
-Set `DNSWEAVER_PLATFORM` to control which workload sources are active:
+Set `DNSWEAVER_PLATFORM` to choose which container runtimes dnsweaver watches. A Proxmox, Incus or Caddy API source that you configure runs with any of these values:
 
-- **`docker`** — Watch Docker containers/services only (default, backward-compatible)
-- **`kubernetes`** — Watch Kubernetes Ingress/IngressRoute/HTTPRoute/Service resources only
-- **`both`** — Watch both Docker and Kubernetes workloads simultaneously
-- **`none`** (alias: `standalone`) — Create no container-runtime client. Use this to run dnsweaver as a bare binary on a host, VM, or LXC where there is no Docker or Kubernetes. You must configure at least one non-container source: a Proxmox VE source (`DNSWEAVER_PROXMOX_URL`), an Incus source (`DNSWEAVER_INCUS_URL` / `DNSWEAVER_INCUS_SOCKET_PATH`), or a file-discovery source (e.g. `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS`). Startup will fail if `none` is set and no such source is configured.
+- **`docker`** — Watch Docker containers and services (default)
+- **`kubernetes`** — Watch Kubernetes Ingress, IngressRoute and HTTPRoute resources, and Services if you turn that on
+- **`both`** — Watch Docker and Kubernetes
+- **`none`** (alias: `standalone`) — Create no container-runtime client. Use this to run dnsweaver as a bare binary on a host, VM, or LXC where there is no Docker or Kubernetes. You must configure at least one non-container source: a Proxmox VE source (`DNSWEAVER_PROXMOX_URL`), an Incus source (`DNSWEAVER_INCUS_URL` / `DNSWEAVER_INCUS_SOCKET_PATH`), the Caddy Admin API (`caddy-api` in `DNSWEAVER_SOURCES` with `DNSWEAVER_CADDY_API_URL`), or a file-discovery source (e.g. `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS`). Startup will fail if `none` is set and no such source is configured.
 
 ### Standalone (no Docker or Kubernetes)
 
@@ -97,13 +98,18 @@ DNSWEAVER_SOURCES=proxmox
 DNSWEAVER_PROXMOX_URL=https://pve.example.com:8006/
 DNSWEAVER_PROXMOX_TOKEN_ID=user@pve!dnsweaver
 DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE=/etc/dnsweaver/pve-token
+DNSWEAVER_PROXMOX_DOMAIN_SUFFIX=example.com
 
 DNSWEAVER_INSTANCES=technitium
 DNSWEAVER_TECHNITIUM_TYPE=technitium
 DNSWEAVER_TECHNITIUM_URL=http://127.0.0.1:5380
 DNSWEAVER_TECHNITIUM_TOKEN_FILE=/etc/dnsweaver/technitium-token
 DNSWEAVER_TECHNITIUM_ZONE=example.com
+DNSWEAVER_TECHNITIUM_DOMAINS=*.example.com
+DNSWEAVER_TECHNITIUM_TARGET=192.0.2.100
 ```
+
+This example needs `TARGET` because it sets no dynamic `TARGET_MODE` for the provider, although the Proxmox source supplies each guest's own address. Use an address that is safe to publish.
 
 With `DNSWEAVER_PLATFORM=none` no Docker or Kubernetes client is created, so dnsweaver no longer fails with `Cannot connect to the Docker daemon` on hosts without a container runtime.
 
@@ -137,28 +143,33 @@ Replace `{NAME}` with your instance name. For example, instance `internal-dns` u
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `DNSWEAVER_{NAME}_TYPE` | Yes | Provider type: `technitium`, `cloudflare`, `ovh`, `rfc2136`, `powerdns`, `pihole`, `dnsmasq`, `adguard`, `opnsense`, `pfsense`, `unifi`, `webhook` |
+| `DNSWEAVER_{NAME}_TYPE` | Yes | Provider type: `technitium`, `cloudflare`, `ovh`, `rfc2136`, `powerdns`, `pihole`, `dnsmasq`, `adguard`, `opnsense`, `pfsense`, `unifi`, `webhook`, `route53` |
 | `DNSWEAVER_{NAME}_RECORD_TYPE` | No | Record type: `A`, `AAAA`, `CNAME` (default: `A`) |
 | `DNSWEAVER_{NAME}_TARGET` | Cond. | Record target (IPv4, IPv6, or hostname). Required unless `TARGET_MODE` is set, in which case it is an optional fallback. |
 | `DNSWEAVER_{NAME}_TARGET_MODE` | No | Resolve the target dynamically instead of using a literal `TARGET`. One of `public` or `interface:<name>`. See [Dynamic Targets](#dynamic-targets). |
 | `DNSWEAVER_{NAME}_TARGET_REFRESH_INTERVAL` | No | How often to re-resolve a dynamic target (Go duration, e.g. `5m`). Default: `5m`. Only used with `TARGET_MODE`. |
 | `DNSWEAVER_{NAME}_TARGET_PUBLIC_ENDPOINTS` | No | Comma-separated override of the public-IP echo endpoints used by `TARGET_MODE=public`. |
-| `DNSWEAVER_{NAME}_DOMAINS` | Yes | Glob patterns for matching hostnames |
-| `DNSWEAVER_{NAME}_DOMAINS_REGEX` | No | Regex patterns (alternative to glob) |
-| `DNSWEAVER_{NAME}_EXCLUDE_DOMAINS` | No | Glob patterns to exclude |
-| `DNSWEAVER_{NAME}_EXCLUDE_DOMAINS_REGEX` | No | Regex patterns to exclude (alternative to glob) |
+| `DNSWEAVER_{NAME}_DOMAINS` | One of the two | Glob includes. Pair with `EXCLUDE_DOMAINS`. |
+| `DNSWEAVER_{NAME}_DOMAINS_REGEX` | One of the two | Regex includes. Pair with `EXCLUDE_DOMAINS_REGEX`. |
+| `DNSWEAVER_{NAME}_EXCLUDE_DOMAINS` | No | Glob exclusions. Use them with `DOMAINS` only. Startup rejects them beside `DOMAINS_REGEX`. |
+| `DNSWEAVER_{NAME}_EXCLUDE_DOMAINS_REGEX` | No | Regex exclusions. Use them with `DOMAINS_REGEX` only. Startup rejects them beside `DOMAINS`. |
+| `DNSWEAVER_{NAME}_REQUIRE_SELECTION` | No | Require explicit [provider selection](multi-instance.md) for this instance. Default `false`. |
 | `DNSWEAVER_{NAME}_ENTRYPOINTS` | No | Comma-separated Traefik entrypoint allowlist for this instance (e.g. `webA,webB`). Only routers bound to one of these entrypoints will be matched. Routers without entrypoint metadata always match (wildcard). See [Traefik source](../sources/swarm.md#per-entrypoint-routing). |
 | `DNSWEAVER_{NAME}_TTL` | No | Per-instance TTL override |
 | `DNSWEAVER_{NAME}_MODE` | No | Operational mode: `managed` (default), `authoritative`, `additive` |
 | `DNSWEAVER_{NAME}_ADOPT_EXISTING` | No | Override `DNSWEAVER_ADOPT_EXISTING` for this provider instance. When unset, the global setting is inherited. |
 | `DNSWEAVER_{NAME}_ADOPT_EXISTING_ALLOW_OVERRIDES` | No | Allow workload `adopt=true` labels or annotations to enable adoption for this provider. Default: `false`. Workloads may always disable adoption. |
-| `DNSWEAVER_{NAME}_TLS_CA_FILE` | No | Path to a PEM CA bundle appended to system roots (private CAs). Supports `_FILE` suffix. |
+| `DNSWEAVER_{NAME}_TLS_CA_FILE` | No | Path to a PEM CA bundle appended to system roots. Set the mounted path directly. |
 | `DNSWEAVER_{NAME}_TLS_CERT_FILE` | No | Path to PEM client certificate for mutual TLS. Must be set with `TLS_KEY_FILE`. |
 | `DNSWEAVER_{NAME}_TLS_KEY_FILE` | No | Path to PEM client private key for mutual TLS. Must be set with `TLS_CERT_FILE`. |
 | `DNSWEAVER_{NAME}_TLS_SERVER_NAME` | No | SNI / verification hostname override. Use when the server's certificate CN/SAN does not match the URL host. |
 | `DNSWEAVER_{NAME}_TLS_MIN_VERSION` | No | Minimum TLS protocol version: `1.2` (default) or `1.3`. |
 | `DNSWEAVER_{NAME}_TLS_SKIP_VERIFY` | No | Skip TLS certificate verification (`true`/`false`, default: `false`). **Warning:** disables MITM protection — prefer `TLS_CA_FILE`. |
 | `DNSWEAVER_{NAME}_INSECURE_SKIP_VERIFY` | No | **Deprecated** — alias of `TLS_SKIP_VERIFY`. Will be removed in a future major release. |
+
+For [RFC 2136](../providers/rfc2136.md#dns-over-tls), set `DNSWEAVER_{NAME}_TRANSPORT=tls`
+to use DNS over TLS. The provider accepts `TLS_CA_FILE`, `TLS_SERVER_NAME` and
+`TLS_MIN_VERSION`. It requires certificate verification and doesn't use client certificates.
 
 ### Existing-record adoption
 
@@ -184,6 +195,14 @@ can remove other records of the same type at that name (see
 [Operational Modes](modes.md#authoritative-mode)). Additive mode never deletes a
 conflicting record.
 
+Adoption covers what a name already holds, not only a record that matches. In
+managed mode dnsweaver replaces an existing CNAME that has another target, and a
+record of another type that cannot stay beside the new one. The exception is a
+provider that marks or lists the records it wrote: AdGuard Home, dnsmasq,
+OPNsense, OVHcloud, pfSense, Pi-hole, UniFi, Cloudflare with ownership in record
+comments, and webhook receivers that support protocol 2. There, dnsweaver
+replaces only its own records. Remove the old record yourself first.
+
 ### Dynamic Targets
 
 By default `DNSWEAVER_{NAME}_TARGET` is a literal IP or hostname. Setting
@@ -195,7 +214,7 @@ Supported modes:
 
 | Mode | Resolves to |
 |------|-------------|
-| `public` | The host's public IP, discovered via HTTP echo endpoints (`checkip.amazonaws.com`, `api.ipify.org`, `ipinfo.io/ip`, `ifconfig.me`) with fallback. Doubles as a dynamic-DNS setup. |
+| `public` | The host's public IP, discovered via HTTP echo endpoints (`checkip.amazonaws.com`, `api.ipify.org`, `ipinfo.io/ip`, `ifconfig.me/ip`) with fallback. Doubles as a dynamic-DNS setup. |
 | `interface:<name>` | The primary global IP of the named local network interface (e.g. `interface:eth0`). No external calls. |
 
 Behavior:
@@ -306,9 +325,9 @@ world-readable inside the container, a real downgrade):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS` | *(none)* | Paths to Traefik config directories/files |
-| `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATTERN` | `*.yml,*.yaml,*.toml` | Glob pattern for config files |
-| `DNSWEAVER_SOURCE_TRAEFIK_POLL_INTERVAL` | `60s` | File re-scan interval |
-| `DNSWEAVER_SOURCE_TRAEFIK_WATCH_METHOD` | `auto` | Watch method: `auto`, `inotify`, `poll` |
+| `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATTERN` | `*.yml,*.yaml,*.toml` | Comma-separated globs for config files. With file discovery on, startup rejects a malformed glob. |
+| `DNSWEAVER_SOURCE_TRAEFIK_POLL_INTERVAL` | `60s` | File re-scan interval, at least `1s`. |
+| `DNSWEAVER_SOURCE_TRAEFIK_WATCH_METHOD` | `auto` | The watcher polls even when set to `auto` or `inotify`. |
 | `DNSWEAVER_SOURCE_TRAEFIK_DEFAULT_ENTRYPOINTS` | *(none)* | Comma-separated entrypoints to assign to Traefik routers that declare none. Mirrors Traefik's [`asDefault`](https://doc.traefik.io/traefik/reference/install-configuration/entrypoints/#opt-asdefault) setting; required if you flag any entrypoint `asDefault = true` in Traefik so unlabeled routers don't become wildcards in dnsweaver. See [Traefik `asDefault` Entrypoints](../sources/swarm.md#traefik-asdefault-entrypoints). |
 
 ### Caddy Admin API Source Settings
@@ -325,7 +344,7 @@ full setup including the required PVE role privileges.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `DNSWEAVER_PROXMOX_URL` | Yes | — | PVE API base URL, e.g. `https://pve-00:8006` |
+| `DNSWEAVER_PROXMOX_URL` | Yes | — | PVE API base URL, e.g. `https://pve.example.com:8006` |
 | `DNSWEAVER_PROXMOX_TOKEN_ID` | Yes | — | API token ID, e.g. `dnsweaver@pve!dnsweaver` |
 | `DNSWEAVER_PROXMOX_TOKEN_SECRET` | Yes | — | API token secret (UUID). Supports `_FILE` suffix. |
 | `DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE` | Alt | — | Path to a file containing the token secret |
@@ -342,8 +361,13 @@ full setup including the required PVE role privileges.
 | `DNSWEAVER_PROXMOX_INTERFACE_TAG_PREFIX` | No | — | Optional tag prefix in the form `<prefix>+<interface>` that selects a specific guest interface for IP resolution. A matching tag overrides the allow-list and is honored even when that interface is not otherwise allowed. |
 | `DNSWEAVER_PROXMOX_ALLOWED_INTERFACES` | No | — | Comma-separated allow-list of guest interface prefixes to consider when resolving IPs. Entries are matched as prefixes (for example `eth` matches `eth0`), and if no entry matches, dnsweaver falls back to the first non-loopback IPv4 address instead of skipping the VM. |
 | `DNSWEAVER_PROXMOX_STATE_FILTER` | No | `running` | Resource status filter (`running`, `stopped`, etc.), or `all` for every guest. Guests that are not running resolve from static config only. |
+| `DNSWEAVER_PROXMOX_TARGET_MODE` | No | `guest-ip` | `guest-ip` publishes each guest's address. `instance` leaves the record type and target to the matching provider instance. |
 | `DNSWEAVER_PROXMOX_IP_VERSION` | No | `ipv4` | Address families to resolve: `ipv4` (A records), `ipv6` (AAAA records), or `dual` (both). |
 | `DNSWEAVER_PROXMOX_DOMAIN_SUFFIX` | No | — | Domain suffix appended to VM names |
+
+### Incus Source Settings
+
+Incus has its own `DNSWEAVER_INCUS_*` settings. They are listed on the [Incus source](../sources/incus.md) page.
 
 ## Provider-Specific Settings
 
@@ -354,6 +378,9 @@ See the individual provider documentation for complete settings:
 - [OVHcloud](../providers/ovh.md)
 - [RFC 2136](../providers/rfc2136.md)
 - [PowerDNS](../providers/powerdns.md)
+- [OPNsense](../providers/opnsense.md)
+- [pfSense](../providers/pfsense.md)
+- [Route 53](../providers/route53.md): not yet tested against a live hosted zone
 - [Pi-hole](../providers/pihole.md)
 - [AdGuard Home](../providers/adguard.md)
 - [UniFi Network](../providers/unifi.md)

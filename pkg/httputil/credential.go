@@ -8,6 +8,10 @@ import (
 	"strings"
 )
 
+// MalformedURL is the message for a configured URL that does not parse. The
+// parser's own error repeats the value, which can hold a password.
+const MalformedURL = "URL is malformed"
+
 // requestError preserves the original cause for errors.Is/As while exposing
 // only the credential-safe message to logs and other error formatting.
 type requestError struct {

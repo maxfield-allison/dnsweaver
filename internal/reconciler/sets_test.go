@@ -80,8 +80,8 @@ func TestReconcileDesiredSet_ManagedDeletesOnlyOwnedMissingMember(t *testing.T) 
 		t.Fatalf("actions = %+v, want only second member deleted", actions)
 	}
 	deleted := mock.GetDeleted()
-	if len(deleted) != 2 || !provider.SameRecordMember(deleted[0], second) || deleted[1].Type != provider.RecordTypeTXT {
-		t.Fatalf("deleted records = %+v, want second member and its marker", deleted)
+	if len(deleted) != 2 || !provider.SameRecordMember(deleted[0], records[3]) || !provider.SameRecordMember(deleted[1], second) {
+		t.Fatalf("deleted records = %+v, want second member's marker before its answer", deleted)
 	}
 }
 
@@ -159,28 +159,20 @@ func TestReconcileDesiredSet_CNAMEUsesSingleValueUpdate(t *testing.T) {
 			Target: "new.example.com",
 		},
 	}
-	r, mock, set, cache := setTestHarness(t, provider.ModeManaged, setTestCapabilities(true, false), []provider.Record{old, marker}, claim)
-	oldDeleted := false
-	mock.deleteFn = func(_ context.Context, record provider.Record) error {
-		if record.Type == provider.RecordTypeCNAME && provider.SameRecordMember(record, old) {
-			oldDeleted = true
-		}
-		return nil
-	}
-	mock.createFn = func(_ context.Context, record provider.Record) error {
-		if record.Type == provider.RecordTypeCNAME && !oldDeleted {
-			return provider.ErrConflict
-		}
-		return nil
-	}
+	r, mock, set, cache := setTestHarness(t, provider.ModeManaged, setTestCapabilities(true, true), []provider.Record{old, marker}, claim)
+	native := &stateMockProvider{testMockProvider: mock}
+	set.Instance.Provider = native
 
 	actions := r.reconcileDesiredSet(context.Background(), set, cache, nil)
 	if len(actions) != 1 || actions[0].Type != ActionUpdate || actions[0].Status != StatusSuccess {
 		t.Fatalf("actions = %+v, want one successful CNAME update", actions)
 	}
-	created := mock.GetCreatedDNSRecords()
-	if len(created) != 1 || created[0].Target != "new.example.com" {
-		t.Fatalf("created = %+v, want replacement CNAME after old deletion", created)
+	updates := native.Updated()
+	if len(updates) != 1 || updates[0].existing.Target != old.Target || updates[0].desired.Target != "new.example.com" {
+		t.Fatalf("updates = %+v, want one checked in-place replacement", updates)
+	}
+	if deletes := mock.GetDeleted(); len(deletes) != 1 || !provider.SameRecordMember(deletes[0], marker) {
+		t.Fatalf("deleted = %+v, want prior ownership marker only", deletes)
 	}
 }
 

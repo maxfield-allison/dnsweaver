@@ -10,11 +10,14 @@ The runtime stage bypasses the build cache so package upgrades run for each buil
 
 Each native amd64 and arm64 runner checks the embedded version, container healthcheck, YAML/environment port precedence, default loopback listener, explicit network opt-in and aggregate degraded readiness with a provider unavailable at startup. It also verifies the application's actual UID/GID, supplementary groups, graceful shutdown and startup as an explicit non-root user with a read-only root filesystem. Trivy scans each exact digest. HIGH/CRITICAL findings with available fixes block qualification except for the reviewed `.trivyignore` entries; this is not a claim of zero vulnerabilities. The separate Go vulnerability gate retains its own narrower reachability and expiry policy.
 
+The runner reads `dnsweaver upgrade producers` from the image and records its version, warning producer list and reviewed-import producer. Assembly compares both reports with the version and the exact list in `ci/release-inputs.json`. Before qualifying a 4.0 or later tag, verify the delivered warning version and set its exact release tag, including the leading `v`, in the binary's build binding and the release inputs. Private builds can qualify with an empty list and hold warning-generated evidence.
+
 Only after both architectures pass does `release:assemble` create an index containing those two digests. It updates the staging registry's `sha-<short-commit>` convenience alias and advances `edge` only for the default branch. These development aliases may move after a rebuild; qualification always uses the immutable digest. Its artifacts contain the private promotion plan and scan reports, plus these public files:
 
 - `provenance.json`: source commit, index and architecture digests, base inputs, runtime checks, scan evidence hashes and SBOM hashes.
 - `sbom-amd64.cdx.json` and `sbom-arm64.cdx.json`: CycloneDX inventories with private staging names and optional repository tags removed. Leftover staging tags block qualification; image digests, package versions and license information are retained.
-- `SHA256SUMS`: checksums for the three evidence files.
+- `dnsweaver-<version>-linux-amd64.tar.gz` and `dnsweaver-<version>-linux-arm64.tar.gz`: native Linux archives containing the binary from each qualified image and the license. For a tag, `<version>` includes the leading `v`.
+- `SHA256SUMS`: checksums for all five files above.
 
 The provenance is an unsigned declared build record. It is not a signature or a SLSA attestation. Signing is a separate policy decision; the pipeline does not imply identity verification that it does not perform. Preserve the private CI artifacts before their 30-day expiry if qualification or publication will be delayed.
 
@@ -32,12 +35,14 @@ GitHub PR checks also run the nonpublishing release fixtures. GitLab's configura
 
 ## Cut a release
 
+For a major release candidate, follow [Release candidates](#release-candidates) for the branch and changelog in steps 1 and 2. Leave the draft PR open. Check the GitHub CI results before tagging the commit on the release branch. The mirror sends the tag to GitLab, where both architecture jobs qualify it.
+
 1. Merge the source changes and verify the exact commit on both forges. Investigate failed jobs; a successful mirror only proves the Git push succeeded.
 2. Prepare a version/changelog PR with migration instructions. Preview the pending `changes/` fragments with `uv run --no-project --with towncrier==26.9.0 towncrier build --draft --version X.Y.Z`, then build the reviewed entry with the same command without `--draft` and with `--yes`. Review the generated `CHANGELOG.md`, update version references and review the public release notes. From 3.7.0 on, a minor or major release's entry must open with a Highlights section, and a major release's entry must also have Migration notes; see "Changelog entries" below. Merge and qualify that exact source. The Go version comes from the release tag; preparing notes does not create a release.
 3. With maintainer approval, create the public `vX.Y.Z` tag or a `vX.Y.Z-rc.N` or `vX.Y.Z-beta.N` prerelease tag. No other tag shape is a release. The existing mirror starts the GitLab tag pipeline. Tag images report that version; branch candidates report `sha-<commit>`.
 4. Verify both architecture results, scans, the assembled index and public evidence. Review the actual manifests and configs, including history, environment and labels, as well as public asset contents for staging names or other private material. Source CI alone does not satisfy this step.
 5. With publication approval, run the blocking manual `github:release` job. It requires the existing public tag to resolve to the qualified commit. It copies the qualified index and images to the public version tags, creates or resumes a matching draft, verifies uploaded asset digests and publishes the release. Stable releases then advance eligible public and staging container `vX.Y`, `vX` and `latest` tags according to the container alias contract below. GitHub's latest-release pointer follows the same global stable-version ordering as container `latest`. For a prerelease, only `rc` is eligible to move, subject to the checks in the alias contract below. The Helm chart is published by a separate job that starts after this one succeeds; see "Helm chart" below.
-6. Pull the public version by digest from each registry, verify its platforms and version, download and check the release evidence, and read back all intended aliases. Publication does not deploy the service. The optional Docker Hub description sync is a separate manual job after review of its copy.
+6. Pull the public version by digest from each registry, verify its platforms and version, download and check the release evidence, and read back all intended aliases. Publication does not deploy the service. Then check [Homebrew and the other listings](#homebrew-and-other-listings). The optional Docker Hub description sync is a separate manual job after review of its copy.
 
 CI needs registry write credentials for private staging, a GitHub token with release and GHCR publication access, and Docker Hub publication credentials. Credentials are supplied as protected CI variables. Do not put tokens in commands, artifacts, notes or Git remotes. The Docker auth directory is excluded from image context and removed by the CI cleanup step.
 
@@ -73,6 +78,8 @@ An RC is qualified and published by the same jobs as a stable release, with thes
 
 To try an RC, pull the exact tag (`ghcr.io/maxfield-allison/dnsweaver:v4.0.0-rc.2`) or install the matching chart with `--version 4.0.0-rc.2`. The `rc` alias can point to a beta, release candidate or stable release.
 
+**Branch for RCs of a major release.** The documentation site and the README people see first are built from `main`. Keep `main` on the current stable release while candidates for the next major are out: commit the candidate to a `release/X.0` branch, open a draft pull request from it to `main` so the CI checks run, and tag the commit on that branch. Fixes for the next candidate go to the same branch. Merge it to `main` when `X.0.0` ships. A candidate's documentation is in the repository at its tag.
+
 **Changelog for RCs.** Each RC has its own `## [X.Y.Z-rc.N]` entry, because the release job reads the entry for the exact tag. Build it with the fragments kept, so the next candidate and the final release can use them again:
 
 ```sh
@@ -83,7 +90,7 @@ Each RC entry lists everything since the last stable release. For the final rele
 
 ## Helm chart
 
-The `github:chart` job publishes the chart in `deploy/helm/dnsweaver` to `oci://ghcr.io/maxfield-allison/charts/dnsweaver`, so `helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver --version X.Y.Z` works. `release:assemble` checks the chart version, `appVersion`, prerelease flag, image tags and release-notes references before public image promotion. After the manual `github:release` job succeeds, `github:chart` starts on its own, logs in to GHCR and publishes with `python3 scripts/release.py publish-chart`. It shares the `public-release` resource group and installs Helm and ORAS at the versions pinned, with SHA-256 checksums, in `scripts/install-chart-tools.sh`. The first planned OCI chart release is v3.7.1; earlier releases have no published chart and install from a clone.
+The `github:chart` job publishes the chart in `deploy/helm/dnsweaver` to `oci://ghcr.io/maxfield-allison/charts/dnsweaver`, so `helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver --version X.Y.Z` works. `release:assemble` checks the chart version, `appVersion`, prerelease flag, image tags and release-notes references before public image promotion. After the manual `github:release` job succeeds, `github:chart` starts on its own, logs in to GHCR and publishes with `python3 scripts/release.py publish-chart`. It shares the `public-release` resource group and installs Helm and ORAS at the versions pinned, with SHA-256 checksums, in `scripts/install-chart-tools.sh`. OCI chart publishing starts with v3.7.1; earlier releases have no published chart and install from a clone.
 
 Release preparation updates `Chart.yaml` along with the changelog: `version` is the tag without its `v`, `appVersion` is the tag, and the Artifact Hub annotations (`artifacthub.io/prerelease`, `images`, `changes` and the release-notes links) describe the new tag. `release:assemble` and `github:chart` compare these with the tag, so a mismatch, including a stale tag left in the annotations, fails `release:assemble` before the pipeline promotes the public images or publishes the GitHub release. The check reads each `image:` line of the `artifacthub.io/images` annotation without its trailing YAML comment or its quotes, so a stale tag followed by a comment is still caught. An `image:` line it cannot read, such as an empty or comment-only value, a value with a space, or an image written in a flow mapping, fails the release instead of being skipped; write each image as `image: <reference>` on its own line. A prerelease tag publishes a prerelease chart version and needs `artifacthub.io/prerelease` set to `"true"`. The `changes` annotation must link to the release notes for the tag in at least one entry; the check cannot compare its text with the changelog, so review it by hand.
 
@@ -96,6 +103,25 @@ The job then pushes `deploy/helm/artifacthub-repo.yml` with ORAS to the `artifac
 **First publication.** The first push creates the GHCR package `charts/dnsweaver` as private. Make it public once, in the package settings on GitHub, so anonymous `helm install` works and Artifact Hub can list it; check its visibility after the first run.
 
 **Rerun guidance.** `github:chart` is safe to rerun at any point: an identical published chart is not pushed again and the Artifact Hub tag is refreshed. If it fails, read the log first. A different-digest failure means the same chart version was published from different content; do not delete or overwrite it, cut a new patch release instead. If the lookup fails, check registry availability and connectivity, the package name and the job's read access before rerunning. The images and release stay published in every case.
+
+## Homebrew and other listings
+
+Homebrew builds dnsweaver from the source archive of a public Git tag. Its bot looks for a new tag several times a day and proposes the update without any step on our side. That makes the tag the release for Homebrew users: a tag whose images fail to publish can still reach them, and v3.7.0 did.
+
+Before creating a public tag:
+
+- Build [the formula](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/d/dnsweaver.rb) from the candidate source and run its test. The test expects `dnsweaver --version` to print the version, and `dnsweaver --validate` to fail with "no providers configured" when no provider is set. A change to either needs a change to the formula.
+- Finish every check that can run on the commit, so that a pushed tag is unlikely to fail.
+
+Within a day after a stable release, compare each listing with the newest release:
+
+| Listing | How it updates | What to check |
+|---|---|---|
+| [Homebrew](https://formulae.brew.sh/formula/dnsweaver) | Its bot follows the public tags | The formula shows the new version. If the update failed, a maintainer answers on Homebrew's pull request. |
+| Artifact Hub | It reads the published Helm chart | The new chart version and its release notes are listed. |
+| Unraid Community Applications | The feed lists the DNSweaver template, whose Repository field uses `maxamill/dnsweaver:latest` | Read back the current template and verify that its image tag resolves to the expected stable digest. |
+
+Add a row for AUR if a package is published. Add rows for other listings as they appear.
 
 ## Container alias contract
 

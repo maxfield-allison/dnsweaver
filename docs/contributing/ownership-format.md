@@ -6,7 +6,7 @@ The independently serialized fixture in `pkg/provider/testdata/ownership-v1.json
 
 ## Records
 
-Zone-enumerating APIs store each owner's manifests at `_dnsweaver-state.<owner-hash-16>.<zone>`. This avoids unrelated writers changing one TXT RRset, including APIs that replace an entire RRset. RFC 2136 uses the known discovery name `_dnsweaver-state.<zone>` and exact-value DNS UPDATE operations. It needs no shared mutable index or AXFR. Readers recognize both forms. Each TXT value is one manifest, prefixed `dnsweaver-state=v1:` and followed by base64url JSON without padding. The object has these fields:
+Zone-enumerating APIs store each owner's manifests at `_dnsweaver-state.<owner-hash-16>.<zone>`. This avoids unrelated writers changing one TXT RRset, including APIs that replace an entire RRset. RFC 2136 uses the known discovery name `_dnsweaver-state.<zone>` and exact-value DNS UPDATE operations. It needs no shared mutable index or AXFR. A provider that lists the whole zone recognizes both forms. The RFC 2136 provider asks only for the discovery name, so it does not find manifests that an API provider wrote. Each TXT value is one manifest, prefixed `dnsweaver-state=v1:` and followed by base64url JSON without padding. The object has these fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Zone-enumerating APIs store each owner's manifests at `_dnsweaver-state.<owner-h
 | `pages` | array of strings | Ordered SHA-256 digests of encoded page values. An empty array represents no claims |
 | `entries` | integer | Number of ownership entries across those pages |
 
-Each page is a TXT record at `_dw-p.<owner-hash-16>.<page-hash-32>.<zone>`. Its value starts `dnsweaver-page=v1:` followed by base64url, without padding, of gzip-compressed JSON. The JSON is an array of entries with `name` and `value`: the normalized legacy ownership name and its existing versioned ownership value. Those values preserve exact record membership, instance identity, SRV/HTTPS fields and metadata. They are not a serialization of the runtime provider record or its private API identifier.
+Each page is a TXT record at `_dw-p.<owner-hash-16>.<page-hash-32>.<zone>`. Its value starts `dnsweaver-page=v1:` followed by base64url, without padding, of gzip-compressed JSON. The JSON is an array of entries with `name` and `value`: the normalized legacy ownership name and its existing ownership value, versioned or hostname-level. Those values preserve exact record membership, instance identity, SRV/HTTPS fields and metadata. They are not a serialization of the runtime provider record or its private API identifier.
 
 Gzip headers contain no timestamp or process identity. Entries sort by name and then value. Digests cover the complete encoded TXT value. A page is at most 3,500 encoded bytes; its expanded JSON is at most 256 KiB. A manifest is at most 3,500 encoded bytes, references at most 64 distinct pages, and describes at most 16,384 distinct entries. Provider limits may require smaller pages. Unknown fields, unsupported versions, invalid ownership values, duplicate entries, oversized input and checksum mismatches are errors.
 

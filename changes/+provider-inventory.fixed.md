@@ -1,0 +1,1 @@
+Technitium and AdGuard Home now report incomplete record lists as errors. An empty array still means there are no matching records. Technitium also refuses to change a record when it cannot read the existing records for that name.

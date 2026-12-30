@@ -8,9 +8,9 @@
 # interpolation, where the variables are sourced from Docker secrets.
 #
 # Usage in Dockerfile:
-#   COPY docker-entrypoint.sh /docker-entrypoint.sh
+#   COPY --chmod=0755 docker-entrypoint.sh /docker-entrypoint.sh
 #   ENTRYPOINT ["/docker-entrypoint.sh"]
-#   CMD ["dnsweaver"]
+#   CMD ["/usr/local/bin/entrypoint.sh"]   # image entrypoint; drops privileges
 #
 # Usage in docker-compose/swarm:
 #   secrets:
@@ -39,8 +39,8 @@ load_secrets() {
                 filename=$(basename "$secret_file")
                 varname=$(echo "$filename" | tr '[:lower:]-' '[:upper:]_')
 
-                # Read secret value (trim trailing newline)
-                value=$(cat "$secret_file" | tr -d '\n')
+                # Read secret value (the shell drops trailing newlines)
+                value=$(cat "$secret_file")
 
                 # Export as environment variable
                 export "$varname"="$value"

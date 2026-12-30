@@ -146,22 +146,24 @@ func TestResolveLXCFromInterfaces_LegacyFields(t *testing.T) {
 	}
 }
 
-func TestNeedsLiveLookup(t *testing.T) {
+func TestCoversWantedFamilies(t *testing.T) {
 	tests := []struct {
 		name     string
 		resolved ResolvedIPs
 		opts     ResolveOptions
 		want     bool
 	}{
-		{"no v4", ResolvedIPs{}, ResolveOptions{}, true},
-		{"v4 present, v6 not wanted", ResolvedIPs{V4: "10.0.0.1"}, ResolveOptions{}, false},
-		{"v4 present, v6 wanted but missing", ResolvedIPs{V4: "10.0.0.1"}, ResolveOptions{WantV6: true}, true},
-		{"both present", ResolvedIPs{V4: "10.0.0.1", V6: "fd00::1"}, ResolveOptions{WantV6: true}, false},
+		{"no IPv4", ResolvedIPs{}, ResolveOptions{}, false},
+		{"IPv4 only", ResolvedIPs{V4: "10.0.0.1"}, ResolveOptions{}, true},
+		{"IPv6 only", ResolvedIPs{V6: "fd00::1"}, ResolveOptions{WantV6: true, SkipV4: true}, true},
+		{"IPv6 missing in dual stack", ResolvedIPs{V4: "10.0.0.1"}, ResolveOptions{WantV6: true}, false},
+		{"IPv4 missing in dual stack", ResolvedIPs{V6: "fd00::1"}, ResolveOptions{WantV6: true}, false},
+		{"both families", ResolvedIPs{V4: "10.0.0.1", V6: "fd00::1"}, ResolveOptions{WantV6: true}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := needsLiveLookup(tt.resolved, tt.opts); got != tt.want {
-				t.Errorf("needsLiveLookup() = %v, want %v", got, tt.want)
+			if got := tt.opts.coversWantedFamilies(tt.resolved); got != tt.want {
+				t.Errorf("coversWantedFamilies() = %v, want %v", got, tt.want)
 			}
 		})
 	}

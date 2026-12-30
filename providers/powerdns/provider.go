@@ -6,13 +6,19 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strings"
+	"sync"
 
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
-// Provider implements provider.Provider for the PowerDNS Authoritative API.
+// Provider implements provider.Provider for a PowerDNS Authoritative server.
+//
+// It reads the zone through the HTTP API and writes every record, ownership
+// claim included, as a TSIG-signed DNS UPDATE over TCP to the same server. The
+// HTTP API also prepares the update path when auto-provisioning is on. Nothing
+// is written until the startup check has proved that path (see updatepath.go).
 type Provider struct {
 	name       string
 	zone       string
@@ -21,6 +27,20 @@ type Provider struct {
 	client     *Client
 	logger     *slog.Logger
 	httpClient *http.Client
+
+	// DNS UPDATE path settings, fixed at construction.
+	updateServer         string
+	keyName              string
+	tsigSecret           string
+	tsigAlgorithm        string
+	disableAutoProvision bool
+	dryRun               bool
+	// legacyWrites is set when claims are stored as per-host TXT records, the
+	// layout in which an answer and its claim can go out as one update.
+	legacyWrites bool
+
+	pathMu sync.Mutex
+	path   updatePath
 }
 
 // ProviderOption is a functional option for configuring the Provider.
@@ -52,12 +72,25 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
+	updateServer, err := config.dnsUpdateAddress()
+	if err != nil {
+		return nil, err
+	}
+	algorithm := config.TSIGAlgorithm
+	if algorithm == "" {
+		algorithm = DefaultTSIGAlgorithm
+	}
 	p := &Provider{
-		name:     name,
-		zone:     config.Zone,
-		serverID: config.ServerID,
-		ttl:      config.TTL,
-		logger:   slog.Default(),
+		name:                 name,
+		zone:                 config.Zone,
+		serverID:             config.ServerID,
+		ttl:                  config.TTL,
+		logger:               slog.Default(),
+		updateServer:         updateServer,
+		keyName:              config.tsigKeyName(name),
+		tsigSecret:           config.TSIGSecret,
+		tsigAlgorithm:        algorithm,
+		disableAutoProvision: config.DisableAutoProvision,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -118,12 +151,17 @@ func (p *Provider) Identity() provider.ProviderIdentity {
 	return provider.ProviderIdentity{
 		Type:     "powerdns",
 		Endpoint: p.client.baseURL,
-		Zone:     p.zone,
+		Zone:     provider.NormalizeZone(p.zone),
 	}
 }
 
-// Ping checks API connectivity/auth (via the client) and enforces that the
-// configured zone pre-exists. dnsweaver never creates zones.
+// Ping checks API connectivity/auth (via the client), enforces that the
+// configured zone pre-exists, and then runs the startup check of the DNS UPDATE
+// path until it has passed once, except in dry-run mode. dnsweaver never
+// creates zones.
+//
+// A failed check is the instance's readiness failure: the provider manager
+// keeps the instance pending and /ready reports it, with the specific error.
 func (p *Provider) Ping(ctx context.Context) error {
 	if err := p.client.Ping(ctx); err != nil {
 		return fmt.Errorf("ping failed: %w", err)
@@ -134,7 +172,10 @@ func (p *Provider) Ping(ctx context.Context) error {
 		}
 		return fmt.Errorf("ping failed: %w", err)
 	}
-	return nil
+	if p.dryRun {
+		return nil
+	}
+	return p.verifyUpdatePath(ctx)
 }
 
 // List returns all managed records of supported types in the configured zone.
@@ -157,17 +198,7 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 			}
 			target, srv, derr := decodeContent(rt, ar.Content)
 			if derr != nil {
-				// Missing TXT can look like missing ownership to the caller.
-				if rt == provider.RecordTypeTXT {
-					return nil, fmt.Errorf("listing TXT records at %q: %w", rs.Name, derr)
-				}
-				p.logger.Warn("skipping undecodable record",
-					slog.String("provider", p.name),
-					slog.String("name", rs.Name),
-					slog.String("type", rs.Type),
-					slog.String("error", derr.Error()),
-				)
-				continue
+				return nil, fmt.Errorf("listing %s records at %q: %w", rt, rs.Name, derr)
 			}
 			records = append(records, provider.Record{
 				Hostname:   hostname,
@@ -187,182 +218,143 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
-// writableRRset returns the existing set, or nil if absent. A PATCH replaces
-// the whole set, so a disabled record protects every member and their TTL.
-func (p *Provider) writableRRset(ctx context.Context, hostname string, rt provider.RecordType) (*rrset, error) {
+// checkWriteInventory reads the API before a write because DNS UPDATE cannot
+// see disabled rows. It also rejects malformed records or ambiguous TXT and reports
+// whether a requested TXT value is stored in another form, such as split into
+// several strings, so that adding it would leave two copies.
+func (p *Provider) checkWriteInventory(ctx context.Context, records ...provider.Record) (bool, error) {
+	// Check answer and claim against one fresh view. A cached inventory can
+	// predate an operator change, and a filtered response can hide it.
 	zone, err := p.client.GetZone(ctx, p.zone)
 	if err != nil {
-		return nil, fmt.Errorf("reading existing rrset: %w", err)
+		return false, fmt.Errorf("checking PowerDNS inventory before writing: %w", err)
 	}
-	name := canonicalize(hostname)
-	for i := range zone.RRsets {
-		rs := &zone.RRsets[i]
-		if !strings.EqualFold(rs.Name, name) || rs.Type != string(rt) {
+	otherForm := false
+	for _, record := range records {
+		name := p.absoluteName(record.Hostname)
+		rs := zone.findRRset(name, string(record.Type))
+		if rs == nil {
 			continue
 		}
-		for _, record := range rs.Records {
-			if record.Disabled {
+		for _, row := range rs.Records {
+			if row.Disabled {
 				p.logger.WarnContext(ctx, "PowerDNS write held because the record set contains a disabled record",
 					slog.String("provider", p.name),
 					slog.String("hostname", strings.TrimSuffix(name, ".")),
-					slog.String("type", string(rt)),
+					slog.String("type", string(record.Type)),
 					slog.String("resolution", "Review the disabled record in PowerDNS. Enable or remove it only if dnsweaver should manage this record set."),
 				)
-				return nil, fmt.Errorf("%s %s contains a disabled PowerDNS record. Review the disabled record before enabling or removing it to allow dnsweaver to manage this RRset", name, rt)
+				return false, &heldError{reason: fmt.Sprintf(
+					"%s %s holds a record that is disabled in PowerDNS; dnsweaver leaves it disabled and writes nothing to this name and type until the disabled record is deleted or enabled",
+					strings.TrimSuffix(name, "."), record.Type)}
 			}
 		}
-		return rs, nil
-	}
-	return nil, nil
-}
-
-// rrsetMatchKeys normalizes comparison only, preserving the original API
-// content for siblings written back in a REPLACE.
-func rrsetMatchKeys(rt provider.RecordType, records []apiRecord) ([]string, error) {
-	keys := make([]string, len(records))
-	for i, record := range records {
-		if rt != provider.RecordTypeTXT {
-			keys[i] = record.Content
+		if record.Type == provider.RecordTypeTXT {
+			found, err := matchInventoryTXT(rs, record.Target)
+			if err != nil {
+				return false, err
+			}
+			otherForm = otherForm || found
 			continue
 		}
-		key, err := unquoteTXT(record.Content)
-		if err != nil {
-			return nil, err
+		for _, row := range rs.Records {
+			if _, _, err := decodeContent(record.Type, row.Content); err != nil {
+				return false, fmt.Errorf("checking %s records at %q: %w", record.Type, rs.Name, err)
+			}
 		}
-		keys[i] = key
 	}
-	return keys, nil
+	return otherForm, nil
 }
 
-func recordMatchKey(record provider.Record, content string) string {
-	if record.Type == provider.RecordTypeTXT {
-		return record.Target
+func matchInventoryTXT(rs *rrset, target string) (bool, error) {
+	matches, otherForm := 0, false
+	for _, row := range rs.Records {
+		text, err := unquoteTXT(row.Content)
+		if err != nil {
+			return false, fmt.Errorf("checking TXT records at %q: %w", rs.Name, err)
+		}
+		if text == target {
+			matches++
+			otherForm = row.Content != quoteTXT(target)
+		}
 	}
-	return content
+	if matches > 1 {
+		return false, fmt.Errorf("checking TXT records at %q: several stored records carry the same text", rs.Name)
+	}
+	return otherForm, nil
 }
 
-func findRRsetMatch(rt provider.RecordType, keys []string, key string) (int, error) {
-	first := slices.Index(keys, key)
-	if rt == provider.RecordTypeTXT && first >= 0 && slices.Contains(keys[first+1:], key) {
-		return -1, fmt.Errorf("multiple PowerDNS TXT records match the same payload")
+// mapInsertError reports a failed prerequisite as a conflict, the way the
+// reconciler expects a lost race to look.
+func mapInsertError(action, hostname string, err error) error {
+	if errors.Is(err, dnsupdate.ErrCreatePrecondition) {
+		return fmt.Errorf("%s record %s: %w: %w", action, hostname, provider.ErrConflict, err)
 	}
-	return first, nil
+	return fmt.Errorf("%s record %s: %w", action, hostname, err)
 }
 
-// Create adds a DNS record using read-modify-write: it merges the new content
-// into the existing rrset (preserving siblings) and REPLACEs the rrset.
-// A disabled member protects the whole rrset from writes.
+// Create adds a record with a signed DNS UPDATE. A record already present is a
+// no-op. Supported data records join their RRset with a conditional insert
+// that keeps its TTL. Ownership writes keep the plain add path.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
-	content, err := recordContent(record)
+	wire, err := p.toWireRecord(record)
 	if err != nil {
 		return fmt.Errorf("encoding %s record: %w", record.Type, err)
 	}
-	ttl := record.TTL
-	if ttl <= 0 {
-		ttl = p.ttl
-	}
-
-	rs, err := p.writableRRset(ctx, record.Hostname, record.Type)
+	client, err := p.writer(ctx)
 	if err != nil {
 		return err
 	}
-	var existing []apiRecord
-	if rs != nil {
-		existing = rs.Records
-	}
-
-	keys, err := rrsetMatchKeys(record.Type, existing)
+	otherForm, err := p.checkWriteInventory(ctx, record)
 	if err != nil {
-		return fmt.Errorf("matching existing rrset: %w", err)
+		return err
 	}
-	matchIdx, err := findRRsetMatch(record.Type, keys, recordMatchKey(record, content))
-	if err != nil {
-		return fmt.Errorf("matching existing rrset: %w", err)
-	}
-	if matchIdx >= 0 {
-		return nil // already present and active — idempotent no-op
-	}
-
-	merged := append(slices.Clone(existing), apiRecord{Content: content})
-
-	out := rrset{
-		Name:       canonicalize(record.Hostname),
-		Type:       string(record.Type),
-		TTL:        ttl,
-		ChangeType: "REPLACE",
-		Records:    merged,
-	}
-	if err := p.client.PatchRRsets(ctx, p.zone, []rrset{out}); err != nil {
-		return fmt.Errorf("creating %s record: %w", record.Type, err)
+	stateTXT := record.Type == provider.RecordTypeTXT && provider.IsOwnershipStateRecord(record.Hostname)
+	if p.CanConfirmInsertionFor(record.Type) && !provider.IsOwnershipRecord(record.Hostname) && !stateTXT {
+		inserted, err := client.InsertMember(ctx, wire)
+		if err != nil {
+			return mapInsertError("inserting", record.Hostname, err)
+		}
+		if !inserted {
+			return nil // already present: idempotent no-op
+		}
+	} else {
+		// An identical record is sent anyway: adding it again changes nothing,
+		// and restores a claim that another writer removed since the check.
+		if otherForm {
+			return nil
+		}
+		if err := client.Create(ctx, wire); err != nil {
+			return fmt.Errorf("creating %s record: %w", record.Type, err)
+		}
 	}
 	p.logger.Info("created record",
 		slog.String("provider", p.name),
 		slog.String("hostname", record.Hostname),
 		slog.String("type", string(record.Type)),
 		slog.String("target", record.Target),
-		slog.Int("ttl", ttl),
 	)
 	return nil
 }
 
-// OwnershipReplacesRRset marks the API's read-modify-write member operations.
-// Compact ownership uses separate owner names; shared data RRsets remain guarded.
-func (p *Provider) OwnershipReplacesRRset() bool { return true }
-
-// Delete removes a DNS record using read-modify-write: it drops the matching
-// content and REPLACEs the rrset with the remainder, or DELETEs the rrset when
-// no records remain. Absent records are a no-op in a writable rrset.
-// A disabled member protects the whole rrset from writes.
+// Delete removes one exact record with a signed DNS UPDATE. An absent record is
+// a no-op, and siblings in the RRset are untouched.
 func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
-	content, err := recordContent(record)
+	if err := provider.CheckTXTClaimRemoval(record); err != nil {
+		return err
+	}
+	wire, err := p.toWireRecord(record)
 	if err != nil {
 		return fmt.Errorf("encoding %s record: %w", record.Type, err)
 	}
-	rs, err := p.writableRRset(ctx, record.Hostname, record.Type)
+	client, err := p.writer(ctx)
 	if err != nil {
 		return err
 	}
-	if rs == nil || len(rs.Records) == 0 {
-		return nil // rrset absent — nothing to delete
+	if _, err := p.checkWriteInventory(ctx, record); err != nil {
+		return err
 	}
-
-	keys, err := rrsetMatchKeys(record.Type, rs.Records)
-	if err != nil {
-		return fmt.Errorf("matching existing rrset: %w", err)
-	}
-	matchKey := recordMatchKey(record, content)
-	matchIdx, err := findRRsetMatch(record.Type, keys, matchKey)
-	if err != nil {
-		return fmt.Errorf("matching existing rrset: %w", err)
-	}
-	if matchIdx < 0 {
-		return nil // content not present — no-op
-	}
-	remaining := make([]apiRecord, 0, len(rs.Records))
-	for i, ar := range rs.Records {
-		if keys[i] == matchKey {
-			continue
-		}
-		remaining = append(remaining, ar)
-	}
-
-	var out rrset
-	if len(remaining) == 0 {
-		out = rrset{
-			Name:       canonicalize(record.Hostname),
-			Type:       string(record.Type),
-			ChangeType: "DELETE",
-		}
-	} else {
-		out = rrset{
-			Name:       canonicalize(record.Hostname),
-			Type:       string(record.Type),
-			TTL:        rs.TTL, // preserve the existing rrset TTL — survivors are untouched
-			ChangeType: "REPLACE",
-			Records:    remaining,
-		}
-	}
-	if err := p.client.PatchRRsets(ctx, p.zone, []rrset{out}); err != nil {
+	if err := client.Delete(ctx, wire); err != nil {
 		return fmt.Errorf("deleting %s record: %w", record.Type, err)
 	}
 	p.logger.Info("deleted record",
@@ -374,80 +366,35 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 	return nil
 }
 
-// Update modifies a record in place by swapping existing content for desired
-// content within the rrset (preserving siblings) and REPLACEing it. Implements
-// provider.Updater. Returns provider.ErrNotFound if the rrset, or the specific
-// existing record within it, is not present.
-// A disabled member protects the whole rrset from writes.
+// CanUpdateInPlace reports the types this adapter can update for reconciliation.
+// A CNAME is left to the reconciler's checked delete-and-insert path.
+func (p *Provider) CanUpdateInPlace(recordType provider.RecordType) bool {
+	return recordType != provider.RecordTypeCNAME && p.Capabilities().SupportsRecordType(recordType)
+}
+
+// Update swaps the existing record for the desired one in a single signed
+// DNS UPDATE that removes the old value and adds the new one. Siblings in the
+// RRset are untouched. A TXT update requires the observed RRset to remain current.
 func (p *Provider) Update(ctx context.Context, existing, desired provider.Record) error {
-	desiredContent, err := recordContent(desired)
-	if err != nil {
-		return fmt.Errorf("encoding desired %s record: %w", desired.Type, err)
+	if existing.Type == provider.RecordTypeCNAME || desired.Type == provider.RecordTypeCNAME {
+		return errors.New("PowerDNS cannot conditionally update a CNAME in place; retaining existing records")
 	}
-	existingContent, err := recordContent(existing)
+	oldWire, err := p.toWireRecord(existing)
 	if err != nil {
 		return fmt.Errorf("encoding existing %s record: %w", existing.Type, err)
 	}
-	ttl := desired.TTL
-	if ttl <= 0 {
-		ttl = p.ttl
+	newWire, err := p.toWireRecord(desired)
+	if err != nil {
+		return fmt.Errorf("encoding desired %s record: %w", desired.Type, err)
 	}
-
-	rs, err := p.writableRRset(ctx, desired.Hostname, desired.Type)
+	client, err := p.writer(ctx)
 	if err != nil {
 		return err
 	}
-	if rs == nil {
-		return provider.ErrNotFound
+	if _, err := p.checkWriteInventory(ctx, existing, desired); err != nil {
+		return err
 	}
-
-	keys, err := rrsetMatchKeys(desired.Type, rs.Records)
-	if err != nil {
-		return fmt.Errorf("matching existing rrset: %w", err)
-	}
-	existingKey := recordMatchKey(existing, existingContent)
-	desiredKey := recordMatchKey(desired, desiredContent)
-	existingIdx, err := findRRsetMatch(desired.Type, keys, existingKey)
-	if err != nil {
-		return fmt.Errorf("matching existing record: %w", err)
-	}
-	if existingIdx < 0 {
-		return provider.ErrNotFound
-	}
-
-	// Keep the stored representation of an existing desired value, including
-	// its TXT segment boundaries, when replacing the RRset.
-	desiredIdx, err := findRRsetMatch(desired.Type, keys, desiredKey)
-	if err != nil {
-		return fmt.Errorf("matching desired record: %w", err)
-	}
-	if desiredIdx >= 0 {
-		desiredContent = rs.Records[desiredIdx].Content
-	}
-
-	// Build the replacement set: collapse existingContent and any pre-existing
-	// copy of desiredContent into one desired record and preserve other siblings.
-	out := make([]apiRecord, 0, len(rs.Records))
-	desiredWritten := false
-	for i, ar := range rs.Records {
-		if keys[i] == existingKey || keys[i] == desiredKey {
-			if !desiredWritten {
-				out = append(out, apiRecord{Content: desiredContent})
-				desiredWritten = true
-			}
-			continue
-		}
-		out = append(out, ar)
-	}
-
-	patch := rrset{
-		Name:       canonicalize(desired.Hostname),
-		Type:       string(desired.Type),
-		TTL:        ttl,
-		ChangeType: "REPLACE",
-		Records:    out,
-	}
-	if err := p.client.PatchRRsets(ctx, p.zone, []rrset{patch}); err != nil {
+	if err := client.Update(ctx, oldWire, newWire); err != nil {
 		return fmt.Errorf("updating %s record: %w", desired.Type, err)
 	}
 	p.logger.Info("updated record",
@@ -456,7 +403,7 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 		slog.String("type", string(desired.Type)),
 		slog.String("old_target", existing.Target),
 		slog.String("new_target", desired.Target),
-		slog.Int("ttl", ttl),
+		slog.Int("ttl", desired.TTL),
 	)
 	return nil
 }
@@ -464,3 +411,6 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 // Ensure Provider implements the required interfaces at compile time.
 var _ provider.Provider = (*Provider)(nil)
 var _ provider.Updater = (*Provider)(nil)
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

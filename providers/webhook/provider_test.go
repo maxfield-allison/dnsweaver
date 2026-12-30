@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,14 @@ import (
 func TestProvider_Interface(t *testing.T) {
 	// Verify Provider implements provider.Provider at compile time
 	var _ provider.Provider = (*Provider)(nil)
+}
+
+func TestStartupProbeNameIsReserved(t *testing.T) {
+	const name = "Check.Example.COM."
+	instance := &provider.ProviderInstance{Provider: &Provider{probeName: "check.example.com"}}
+	if err := instance.ValidateWorkloadName(name); err == nil || !strings.Contains(err.Error(), name) {
+		t.Errorf("error = %v, want a reservation for %s", err, name)
+	}
 }
 
 func TestNew(t *testing.T) {

@@ -4,6 +4,7 @@ package cloudflare
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -42,8 +43,9 @@ type apiResponse struct {
 	Messages   []apiMessage    `json:"messages"`
 	Result     json.RawMessage `json:"result"`
 	ResultInfo *struct {
-		Page       int `json:"page"`
-		TotalPages int `json:"total_pages"`
+		Page       int  `json:"page"`
+		TotalPages int  `json:"total_pages"`
+		TotalCount *int `json:"total_count"`
 	} `json:"result_info"`
 }
 
@@ -68,6 +70,7 @@ type dnsRecord struct {
 	TTL      int            `json:"ttl"`
 	Proxied  bool           `json:"proxied"`
 	ZoneID   string         `json:"zone_id"`
+	Comment  string         `json:"comment"`
 	Data     *srvRecordData `json:"data,omitempty"`     // For SRV records
 	Priority *uint16        `json:"priority,omitempty"` // For MX records
 }
@@ -83,11 +86,6 @@ type srvRecordData struct {
 	Name     string `json:"name,omitempty"`    // e.g., "example.com"
 }
 
-// dnsRecordsResponse wraps the DNS records list response.
-type dnsRecordsResponse struct {
-	Result []dnsRecord `json:"result"`
-}
-
 // createRecordRequest is the request body for creating a DNS record.
 type createRecordRequest struct {
 	Type     string         `json:"type"`
@@ -95,6 +93,7 @@ type createRecordRequest struct {
 	Content  string         `json:"content,omitempty"`
 	TTL      int            `json:"ttl"`
 	Proxied  bool           `json:"proxied"`
+	Comment  string         `json:"comment,omitempty"`  // Left out of updates, which keep the stored comment
 	Data     *srvRecordData `json:"data,omitempty"`     // For SRV records
 	Priority *uint16        `json:"priority,omitempty"` // For MX records
 }
@@ -158,6 +157,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 		slog.String("path", path),
 	)
 
+	if method != http.MethodGet {
+		ctx = provider.TraceWrite(ctx)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
@@ -168,13 +170,13 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("executing request: %w", err)
+		return nil, provider.Unanswered(ctx, fmt.Errorf("executing request: %w", err))
 	}
 	defer resp.Body.Close()
 
 	respBody, err := httputil.ReadBody(resp, 0)
 	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
+		return nil, provider.Unanswered(ctx, fmt.Errorf("reading response body: %w", err))
 	}
 
 	// Handle non-2xx status codes
@@ -188,6 +190,10 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 			// Error code 81058 = "An identical record already exists"
 			if errCode == 81053 || errCode == 81058 {
 				return nil, provider.ErrConflict
+			}
+			// Error code 81044 = "Record does not exist"
+			if errCode == 81044 {
+				return nil, provider.ErrNotFound
 			}
 			// Error code 81057 = "CNAME and the record type cannot be used together"
 			// Also check message for CNAME conflicts (defensive)
@@ -238,15 +244,23 @@ func (c *Client) GetZoneID(ctx context.Context, domain string) (string, error) {
 
 		resp, err := c.doRequest(ctx, http.MethodGet, "/zones?"+params.Encode(), nil)
 		if err != nil {
-			continue // Try next level
+			// Only an answer without this zone leads to its parent, which can be
+			// another zone of the same account.
+			return "", fmt.Errorf("looking up zone %s: %w", zoneName, err)
 		}
 
 		var zones zonesResponse
 		if err := json.Unmarshal(resp.Result, &zones.Result); err != nil {
-			continue
+			return "", fmt.Errorf("reading the answer for zone %s: %w", zoneName, err)
+		}
+		if zones.Result == nil {
+			return "", fmt.Errorf("the answer for zone %s has no list of zones", zoneName)
 		}
 
 		if len(zones.Result) > 0 {
+			if zones.Result[0].ID == "" {
+				return "", fmt.Errorf("the answer for zone %s has no zone ID", zoneName)
+			}
 			c.logger.Debug("found zone",
 				slog.String("domain", domain),
 				slog.String("zone", zoneName),
@@ -272,13 +286,43 @@ func (c *Client) GetZoneName(ctx context.Context, zoneID string) (string, error)
 	return zone.Name, nil
 }
 
-// ListRecords returns all pages of DNS records of the specified type.
+// ListRecords returns all pages of DNS records of the specified type, or of
+// every type when recordType is empty.
 func (c *Client) ListRecords(ctx context.Context, zoneID string, recordType string) ([]dnsRecord, error) {
 	params := url.Values{}
-	params.Set("type", recordType)
-	params.Set("per_page", "100")
+	if recordType != "" {
+		params.Set("type", recordType)
+	}
+	return c.listPages(ctx, zoneID, params)
+}
+
+// errListingMoved means that the zone changed while its pages were read.
+var errListingMoved = errors.New("DNS records changed during the listing")
+
+// listingAttempts bounds how often a listing starts over because the zone
+// changed. A zone that never holds still leaves the work to the next cycle.
+const listingAttempts = 3
+
+// listPages reads every page of the records params selects. A page set that is
+// incomplete or does not add up is an error, never a shorter listing.
+func (c *Client) listPages(ctx context.Context, zoneID string, params url.Values) ([]dnsRecord, error) {
+	for attempt := 1; ; attempt++ {
+		records, err := c.readPages(ctx, zoneID, params)
+		if !errors.Is(err, errListingMoved) || attempt == listingAttempts {
+			return records, err
+		}
+	}
+}
+
+func (c *Client) readPages(ctx context.Context, zoneID string, params url.Values) ([]dnsRecord, error) {
+	// A record can move from one page to another between two requests and be
+	// missed. One page is one reading of the zone, so ask for a size that holds
+	// most zones and still fits the response limit when every record is a long
+	// TXT value.
+	params.Set("per_page", "1000")
 	var records []dnsRecord
 	seen := make(map[string]bool)
+	totalPages, totalCount := 0, -1
 	for page := 1; page <= 10000; page++ {
 		params.Set("page", strconv.Itoa(page))
 		path := fmt.Sprintf("/zones/%s/dns_records?%s", zoneID, params.Encode())
@@ -298,21 +342,33 @@ func (c *Client) ListRecords(ctx context.Context, zoneID string, recordType stri
 				continue
 			}
 			if seen[record.ID] {
-				return nil, fmt.Errorf("DNS record appeared on multiple listing pages")
+				return nil, fmt.Errorf("%w: a record is on two pages", errListingMoved)
 			}
 			seen[record.ID] = true
 		}
 		records = append(records, batch...)
 		if resp.ResultInfo != nil {
-			if page == 1 && resp.ResultInfo.TotalPages == 0 && len(batch) == 0 {
+			if count := resp.ResultInfo.TotalCount; count != nil {
+				if page > 1 && *count != totalCount {
+					return nil, fmt.Errorf("%w: the count went from %d to %d", errListingMoved, totalCount, *count)
+				}
+				totalCount = *count
+			}
+			if page == 1 && resp.ResultInfo.TotalPages == 0 && len(batch) == 0 && totalCount <= 0 {
 				return records, nil
 			}
-			if resp.ResultInfo.Page != page || resp.ResultInfo.TotalPages < page {
+			if resp.ResultInfo.Page != page || resp.ResultInfo.TotalPages < page || page > 1 && resp.ResultInfo.TotalPages != totalPages {
 				return nil, fmt.Errorf("inconsistent DNS record pagination")
 			}
-			if page == resp.ResultInfo.TotalPages {
+			totalPages = resp.ResultInfo.TotalPages
+			if page == totalPages {
+				if totalCount >= 0 && totalCount != len(records) {
+					return nil, fmt.Errorf("%w: read %d of %d records", errListingMoved, len(records), totalCount)
+				}
 				return records, nil
 			}
+		} else if totalPages > 0 {
+			return nil, fmt.Errorf("inconsistent DNS record pagination")
 		} else if len(batch) < 100 {
 			return records, nil
 		}
@@ -320,8 +376,9 @@ func (c *Client) ListRecords(ctx context.Context, zoneID string, recordType stri
 	return nil, fmt.Errorf("DNS record pagination exceeded 10000 pages")
 }
 
-// CreateRecord creates a new DNS record in the specified zone.
-func (c *Client) CreateRecord(ctx context.Context, zoneID string, recordType, name, content string, ttl int, proxied bool) error {
+// CreateRecord creates a new DNS record in the specified zone and returns its
+// ID, which is empty when the reply does not name one.
+func (c *Client) CreateRecord(ctx context.Context, zoneID string, recordType, name, content string, ttl int, proxied bool) (string, error) {
 	reqBody := createRecordRequest{
 		Type:    recordType,
 		Name:    name,
@@ -332,13 +389,19 @@ func (c *Client) CreateRecord(ctx context.Context, zoneID string, recordType, na
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return fmt.Errorf("marshaling request: %w", err)
+		return "", fmt.Errorf("marshaling request: %w", err)
 	}
 
 	path := fmt.Sprintf("/zones/%s/dns_records", zoneID)
-	_, err = c.doRequest(ctx, http.MethodPost, path, strings.NewReader(string(bodyBytes)))
+	resp, err := c.doRequest(ctx, http.MethodPost, path, strings.NewReader(string(bodyBytes)))
 	if err != nil {
-		return fmt.Errorf("creating record: %w", err)
+		return "", fmt.Errorf("creating record: %w", err)
+	}
+
+	// Cloudflare accepted the record. An unreadable reply costs only its ID.
+	var stored dnsRecord
+	if err := json.Unmarshal(resp.Result, &stored); err != nil {
+		stored.ID = ""
 	}
 
 	c.logger.Info("created DNS record",
@@ -350,7 +413,7 @@ func (c *Client) CreateRecord(ctx context.Context, zoneID string, recordType, na
 		slog.Bool("proxied", proxied),
 	)
 
-	return nil
+	return stored.ID, nil
 }
 
 // CreateSRVRecord creates an SRV record in the specified zone.
@@ -578,24 +641,17 @@ func equalRecordContent(recordType, a, b string) bool {
 	}
 }
 
-// FindRecords finds DNS records by name and type in the given zone.
+// FindRecords returns every page of the DNS records with this name and type.
 func (c *Client) FindRecords(ctx context.Context, zoneID, recordType, name string) ([]dnsRecord, error) {
 	params := url.Values{}
 	params.Set("type", recordType)
 	params.Set("name", name)
 
-	path := fmt.Sprintf("/zones/%s/dns_records?%s", zoneID, params.Encode())
-	resp, err := c.doRequest(ctx, http.MethodGet, path, nil)
+	records, err := c.listPages(ctx, zoneID, params)
 	if err != nil {
 		return nil, fmt.Errorf("finding record: %w", err)
 	}
-
-	var records dnsRecordsResponse
-	if err := json.Unmarshal(resp.Result, &records.Result); err != nil {
-		return nil, fmt.Errorf("parsing records response: %w", err)
-	}
-
-	return records.Result, nil
+	return records, nil
 }
 
 // FindRecord finds the first DNS record by name and type in the given zone.

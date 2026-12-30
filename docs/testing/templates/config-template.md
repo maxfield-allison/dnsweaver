@@ -12,9 +12,9 @@ Standardized test checklist for configuration loading, validation, and secrets h
 |---|------|-------------|----------|
 | V1 | All required vars | Config loads successfully with all required vars set | Required |
 | V2 | Missing required var | Clear error naming the missing variable | Required |
-| V3 | Empty string var | Empty string treated as unset for required fields | Required |
+| V3 | Empty string var | Cover the field’s empty-value behavior | Required |
 | V4 | Default values | Omitted optional vars use documented defaults | Required |
-| V5 | Boolean parsing | `"true"`, `"1"`, `"yes"` all accepted | Recommended |
+| V5 | Boolean parsing | Cover documented values and reject invalid inputs | Recommended |
 | V6 | Duration parsing | `"10s"`, `"5m"`, `"1h"` parsed correctly | Recommended |
 | V7 | Integer parsing | Invalid integer → clear error | Recommended |
 | V8 | Case sensitivity | Env var names are case-sensitive (standard behavior) | Required |
@@ -34,7 +34,7 @@ Standardized test checklist for configuration loading, validation, and secrets h
 
 | # | Test | Description | Priority |
 |---|------|-------------|----------|
-| D1 | Zone format | Zone must end with `.` → error if missing | Required |
+| D1 | Zone format | An RFC 2136 client zone must end with `.` | Required |
 | D2 | Server format | Server address validated (host:port) | Required |
 | D3 | TSIG completeness | If any TSIG field set, all required TSIG fields must be set | Required |
 | D4 | TSIG algorithm | Unsupported algorithm → error listing valid options | Required |
@@ -63,38 +63,45 @@ Standardized test checklist for configuration loading, validation, and secrets h
 
 ## Implementation Pattern
 
+Save this as a test file in `internal/config` and run it in a clean test environment.
+`LoadAtPath("")` loads environment configuration without reading a YAML file.
+
 ```go
 package config_test
 
 import (
+    "strings"
     "testing"
 
     "github.com/maxfield-allison/dnsweaver/internal/config"
 )
 
-func TestLoad_MinimalConfig(t *testing.T) {
+func TestLoad_MinimalConfigExample(t *testing.T) {
     t.Setenv("DNSWEAVER_INSTANCES", "test")
     t.Setenv("DNSWEAVER_TEST_TYPE", "technitium")
     t.Setenv("DNSWEAVER_TEST_URL", "http://dns.example.com")
-    t.Setenv("DNSWEAVER_TEST_API_KEY", "secret")
+    t.Setenv("DNSWEAVER_TEST_TOKEN", "test-token")
+    t.Setenv("DNSWEAVER_TEST_TARGET", "192.0.2.1")
     t.Setenv("DNSWEAVER_TEST_ZONE", "example.com.")
-    t.Setenv("DNSWEAVER_TEST_DOMAINS", "example.com")
+    t.Setenv("DNSWEAVER_TEST_DOMAINS", "*.example.com")
 
-    cfg, err := config.Load()
+    cfg, err := config.LoadAtPath("")
     if err != nil {
         t.Fatalf("Load: %v", err)
     }
-    if len(cfg.Instances) != 1 {
-        t.Fatalf("expected 1 instance, got %d", len(cfg.Instances))
+    if len(cfg.ProviderInstances) != 1 {
+        t.Fatalf("expected 1 instance, got %d", len(cfg.ProviderInstances))
     }
 }
 
 func TestLoad_MissingRequired(t *testing.T) {
     t.Setenv("DNSWEAVER_INSTANCES", "test")
-    // Missing TYPE
-    _, err := config.Load()
-    if err == nil {
-        t.Fatal("expected error for missing type")
+    t.Setenv("DNSWEAVER_TEST_TYPE", "")
+    t.Setenv("DNSWEAVER_TEST_TARGET", "192.0.2.1")
+    t.Setenv("DNSWEAVER_TEST_DOMAINS", "*.example.com")
+    _, err := config.LoadAtPath("")
+    if err == nil || !strings.Contains(err.Error(), "DNSWEAVER_TEST_TYPE") {
+        t.Fatalf("LoadAtPath error = %v, want missing DNSWEAVER_TEST_TYPE", err)
     }
 }
 ```

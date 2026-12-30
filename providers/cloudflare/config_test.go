@@ -203,48 +203,6 @@ func TestLoadConfig_InvalidTTL(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_ProxiedVariations(t *testing.T) {
-	tests := []struct {
-		name  string
-		value string
-		want  bool
-	}{
-		{"true", "true", true},
-		{"TRUE", "TRUE", true},
-		{"1", "1", true},
-		{"yes", "yes", true},
-		{"on", "on", true},
-		{"false", "false", false},
-		{"FALSE", "FALSE", false},
-		{"0", "0", false},
-		{"no", "no", false},
-		{"off", "off", false},
-		{"empty", "", true},
-		{"invalid", "maybe", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("DNSWEAVER_PROXY_TOKEN", "test-token")
-			t.Setenv("DNSWEAVER_PROXY_ZONE_ID", "zone-123")
-			if tt.value != "" {
-				t.Setenv("DNSWEAVER_PROXY_PROXIED", tt.value)
-			} else {
-				os.Unsetenv("DNSWEAVER_PROXY_PROXIED")
-			}
-
-			config, err := LoadConfig("proxy")
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			if config.Proxied != tt.want {
-				t.Errorf("PROXIED=%q: expected %v, got %v", tt.value, tt.want, config.Proxied)
-			}
-		})
-	}
-}
-
 func TestEnvPrefix(t *testing.T) {
 	tests := []struct {
 		name     string

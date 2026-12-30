@@ -3,36 +3,42 @@ package pihole
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
+	"github.com/maxfield-allison/dnsweaver/pkg/ownedfile"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 	"github.com/maxfield-allison/dnsweaver/providers/dnsmasq"
 )
 
 // Provider implements provider.Provider for Pi-hole DNS.
 // It supports two modes:
-// - API mode: Uses Pi-hole's Admin API (supports both v5 and v6)
+// - API mode: Uses Pi-hole's v6 REST API
 // - File mode: Uses dnsmasq-style config files (for containerized Pi-hole)
 type Provider struct {
-	stateDir   string
-	name       string
-	url        string // Pi-hole admin URL (API mode, recorded for Identity)
-	configPath string // Pi-hole dnsmasq config path (file mode, recorded for Identity)
-	zone       string
-	ttl        int
-	mode       Mode
-	apiVersion APIVersion   // Detected or configured API version
-	httpClient *http.Client // Custom HTTP client (optional, API mode only)
-	logger     *slog.Logger
+	upgradeStateDir      string
+	upgradeDNSAddress    string
+	upgradeWritersPaused bool
+	name                 string
+	owner                string // dnsweaver instance's owner token, written into API rows' comments
+	url                  string // Pi-hole admin URL (API mode, recorded for Identity)
+	configPath           string // Pi-hole dnsmasq config path (file mode, recorded for Identity)
+	zone                 string
+	ttl                  int
+	mode                 Mode
+	apiVersion           APIVersion   // Detected or configured API version
+	httpClient           *http.Client // Custom HTTP client (optional, API mode only)
+	logger               *slog.Logger
+	offline              bool // configuration check only: do not contact Pi-hole
+	probeContext         context.Context
 
 	// API mode client (implements DNSClient interface)
 	dnsClient DNSClient
 
 	// File mode provider (wraps dnsmasq)
-	fileProvider *dnsmasq.Provider
+	fileProvider provider.Provider
 }
 
 // ProviderOption is a functional option for configuring the Provider.
@@ -70,7 +76,26 @@ func WithAPIClient(client DNSClient) ProviderOption {
 // WithFileProvider sets a custom file provider (for testing).
 func WithFileProvider(fp *dnsmasq.Provider) ProviderOption {
 	return func(p *Provider) {
-		p.fileProvider = fp
+		if fp == nil {
+			p.fileProvider = nil
+		} else {
+			p.fileProvider = fp
+		}
+	}
+}
+
+// WithOfflineCheck builds the provider without asking Pi-hole for its API
+// version. Use it only to check configuration.
+func WithOfflineCheck() ProviderOption {
+	return func(p *Provider) {
+		p.offline = true
+	}
+}
+
+// WithProbeContext ends the API version check when ctx does.
+func WithProbeContext(ctx context.Context) ProviderOption {
+	return func(p *Provider) {
+		p.probeContext = ctx
 	}
 }
 
@@ -85,14 +110,17 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 	}
 
 	p := &Provider{
-		stateDir:   config.StateDir,
-		name:       name,
-		url:        config.URL,
-		configPath: config.ConfigDir + "/" + config.ConfigFile,
-		zone:       config.Zone,
-		ttl:        config.TTL,
-		mode:       config.Mode,
-		logger:     slog.Default(),
+		upgradeStateDir:      config.UpgradeStateDir,
+		upgradeDNSAddress:    config.UpgradeDNSAddress,
+		upgradeWritersPaused: config.UpgradeWritersPaused,
+		name:                 name,
+		owner:                ownedfile.Owner(config.InstanceID),
+		url:                  config.URL,
+		configPath:           config.ConfigFilePath(),
+		zone:                 config.Zone,
+		ttl:                  config.TTL,
+		mode:                 config.Mode,
+		logger:               slog.Default(),
 	}
 
 	for _, opt := range opts {
@@ -110,37 +138,11 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 			}
 			p.apiVersion = apiVersion
 
-			// Create the appropriate client based on version
-			switch apiVersion {
-			case APIVersionV5:
-				p.logger.Warn("Pi-hole v5 API mode is deprecated and will be removed in v4.0.0; Pi-hole v5 is end of life. Use Pi-hole v6 API mode or file mode instead",
-					slog.String("provider", p.name),
-					slog.String("removal_version", "v4.0.0"),
-				)
-				apiOpts := []APIClientOption{WithAPILogger(p.logger)}
-				if p.httpClient != nil {
-					apiOpts = append(apiOpts, WithHTTPClient(p.httpClient))
-				}
-				p.dnsClient = NewAPIClient(
-					config.URL,
-					config.Password,
-					config.Zone,
-					apiOpts...,
-				)
-			case APIVersionV6:
-				v6Opts := []V6APIClientOption{WithV6Logger(p.logger)}
-				if p.httpClient != nil {
-					v6Opts = append(v6Opts, WithV6HTTPClient(p.httpClient))
-				}
-				p.dnsClient = NewV6APIClient(
-					config.URL,
-					config.Password,
-					config.Zone,
-					v6Opts...,
-				)
-			default:
-				return nil, fmt.Errorf("unsupported API version: %s", apiVersion)
+			v6Opts := []V6APIClientOption{WithV6Logger(p.logger)}
+			if p.httpClient != nil {
+				v6Opts = append(v6Opts, WithV6HTTPClient(p.httpClient))
 			}
+			p.dnsClient = NewV6APIClient(config.URL, config.Password, config.Zone, v6Opts...)
 		}
 	case ModeFile:
 		if p.fileProvider == nil {
@@ -151,6 +153,7 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 				ReloadCommand: config.ReloadCommand,
 				Zone:          config.Zone,
 				TTL:           config.TTL,
+				InstanceID:    config.InstanceID,
 			}
 			fp, err := dnsmasq.New(name, dnsmasqConfig, dnsmasq.WithProviderLogger(p.logger))
 			if err != nil {
@@ -217,6 +220,15 @@ func (p *Provider) Identity() provider.ProviderIdentity {
 	}
 }
 
+// FilteredStore returns the store and the zone that limits what List returns.
+// The API lists every record, whatever the zone is.
+func (p *Provider) FilteredStore() (store, zone string) {
+	if p.mode == ModeFile {
+		return p.Identity().Endpoint, p.zone
+	}
+	return p.Identity().Endpoint, ""
+}
+
 // Capabilities returns the provider's feature support.
 // Pi-hole capabilities depend on the operating mode:
 // - API mode: no TXT ownership or native update support
@@ -229,6 +241,7 @@ func (p *Provider) Capabilities() provider.Capabilities {
 			SupportsNativeUpdate: false,
 			SupportedRecordTypes: []provider.RecordType{
 				provider.RecordTypeA,
+				provider.RecordTypeAAAA,
 				provider.RecordTypeCNAME,
 			},
 		}
@@ -262,6 +275,25 @@ func (p *Provider) Zone() string {
 // Mode returns the provider's operating mode.
 func (p *Provider) Mode() Mode {
 	return p.mode
+}
+
+type filePublisher interface {
+	provider.PendingPublisher
+	PublishPending() bool
+}
+
+// PublishPending reports whether the file backend is holding writes for activation.
+func (p *Provider) PublishPending() bool {
+	publisher, ok := p.fileProvider.(filePublisher)
+	return ok && publisher.PublishPending()
+}
+
+// RetryPendingPublishWithOutcome forwards the full-cycle activation retry in file mode.
+func (p *Provider) RetryPendingPublishWithOutcome(ctx context.Context) error {
+	if publisher, ok := p.fileProvider.(filePublisher); ok {
+		return publisher.RetryPendingPublishWithOutcome(ctx)
+	}
+	return nil
 }
 
 // Ping checks connectivity to Pi-hole.
@@ -299,13 +331,7 @@ func (p *Provider) listAPI(ctx context.Context) ([]provider.Record, error) {
 
 	var records []provider.Record
 	for _, r := range piholeRecords {
-		records = append(records, provider.Record{
-			Hostname:   r.Hostname,
-			Type:       r.Type,
-			Target:     r.Target,
-			TTL:        p.ttl,
-			ProviderID: fmt.Sprintf("%s:%s:%s", r.Hostname, r.Type, r.Target),
-		})
+		records = append(records, p.recordFromRow(r))
 	}
 
 	p.logger.Debug("listed records",
@@ -317,24 +343,107 @@ func (p *Provider) listAPI(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
+// recordFromRow converts a row read from the API. ProviderID is the exact row
+// string, which is what a delete addresses.
+func (p *Provider) recordFromRow(r piholeRecord) provider.Record {
+	ttl := p.ttl
+	if r.TTL != nil {
+		ttl = *r.TTL
+	}
+	return provider.Record{
+		Hostname:   r.Hostname,
+		Type:       r.Type,
+		Target:     r.Target,
+		TTL:        ttl,
+		ProviderID: r.row,
+	}
+}
+
+// fileInsertion is the dnsmasq file provider's insertion contract, or nil in
+// API mode, where the row itself carries the proof.
+func (p *Provider) fileInsertion() provider.InsertionCapability {
+	if p.mode != ModeFile {
+		return nil
+	}
+	capability, ok := p.fileProvider.(provider.InsertionCapability)
+	if !ok {
+		return nil
+	}
+	return capability
+}
+
+// CanConfirmInsertionFor reports whether a write of this type can report that
+// it inserted the record. In file mode the file writer reports it. In API mode
+// the array-item PUT is create-only and reports an insertion with HTTP 201 and
+// a duplicate with a structured 400.
+func (p *Provider) CanConfirmInsertionFor(recordType provider.RecordType) bool {
+	if p.mode == ModeAPI {
+		switch recordType {
+		case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
+			return true
+		default:
+			return false
+		}
+	}
+	capability := p.fileInsertion()
+	return capability != nil && capability.CanConfirmInsertionFor(recordType)
+}
+
+// InsertionProvenanceFor names the proof Pi-hole offers: in file mode a file
+// that only this instance writes, in API mode the ownership comment that the
+// PUT writes in the same string as the row, which ListOwnedMembers reads back.
+func (p *Provider) InsertionProvenanceFor(recordType provider.RecordType) provider.InsertionProvenance {
+	if p.mode == ModeAPI {
+		if p.CanConfirmInsertionFor(recordType) {
+			return provider.ProvenanceRow
+		}
+		return provider.ProvenanceNone
+	}
+	capability := p.fileInsertion()
+	if capability == nil {
+		return provider.ProvenanceNone
+	}
+	return capability.InsertionProvenanceFor(recordType)
+}
+
+// ListOwnedMembers returns the records this instance owns: in file mode those
+// in its own file, in API mode the rows whose comment names this instance and
+// that serve only one name, so removing the row removes only that record.
+func (p *Provider) ListOwnedMembers(ctx context.Context) ([]provider.Record, error) {
+	switch p.mode {
+	case ModeAPI:
+		return p.listOwnedAPI(ctx)
+	case ModeFile:
+		lister, ok := p.fileProvider.(provider.OwnedMemberLister)
+		if !ok {
+			return nil, nil
+		}
+		return lister.ListOwnedMembers(ctx)
+	default:
+		return nil, nil
+	}
+}
+
+// listOwnedAPI reads the rows again and keeps the ones this instance marked.
+func (p *Provider) listOwnedAPI(ctx context.Context) ([]provider.Record, error) {
+	rows, err := p.dnsClient.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing owned records: %w", err)
+	}
+	var records []provider.Record
+	for _, r := range rows {
+		if r.owner == p.owner && r.names == 1 {
+			records = append(records, p.recordFromRow(r))
+		}
+	}
+	return records, nil
+}
+
 // Create adds a new DNS record.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
-	// Validate record type
-	switch record.Type {
-	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
-		// Supported
-	case provider.RecordTypeTXT:
-		// Pi-hole doesn't support TXT records; skip silently
-		p.logger.Debug("skipping TXT record (not supported by Pi-hole provider)",
-			slog.String("hostname", record.Hostname))
-		return nil
-	case provider.RecordTypeSRV:
-		// Pi-hole doesn't support SRV records
-		return fmt.Errorf("SRV records not supported by Pi-hole provider")
-	default:
-		return fmt.Errorf("unsupported record type: %s", record.Type)
+	if supported, err := p.checkCreateType(record); !supported {
+		return err
 	}
-
 	switch p.mode {
 	case ModeAPI:
 		return p.createAPI(ctx, record)
@@ -345,12 +454,66 @@ func (p *Provider) Create(ctx context.Context, record provider.Record) error {
 	}
 }
 
+// ErrCreateOutcomeUnknown indicates a write may have succeeded without proof of insertion.
+var ErrCreateOutcomeUnknown = errors.New("unable to confirm Pi-hole record insertion")
+
+// CreateWithOutcome reports confirmed insertion, an acknowledged no-op, or
+// an error. A successful write with no insertion proof returns ErrCreateOutcomeUnknown.
+func (p *Provider) CreateWithOutcome(ctx context.Context, record provider.Record) (bool, error) {
+	if supported, err := p.checkCreateType(record); !supported {
+		return false, err
+	}
+	switch p.mode {
+	case ModeAPI:
+		rec := piholeRecord{Hostname: record.Hostname, Type: record.Type, Target: record.Target, owner: p.owner}
+		return createWithOutcome(ctx, p.dnsClient, rec)
+	case ModeFile:
+		return createWithOutcome(ctx, p.fileProvider, record)
+	default:
+		return false, fmt.Errorf("unknown mode: %s", p.mode)
+	}
+}
+
+func createWithOutcome[T any](ctx context.Context, backend interface {
+	Create(context.Context, T) error
+}, record T) (bool, error) {
+	if reporter, ok := backend.(interface {
+		CreateWithOutcome(context.Context, T) (bool, error)
+	}); ok {
+		inserted, err := reporter.CreateWithOutcome(ctx, record)
+		return inserted && err == nil, err
+	}
+	if err := backend.Create(ctx, record); err != nil {
+		return false, err
+	}
+	return false, ErrCreateOutcomeUnknown
+}
+
+func (p *Provider) checkCreateType(record provider.Record) (bool, error) {
+	// Validate record type
+	switch record.Type {
+	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
+		return true, nil
+	case provider.RecordTypeTXT:
+		// Pi-hole doesn't support TXT records; skip silently
+		p.logger.Debug("skipping TXT record (not supported by Pi-hole provider)",
+			slog.String("hostname", record.Hostname))
+		return false, nil
+	case provider.RecordTypeSRV:
+		// Pi-hole doesn't support SRV records
+		return false, fmt.Errorf("SRV records not supported by Pi-hole provider")
+	default:
+		return false, fmt.Errorf("unsupported record type: %s", record.Type)
+	}
+}
+
 // createAPI creates a record via the Pi-hole API.
 func (p *Provider) createAPI(ctx context.Context, record provider.Record) error {
 	rec := piholeRecord{
 		Hostname: record.Hostname,
 		Type:     record.Type,
 		Target:   record.Target,
+		owner:    p.owner,
 	}
 
 	if err := p.dnsClient.Create(ctx, rec); err != nil {
@@ -393,6 +556,8 @@ func (p *Provider) deleteAPI(ctx context.Context, record provider.Record) error 
 		Hostname: record.Hostname,
 		Type:     record.Type,
 		Target:   record.Target,
+		owner:    p.owner,
+		row:      record.ProviderID,
 	}
 
 	if err := p.dnsClient.Delete(ctx, rec); err != nil {
@@ -409,36 +574,24 @@ func (p *Provider) deleteAPI(ctx context.Context, record provider.Record) error 
 	return nil
 }
 
-// resolveAPIVersion determines which Pi-hole API version to use.
-// If API_VERSION is set to "v5" or "v6", that version is used.
-// Otherwise, the version is auto-detected by probing the Pi-hole instance.
+// resolveAPIVersion confirms the v6 API unless the operator selected it explicitly.
 func (p *Provider) resolveAPIVersion(config *Config) (APIVersion, error) {
-	// Check for explicit version configuration
-	if config.APIVersion != "" && config.APIVersion != "auto" {
-		switch strings.ToLower(config.APIVersion) {
-		case "v5":
-			p.logger.Info("using configured Pi-hole API version",
-				slog.String("version", "v5"))
-			return APIVersionV5, nil
-		case "v6":
-			p.logger.Info("using configured Pi-hole API version",
-				slog.String("version", "v6"))
-			return APIVersionV6, nil
-		}
+	// Validate has already rejected a configured v5, so v6 is the only version
+	// left to assume when Pi-hole must not be contacted.
+	if p.offline || normalizedAPIVersion(config.APIVersion) == "v6" {
+		return APIVersionV6, nil
 	}
 
-	// Auto-detect version by probing the Pi-hole instance
+	// The startup probe must finish even when the supplied HTTP client has no timeout.
+	parent := p.probeContext
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, versionProbeTimeout)
+	defer cancel()
 	detector := NewVersionDetector(config.URL, p.httpClient, p.logger)
-	version, versionStr, err := detector.Detect(context.Background())
-	if err != nil {
-		return APIVersionUnknown, err
-	}
-
-	p.logger.Info("auto-detected Pi-hole API version",
-		slog.String("version", version.String()),
-		slog.String("pihole_version", versionStr))
-
-	return version, nil
+	version, _, err := detector.Detect(ctx)
+	return version, err
 }
 
 // APIVersion returns the detected or configured API version.
@@ -447,5 +600,12 @@ func (p *Provider) APIVersion() APIVersion {
 	return p.apiVersion
 }
 
-// Ensure Provider implements provider.Provider at compile time.
-var _ provider.Provider = (*Provider)(nil)
+// Ensure Provider implements the provider contracts at compile time.
+var (
+	_ provider.Provider            = (*Provider)(nil)
+	_ provider.InsertionCapability = (*Provider)(nil)
+	_ provider.OwnedMemberLister   = (*Provider)(nil)
+)
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

@@ -1,0 +1,1 @@
+dnsweaver now retries failed OVH zone refreshes during any writable full reconciliation where it can read OVH and writes to OVH are allowed. Retries continue during incomplete discovery or conflicting hostname settings, even when there are no new DNS changes. Configure `STATE_DIR` to keep pending refreshes across restarts.

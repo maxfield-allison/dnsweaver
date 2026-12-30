@@ -85,7 +85,7 @@ func TestRegistry_WarnDuplicateIdentities(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	r := NewRegistry(logger)
 
-	sharedIdentity := ProviderIdentity{Type: "test-type", Endpoint: "http://shared", Zone: "example.com"}
+	sharedIdentity := ProviderIdentity{Type: "test-type", Endpoint: "http://admin:hunter2@shared?token=hunter2", Zone: "example.com"}
 	distinctIdentity := ProviderIdentity{Type: "test-type", Endpoint: "http://other", Zone: "example.com"}
 
 	r.RegisterFactory("shared", func(cfg FactoryConfig) (Provider, error) {
@@ -124,6 +124,9 @@ func TestRegistry_WarnDuplicateIdentities(t *testing.T) {
 	}
 	if !strings.Contains(out, "dup-1") || !strings.Contains(out, "dup-2") {
 		t.Errorf("warning should name the colliding instances, got:\n%s", out)
+	}
+	if !strings.Contains(out, "endpoint=http://shared") || strings.Contains(out, "hunter2") {
+		t.Errorf("warning should name the endpoint without its password, got:\n%s", out)
 	}
 	if strings.Contains(out, "solo") {
 		t.Errorf("non-colliding instance should not appear in warnings, got:\n%s", out)

@@ -122,9 +122,9 @@ func (i Inspection) Check(path, owner string) error {
 	case Absent, Ours:
 		return nil
 	case Foreign:
-		return fmt.Errorf("%w: %s names instance %q in its header, not %q; give each dnsweaver instance its own file (set a distinct instance ID, or a different file name with CONFIG_FILE for dnsmasq and Pi-hole or FILTER_FILE for AdGuard Home)", ErrNotOwned, path, i.Owner, owner)
+		return fmt.Errorf("%w: %s names instance %q in its header, not %q; give each dnsweaver instance its own file (set a distinct instance ID, or a different file name with CONFIG_FILE for dnsmasq and Pi-hole, or filter_file under the provider's config in the YAML file for AdGuard Home)", ErrNotOwned, path, i.Owner, owner)
 	case Unmarked:
-		return fmt.Errorf("%w: the first line of %s is not a dnsweaver owner header (a file written by dnsweaver 3.x or by hand, or a header that was edited); dnsweaver will not write to it or treat its records as its own, so choose a different file name (CONFIG_FILE for dnsmasq and Pi-hole, FILTER_FILE for AdGuard Home) or move the file aside after reviewing it", ErrNotOwned, path)
+		return fmt.Errorf("%w: the first line of %s is not a dnsweaver owner header (a file written by dnsweaver 3.x or by hand, or a header that was edited); dnsweaver will not write to it or treat its records as its own, so choose a different file name (CONFIG_FILE for dnsmasq and Pi-hole, or filter_file under the provider's config in the YAML file for AdGuard Home) or move the file aside after reviewing it", ErrNotOwned, path)
 	default:
 		return fmt.Errorf("%w: %s has an unknown ownership state", ErrNotOwned, path)
 	}

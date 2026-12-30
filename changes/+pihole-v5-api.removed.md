@@ -1,0 +1,1 @@
+**Breaking:** Pi-hole API mode requires v6. Upgrade Pi-hole or switch to file mode. `API_VERSION=v5` fails configuration validation in API mode. With `API_VERSION=auto`, all providers wait for Pi-hole version detection before their startup checks run. A confirmed v5 server stops startup. Set `API_VERSION=v6` to skip detection if you have verified the server version.

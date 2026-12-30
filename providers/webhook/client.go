@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
+	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
 // Webhook API request/response types.
@@ -50,6 +52,8 @@ type RecordResponse struct {
 	TTL      int      `json:"ttl,omitempty"`
 	ID       string   `json:"id,omitempty"`
 	SRV      *SRVData `json:"srv,omitempty"` // SRV-specific data (only for SRV records)
+
+	ttlUnknown bool
 }
 
 // ErrorResponse is the expected error response format from webhooks.
@@ -64,6 +68,7 @@ type Client struct {
 	baseURL    string
 	authHeader string
 	authToken  string
+	secrets    []string // every form of the credentials, for redaction
 	httpClient *http.Client
 	logger     *slog.Logger
 	retries    int
@@ -119,6 +124,8 @@ func NewClient(baseURL string, timeout time.Duration, authHeader, authToken stri
 		retryDelay: DefaultRetryDelay,
 	}
 
+	c.secrets = credentials(c.baseURL, authToken)
+
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -141,12 +148,23 @@ func isRetryable(statusCode int) bool {
 
 // doRequest performs an HTTP request with retry logic.
 func (c *Client) doRequest(ctx context.Context, method, path string, body io.Reader) (*http.Response, []byte, error) {
+	return c.doRequestWithHeaders(ctx, method, path, body, nil)
+}
+
+// doRequestWithHeaders is doRequest with extra headers on every attempt. The
+// protocol 2 identity and idempotency key travel this way, so a retry repeats
+// the same key.
+func (c *Client) doRequestWithHeaders(ctx context.Context, method, path string, body io.Reader, headers http.Header) (*http.Response, []byte, error) {
 	reqURL := c.baseURL + path
 
 	c.logger.Debug("making webhook request",
 		slog.String("method", method),
-		slog.String("url", reqURL),
+		slog.String("url", safeURL(reqURL)),
 	)
+
+	if method != http.MethodGet {
+		ctx = provider.TraceWrite(ctx)
+	}
 
 	var lastErr error
 	for attempt := 0; attempt <= c.retries; attempt++ {
@@ -159,7 +177,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 			)
 			select {
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				return nil, nil, provider.Unanswered(ctx, fmt.Errorf("%w; last attempt: %w", ctx.Err(), lastErr))
 			case <-time.After(delay):
 			}
 
@@ -180,11 +198,15 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 
 		req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 		if err != nil {
-			return nil, nil, fmt.Errorf("creating request: %w", err)
+			// The cause quotes the URL, which can hold a password it failed to parse.
+			return nil, nil, errors.New("creating request: the configured URL is not valid")
 		}
 
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
+		for name, values := range headers {
+			req.Header[name] = values
+		}
 
 		// Add custom auth header if configured
 		if c.authHeader != "" && c.authToken != "" {
@@ -193,14 +215,14 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body io.Rea
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			lastErr = fmt.Errorf("executing request: %w", err)
+			lastErr = provider.Unanswered(ctx, fmt.Errorf("executing request: %w", c.safeError(err)))
 			continue // Retry on network errors
 		}
 
 		respBody, err := httputil.ReadBody(resp, 0)
 		resp.Body.Close()
 		if err != nil {
-			lastErr = fmt.Errorf("reading response body: %w", err)
+			lastErr = provider.Unanswered(ctx, fmt.Errorf("reading response body: %w", c.safeError(err)))
 			continue
 		}
 
@@ -240,17 +262,12 @@ func (c *Client) List(ctx context.Context) ([]RecordResponse, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		// Try to parse error response
-		var errResp ErrorResponse
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			return nil, fmt.Errorf("list failed: %s", errResp.Error)
-		}
-		return nil, fmt.Errorf("list failed: unexpected status %d", resp.StatusCode)
+		return nil, c.statusError("list", resp.StatusCode, body)
 	}
 
-	var records []RecordResponse
-	if err := json.Unmarshal(body, &records); err != nil {
-		return nil, fmt.Errorf("parsing list response: %w", err)
+	records, err := decodeInventory(body)
+	if err != nil {
+		return nil, fmt.Errorf("parsing list response: %w", c.safeError(err))
 	}
 
 	c.logger.Debug("listed records from webhook",
@@ -260,100 +277,163 @@ func (c *Client) List(ctx context.Context) ([]RecordResponse, error) {
 	return records, nil
 }
 
-// Create sends a request to create a DNS record.
-// Sends POST /create with RecordRequest body.
-func (c *Client) Create(ctx context.Context, hostname, recordType, value string, ttl int) error {
-	reqBody := RecordRequest{
-		Hostname: hostname,
-		Type:     recordType,
-		Value:    value,
-		TTL:      ttl,
-	}
-
-	bodyBytes, err := json.Marshal(reqBody)
+// Capabilities asks the receiver which protocol it speaks. It returns nil, with
+// no error, when the receiver offers no handshake, which is what every
+// protocol 1 receiver does. An answer that is not a protocol declaration, such
+// as the page a catch-all route returns, counts as no handshake. An error means
+// the answer is unknown, so the caller must not assume protocol 1.
+func (c *Client) Capabilities(ctx context.Context) (*Capabilities, error) {
+	resp, body, err := c.doRequest(ctx, http.MethodGet, pathCapabilities, nil)
 	if err != nil {
-		return fmt.Errorf("marshaling request: %w", err)
+		return nil, fmt.Errorf("capabilities failed: %w", err)
 	}
-
-	resp, body, err := c.doRequest(ctx, http.MethodPost, "/create", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return fmt.Errorf("create failed: %w", err)
+	status := resp.StatusCode
+	switch status {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return nil, nil
+	default:
+		return nil, c.statusError("capabilities", status, body)
 	}
-
-	// Accept 200 OK, 201 Created, or 204 No Content
-	if resp.StatusCode != http.StatusOK &&
-		resp.StatusCode != http.StatusCreated &&
-		resp.StatusCode != http.StatusNoContent {
-		// Try to parse error response
-		var errResp ErrorResponse
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			return fmt.Errorf("create failed: %s", errResp.Error)
-		}
-		return fmt.Errorf("create failed: unexpected status %d", resp.StatusCode)
+	var caps Capabilities
+	if err := json.Unmarshal(body, &caps); err != nil || caps.Protocol == 0 {
+		return nil, nil //nolint:nilerr // A body that is not a declaration is a protocol 1 receiver's catch-all, not a failure.
 	}
-
-	c.logger.Info("created record via webhook",
-		slog.String("hostname", hostname),
-		slog.String("type", recordType),
-		slog.String("value", value),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
+	return &caps, nil
 }
 
-// CreateSRV sends a request to create an SRV record with SRV-specific data.
-// Sends POST /create with RecordRequest body including SRV data.
+// createV2 sends POST /create with the owner and idempotency key.
+func (c *Client) createV2(ctx context.Context, id call, request RecordRequest) (createOutcome, error) {
+	status, body, err := c.postCreate(ctx, id, request)
+	if err != nil {
+		return outcomeExisting, err
+	}
+	switch status {
+	case http.StatusCreated:
+		c.logCreate(request)
+		return outcomeInserted, nil
+	case http.StatusOK:
+		return outcomeReplayed, nil
+	case http.StatusConflict, http.StatusNoContent:
+		return outcomeExisting, nil
+	default:
+		return outcomeExisting, c.statusError(createOperation(request), status, body)
+	}
+}
+
+// ListOwned sends GET /owned and returns what the receiver says owner created.
+func (c *Client) ListOwned(ctx context.Context, owner string) ([]RecordResponse, error) {
+	resp, body, err := c.doRequestWithHeaders(ctx, http.MethodGet, pathOwned, nil, call{owner: owner}.headers())
+	if err != nil {
+		return nil, fmt.Errorf("list owned failed: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, c.statusError("list owned", resp.StatusCode, body)
+	}
+	records, err := decodeInventory(body)
+	if err != nil {
+		return nil, fmt.Errorf("parsing owned response: %w", c.safeError(err))
+	}
+	return records, nil
+}
+
+// Create sends POST /create to add a DNS record.
+func (c *Client) Create(ctx context.Context, hostname, recordType, value string, ttl int) error {
+	_, err := c.create(ctx, RecordRequest{Hostname: hostname, Type: recordType, Value: value, TTL: ttl})
+	return err
+}
+
+// CreateSRV sends POST /create with SRV-specific data.
 func (c *Client) CreateSRV(ctx context.Context, hostname string, priority, weight, port uint16, target string, ttl int) error {
-	reqBody := RecordRequest{
+	_, err := c.create(ctx, RecordRequest{
 		Hostname: hostname,
 		Type:     "SRV",
 		Value:    target,
 		TTL:      ttl,
-		SRV: &SRVData{
-			Priority: priority,
-			Weight:   weight,
-			Port:     port,
-		},
-	}
+		SRV:      &SRVData{Priority: priority, Weight: weight, Port: port},
+	})
+	return err
+}
 
-	bodyBytes, err := json.Marshal(reqBody)
+// create reports whether the receiver asserts insertion with HTTP 201.
+func (c *Client) create(ctx context.Context, request RecordRequest) (bool, error) {
+	operation := createOperation(request)
+	status, body, err := c.postCreate(ctx, call{}, request)
 	if err != nil {
-		return fmt.Errorf("marshaling request: %w", err)
+		return false, err
 	}
 
-	resp, body, err := c.doRequest(ctx, http.MethodPost, "/create", bytes.NewReader(bodyBytes))
+	switch status {
+	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+		c.logCreate(request)
+		return status == http.StatusCreated, nil
+	default:
+		return false, c.statusError(operation, status, body)
+	}
+}
+
+func createOperation(request RecordRequest) string {
+	if request.SRV != nil {
+		return "create SRV"
+	}
+	return "create"
+}
+
+// postCreate sends POST /create and returns the status and body, leaving the
+// meaning of the status to the caller: protocol 1 and 2 read it differently.
+func (c *Client) postCreate(ctx context.Context, id call, request RecordRequest) (int, []byte, error) {
+	operation := createOperation(request)
+	bodyBytes, err := json.Marshal(request)
 	if err != nil {
-		return fmt.Errorf("create SRV failed: %w", err)
+		return 0, nil, fmt.Errorf("marshaling request: %w", err)
 	}
+	resp, body, err := c.doRequestWithHeaders(ctx, http.MethodPost, "/create", bytes.NewReader(bodyBytes), id.headers())
+	if err != nil {
+		return 0, nil, fmt.Errorf("%s failed: %w", operation, err)
+	}
+	return resp.StatusCode, body, nil
+}
 
-	// Accept 200 OK, 201 Created, or 204 No Content
-	if resp.StatusCode != http.StatusOK &&
-		resp.StatusCode != http.StatusCreated &&
-		resp.StatusCode != http.StatusNoContent {
-		// Try to parse error response
-		var errResp ErrorResponse
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			return fmt.Errorf("create SRV failed: %s", errResp.Error)
+// statusError turns an unexpected status into an error, using the receiver's
+// own message, cleaned, when it sent one.
+func (c *Client) statusError(operation string, status int, body []byte) error {
+	var errResp ErrorResponse
+	if json.Unmarshal(body, &errResp) == nil {
+		if message := c.clean(errResp.Error); message != "" {
+			return fmt.Errorf("%s failed: %s", operation, message)
 		}
-		return fmt.Errorf("create SRV failed: unexpected status %d", resp.StatusCode)
 	}
+	return fmt.Errorf("%s failed: unexpected status %d", operation, status)
+}
 
-	c.logger.Info("created SRV record via webhook",
-		slog.String("hostname", hostname),
-		slog.Uint64("priority", uint64(priority)),
-		slog.Uint64("weight", uint64(weight)),
-		slog.Uint64("port", uint64(port)),
-		slog.String("target", target),
-		slog.Int("ttl", ttl),
+func (c *Client) logCreate(request RecordRequest) {
+	if request.SRV != nil {
+		c.logger.Info("created SRV record via webhook",
+			slog.String("hostname", request.Hostname),
+			slog.Uint64("priority", uint64(request.SRV.Priority)),
+			slog.Uint64("weight", uint64(request.SRV.Weight)),
+			slog.Uint64("port", uint64(request.SRV.Port)),
+			slog.String("target", request.Value),
+			slog.Int("ttl", request.TTL),
+		)
+		return
+	}
+	c.logger.Info("created record via webhook",
+		slog.String("hostname", request.Hostname),
+		slog.String("type", request.Type),
+		slog.String("value", request.Value),
+		slog.Int("ttl", request.TTL),
 	)
-
-	return nil
 }
 
 // Delete sends a request to delete a DNS record.
 // Sends DELETE /delete with DeleteRequest body.
 func (c *Client) Delete(ctx context.Context, hostname, recordType, value string, srv *SRVData) error {
+	return c.deleteWith(ctx, call{}, hostname, recordType, value, srv)
+}
+
+// deleteWith is Delete carrying the protocol 2 headers of id, if any.
+func (c *Client) deleteWith(ctx context.Context, id call, hostname, recordType, value string, srv *SRVData) error {
 	reqBody := DeleteRequest{
 		Hostname: hostname,
 		Type:     recordType,
@@ -366,7 +446,7 @@ func (c *Client) Delete(ctx context.Context, hostname, recordType, value string,
 		return fmt.Errorf("marshaling request: %w", err)
 	}
 
-	resp, body, err := c.doRequest(ctx, http.MethodDelete, "/delete", bytes.NewReader(bodyBytes))
+	resp, body, err := c.doRequestWithHeaders(ctx, http.MethodDelete, "/delete", bytes.NewReader(bodyBytes), id.headers())
 	if err != nil {
 		return fmt.Errorf("delete failed: %w", err)
 	}
@@ -375,12 +455,7 @@ func (c *Client) Delete(ctx context.Context, hostname, recordType, value string,
 	if resp.StatusCode != http.StatusOK &&
 		resp.StatusCode != http.StatusNoContent &&
 		resp.StatusCode != http.StatusNotFound {
-		// Try to parse error response
-		var errResp ErrorResponse
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			return fmt.Errorf("delete failed: %s", errResp.Error)
-		}
-		return fmt.Errorf("delete failed: unexpected status %d", resp.StatusCode)
+		return c.statusError("delete", resp.StatusCode, body)
 	}
 
 	c.logger.Info("deleted record via webhook",
@@ -407,6 +482,11 @@ type UpdateRequest struct {
 // Webhook endpoints that don't support update will return 404 or 405,
 // and the caller should fall back to delete+create.
 func (c *Client) Update(ctx context.Context, hostname, recordType, oldValue, newValue string, ttl int) error {
+	return c.updateWith(ctx, call{}, hostname, recordType, oldValue, newValue, ttl)
+}
+
+// updateWith is Update carrying the protocol 2 headers of id, if any.
+func (c *Client) updateWith(ctx context.Context, id call, hostname, recordType, oldValue, newValue string, ttl int) error {
 	reqBody := UpdateRequest{
 		Hostname: hostname,
 		Type:     recordType,
@@ -420,7 +500,7 @@ func (c *Client) Update(ctx context.Context, hostname, recordType, oldValue, new
 		return fmt.Errorf("marshaling request: %w", err)
 	}
 
-	resp, body, err := c.doRequest(ctx, http.MethodPut, "/update", bytes.NewReader(bodyBytes))
+	resp, body, err := c.doRequestWithHeaders(ctx, http.MethodPut, "/update", bytes.NewReader(bodyBytes), id.headers())
 	if err != nil {
 		return fmt.Errorf("update failed: %w", err)
 	}
@@ -428,12 +508,7 @@ func (c *Client) Update(ctx context.Context, hostname, recordType, oldValue, new
 	// Accept 200 OK, 204 No Content
 	if resp.StatusCode != http.StatusOK &&
 		resp.StatusCode != http.StatusNoContent {
-		// Try to parse error response
-		var errResp ErrorResponse
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			return fmt.Errorf("update failed: %s", errResp.Error)
-		}
-		return fmt.Errorf("update failed: unexpected status %d", resp.StatusCode)
+		return c.statusError("update", resp.StatusCode, body)
 	}
 
 	c.logger.Info("updated record via webhook",
@@ -450,6 +525,12 @@ func (c *Client) Update(ctx context.Context, hostname, recordType, oldValue, new
 // UpdateSRV sends a request to update an existing SRV record.
 // Sends PUT /update with UpdateRequest body including SRV data.
 func (c *Client) UpdateSRV(ctx context.Context, hostname string, oldPriority, oldWeight, oldPort uint16, oldTarget string,
+	newPriority, newWeight, newPort uint16, newTarget string, ttl int) error {
+	return c.updateSRVWith(ctx, call{}, hostname, oldPriority, oldWeight, oldPort, oldTarget, newPriority, newWeight, newPort, newTarget, ttl)
+}
+
+// updateSRVWith is UpdateSRV carrying the protocol 2 headers of id, if any.
+func (c *Client) updateSRVWith(ctx context.Context, id call, hostname string, oldPriority, oldWeight, oldPort uint16, oldTarget string,
 	newPriority, newWeight, newPort uint16, newTarget string, ttl int) error {
 	reqBody := UpdateRequest{
 		Hostname: hostname,
@@ -474,7 +555,7 @@ func (c *Client) UpdateSRV(ctx context.Context, hostname string, oldPriority, ol
 		return fmt.Errorf("marshaling request: %w", err)
 	}
 
-	resp, body, err := c.doRequest(ctx, http.MethodPut, "/update", bytes.NewReader(bodyBytes))
+	resp, body, err := c.doRequestWithHeaders(ctx, http.MethodPut, "/update", bytes.NewReader(bodyBytes), id.headers())
 	if err != nil {
 		return fmt.Errorf("update SRV failed: %w", err)
 	}
@@ -482,12 +563,7 @@ func (c *Client) UpdateSRV(ctx context.Context, hostname string, oldPriority, ol
 	// Accept 200 OK, 204 No Content
 	if resp.StatusCode != http.StatusOK &&
 		resp.StatusCode != http.StatusNoContent {
-		// Try to parse error response
-		var errResp ErrorResponse
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			return fmt.Errorf("update SRV failed: %s", errResp.Error)
-		}
-		return fmt.Errorf("update SRV failed: unexpected status %d", resp.StatusCode)
+		return c.statusError("update SRV", resp.StatusCode, body)
 	}
 
 	c.logger.Info("updated SRV record via webhook",

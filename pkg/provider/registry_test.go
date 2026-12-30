@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -67,6 +68,75 @@ func TestRegistry_RegisterFactory(t *testing.T) {
 
 	if !called {
 		t.Error("factory was not called")
+	}
+}
+
+func TestRegistryForwardsOwnerAndStorageToFactory(t *testing.T) {
+	r := NewRegistry(testLogger())
+	r.SetInstanceID("stable-owner")
+	r.SetOwnershipStorage("legacy")
+	var got FactoryConfig
+	r.RegisterFactory("test", func(cfg FactoryConfig) (Provider, error) {
+		got = cfg
+		return &mockProvider{name: cfg.Name, typeName: "test"}, nil
+	})
+	err := r.CreateInstance(ProviderInstanceConfig{
+		Name: "test-instance", TypeName: "test", RecordType: RecordTypeA,
+		Target: "192.0.2.1", TTL: 300, Domains: []string{"*.example.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.InstanceID != "stable-owner" || got.OwnershipStorage != "legacy" {
+		t.Fatalf("factory received owner %q and storage %q, want stable-owner and legacy", got.InstanceID, got.OwnershipStorage)
+	}
+}
+
+func TestRegistryRoute53RequiresExactOwnershipConfiguration(t *testing.T) {
+	adopt := true
+	base := ProviderInstanceConfig{
+		Name: "aws", TypeName: "route53", RecordType: RecordTypeA,
+		Target: "192.0.2.1", TTL: 300, Domains: []string{"*.example.com"},
+	}
+	tests := []struct {
+		name     string
+		storage  string
+		owner    string
+		mode     OperationalMode
+		adopt    *bool
+		override bool
+		wantErr  bool
+	}{
+		{name: "managed legacy", storage: "legacy", owner: "stable", wantErr: false},
+		{name: "no owner", storage: "legacy", wantErr: true},
+		{name: "compact storage", storage: "compact", owner: "stable", wantErr: true},
+		{name: "tracking disabled", owner: "stable", wantErr: true},
+		{name: "authoritative", storage: "legacy", owner: "stable", mode: ModeAuthoritative, wantErr: true},
+		{name: "additive", storage: "legacy", owner: "stable", mode: ModeAdditive, wantErr: true},
+		{name: "adoption", storage: "legacy", owner: "stable", adopt: &adopt, wantErr: true},
+		{name: "adoption override", storage: "legacy", owner: "stable", override: true, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewRegistry(testLogger())
+			r.SetInstanceID(tt.owner)
+			r.SetOwnershipStorage(tt.storage)
+			called := false
+			r.RegisterFactory("route53", func(cfg FactoryConfig) (Provider, error) {
+				called = true
+				return &mockProvider{name: cfg.Name, typeName: "route53"}, nil
+			})
+			cfg := base
+			cfg.Mode, cfg.AdoptExisting, cfg.AdoptExistingAllowOverrides = tt.mode, tt.adopt, tt.override
+			err := r.CreateInstance(cfg)
+			if tt.wantErr {
+				if err == nil || called {
+					t.Fatalf("CreateInstance() = %v, factory called %t; want preflight refusal", err, called)
+				}
+			} else if err != nil || !called {
+				t.Fatalf("CreateInstance() = %v, factory called %t; want success", err, called)
+			}
+		})
 	}
 }
 
@@ -359,5 +429,33 @@ func TestRegistry_Close(t *testing.T) {
 
 	if r.Count() != 0 {
 		t.Errorf("Count() after Close() = %d, want 0", r.Count())
+	}
+}
+
+// noTXTProvider is a backend set up to keep ownership outside TXT records.
+type noTXTProvider struct{ *mockProvider }
+
+func (p noTXTProvider) Capabilities() Capabilities {
+	capabilities := p.mockProvider.Capabilities()
+	capabilities.SupportsOwnershipTXT = false
+	return capabilities
+}
+
+func TestRegistry_InstancesOnOneBackendAgreeOnWhereOwnershipIsKept(t *testing.T) {
+	registry := NewRegistry(nil)
+	backend := func(name string) *mockProvider { return &mockProvider{name: name, typeName: "mock"} }
+	registry.RegisterFactory("txt", func(cfg FactoryConfig) (Provider, error) { return backend(cfg.Name), nil })
+	registry.RegisterFactory("other", func(cfg FactoryConfig) (Provider, error) { return noTXTProvider{backend(cfg.Name)}, nil })
+	config := func(name, typeName string) ProviderInstanceConfig {
+		return ProviderInstanceConfig{Name: name, TypeName: typeName, RecordType: RecordTypeA, Target: "192.0.2.1", TTL: 300, Domains: []string{"*.example.com"}}
+	}
+	if err := registry.CreateInstance(config("first", "txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.CreateInstance(config("second", "other")); err == nil || !strings.Contains(err.Error(), "where ownership is kept") {
+		t.Fatalf("CreateInstance = %v, want a refusal", err)
+	}
+	if err := registry.CreateInstance(config("third", "txt")); err != nil {
+		t.Fatal(err)
 	}
 }

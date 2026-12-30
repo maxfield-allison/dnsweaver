@@ -75,6 +75,8 @@ func (m *stateMockProvider) Create(ctx context.Context, r provider.Record) error
 	return m.testMockProvider.Create(ctx, m.stored(r))
 }
 
+func (m *stateMockProvider) CanConfirmCNAMEUpdate() bool { return true }
+
 // Update implements provider.Updater, recording the call and replacing the
 // stored record with what the provider would list afterwards.
 func (m *stateMockProvider) Update(_ context.Context, existing, desired provider.Record) error {
@@ -128,6 +130,18 @@ func listedRecord(hostname, target string, proxied bool) provider.Record {
 		rec.TTL = 1
 	}
 	return rec
+}
+
+// deletedDNSRecords returns the deleted records that are not ownership markers.
+// A marker is rewritten when its metadata changes, which is not a data delete.
+func deletedDNSRecords(m *testMockProvider) []provider.Record {
+	var deleted []provider.Record
+	for _, record := range m.GetDeleted() {
+		if record.Type != provider.RecordTypeTXT {
+			deleted = append(deleted, record)
+		}
+	}
+	return deleted
 }
 
 // ownershipTXT builds the legacy-format ownership record for hostname.
@@ -188,7 +202,7 @@ func hostnameWithMetadata(name string, metadata map[string]string) *source.Hostn
 	return h
 }
 
-func TestEnsureRecord_ProxiedStateChange(t *testing.T) {
+func TestReconcileClaim_ProxiedStateChange(t *testing.T) {
 	const host = "mail.example.com"
 
 	tests := []struct {
@@ -253,13 +267,13 @@ func TestEnsureRecord_ProxiedStateChange(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mock := newStateMockProvider("cf", tt.instanceProxied)
 			mock.AddRecord(listedRecord(host, stateTestTarget, tt.existingProxied))
-			mock.AddRecord(ownershipTXT(host))
+			mock.AddRecord(memberOwnershipTXT(host, stateTestTarget))
 
 			providers := newStateTestRegistry(t, mock)
 			cache := newRecordCache(context.Background(), providers, quietLogger())
 			r := newStateTestReconciler(providers, DefaultConfig())
 
-			actions := r.ensureRecord(context.Background(), hostnameWithMetadata(host, tt.hint), cache)
+			actions := r.reconcileClaim(context.Background(), hostnameWithMetadata(host, tt.hint), cache)
 			if len(actions) != 1 {
 				t.Fatalf("expected 1 action, got %d", len(actions))
 			}
@@ -294,8 +308,8 @@ func TestEnsureRecord_ProxiedStateChange(t *testing.T) {
 			if created := mock.GetCreatedDNSRecords(); len(created) != 0 {
 				t.Errorf("expected no DNS record creates, got %d", len(created))
 			}
-			if deleted := mock.GetDeleted(); len(deleted) != 0 {
-				t.Errorf("expected no deletes, got %d", len(deleted))
+			if deleted := deletedDNSRecords(mock.testMockProvider); len(deleted) != 0 {
+				t.Errorf("expected no DNS record deletes, got %d: %+v", len(deleted), deleted)
 			}
 
 			rec, ok := mock.record(host, provider.RecordTypeA)
@@ -309,7 +323,7 @@ func TestEnsureRecord_ProxiedStateChange(t *testing.T) {
 	}
 }
 
-func TestEnsureRecord_ProxiedStateChange_OnlyForManagedRecords(t *testing.T) {
+func TestReconcileClaim_ProxiedStateChange_OnlyForManagedRecords(t *testing.T) {
 	const host = "mail.example.com"
 
 	tests := []struct {
@@ -342,7 +356,7 @@ func TestEnsureRecord_ProxiedStateChange_OnlyForManagedRecords(t *testing.T) {
 			r := newStateTestReconciler(providers, cfg)
 
 			hint := map[string]string{"proxied": "false"}
-			actions := r.ensureRecord(context.Background(), hostnameWithMetadata(host, hint), cache)
+			actions := r.reconcileClaim(context.Background(), hostnameWithMetadata(host, hint), cache)
 			if len(actions) != 1 {
 				t.Fatalf("expected 1 action, got %d", len(actions))
 			}
@@ -371,7 +385,7 @@ func TestEnsureRecord_ProxiedStateChange_OnlyForManagedRecords(t *testing.T) {
 	}
 }
 
-func TestEnsureRecord_ProviderWithoutRecordComparerIsUnchanged(t *testing.T) {
+func TestReconcileClaim_ProviderWithoutRecordComparerIsUnchanged(t *testing.T) {
 	// A provider that does not implement provider.RecordComparer must keep
 	// today's behavior: an existing record with the right target is skipped,
 	// whatever its Metadata says and whatever the source asks for.
@@ -379,14 +393,14 @@ func TestEnsureRecord_ProviderWithoutRecordComparerIsUnchanged(t *testing.T) {
 
 	mock := newTestMockProvider("plain")
 	mock.AddRecord(listedRecord(host, stateTestTarget, true))
-	mock.AddRecord(ownershipTXT(host))
+	mock.AddRecord(memberOwnershipTXT(host, stateTestTarget))
 
 	providers := newStateTestRegistry(t, mock)
 	cache := newRecordCache(context.Background(), providers, quietLogger())
 	r := newStateTestReconciler(providers, DefaultConfig())
 
 	hint := map[string]string{"proxied": "false"}
-	actions := r.ensureRecord(context.Background(), hostnameWithMetadata(host, hint), cache)
+	actions := r.reconcileClaim(context.Background(), hostnameWithMetadata(host, hint), cache)
 	if len(actions) != 1 {
 		t.Fatalf("expected 1 action, got %d", len(actions))
 	}
@@ -396,82 +410,62 @@ func TestEnsureRecord_ProviderWithoutRecordComparerIsUnchanged(t *testing.T) {
 	if created := mock.GetCreatedDNSRecords(); len(created) != 0 {
 		t.Errorf("expected no creates, got %d", len(created))
 	}
-	if deleted := mock.GetDeleted(); len(deleted) != 0 {
-		t.Errorf("expected no deletes, got %d", len(deleted))
+	if deleted := deletedDNSRecords(mock); len(deleted) != 0 {
+		t.Errorf("expected no DNS record deletes, got %d: %+v", len(deleted), deleted)
 	}
 }
 
-func TestEnsureRecord_TargetChangeKeepsProxiedOverride(t *testing.T) {
-	// When the target changes, the update must carry the per-record metadata;
-	// before #170 it did not, so a target change re-proxied a record whose
-	// label said proxied=false.
+func TestReconcileClaim_TargetChangeKeepsProxiedOverride(t *testing.T) {
+	// A target change creates the new member with the per-record metadata the
+	// source declares, and the old member leaves once its claim retires; before
+	// #170 the metadata was dropped, so a target change re-proxied a record
+	// whose label said proxied=false.
 	const host = "mail.example.com"
 	const oldTarget = "203.0.113.99"
 	hint := map[string]string{"proxied": "false"}
 
-	t.Run("native update receives the metadata", func(t *testing.T) {
-		mock := newStateMockProvider("cf", true)
-		mock.AddRecord(listedRecord(host, oldTarget, false))
-		mock.AddRecord(ownershipTXT(host))
+	for name, newMock := range map[string]func() (*testMockProvider, provider.Provider){
+		"provider with native update": func() (*testMockProvider, provider.Provider) {
+			mock := newStateMockProvider("cf", true)
+			return mock.testMockProvider, mock
+		},
+		"provider without native update": func() (*testMockProvider, provider.Provider) {
+			mock := newTestMockProvider("plain")
+			return mock, mock
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock, prov := newMock()
+			mock.AddRecord(listedRecord(host, oldTarget, false))
+			mock.AddRecord(memberOwnershipTXT(host, oldTarget))
 
-		providers := newStateTestRegistry(t, mock)
-		cache := newRecordCache(context.Background(), providers, quietLogger())
-		r := newStateTestReconciler(providers, DefaultConfig())
+			providers := newStateTestRegistry(t, prov)
+			cache := newRecordCache(context.Background(), providers, quietLogger())
+			r := newStateTestReconciler(providers, DefaultConfig())
 
-		actions := r.ensureRecord(context.Background(), hostnameWithMetadata(host, hint), cache)
-		if len(actions) != 1 || actions[0].Type != ActionUpdate {
-			t.Fatalf("expected a single update action, got %+v", actions)
-		}
+			actions := r.reconcileClaim(context.Background(), hostnameWithMetadata(host, hint), cache)
+			if len(actions) != 2 || actions[0].Type != ActionCreate || actions[1].Type != ActionDelete {
+				t.Fatalf("expected create then delete, got %+v", actions)
+			}
 
-		updated := mock.Updated()
-		if len(updated) != 1 {
-			t.Fatalf("expected 1 update call, got %d", len(updated))
-		}
-		if updated[0].existing.Target != oldTarget || updated[0].desired.Target != stateTestTarget {
-			t.Errorf("update targets = %q -> %q, want %q -> %q", updated[0].existing.Target, updated[0].desired.Target, oldTarget, stateTestTarget)
-		}
-		if got := updated[0].desired.Metadata["proxied"]; got != "false" {
-			t.Errorf("desired metadata proxied = %q, want %q", got, "false")
-		}
-
-		rec, ok := mock.record(host, provider.RecordTypeA)
-		if !ok {
-			t.Fatal("record disappeared")
-		}
-		if rec.Target != stateTestTarget || rec.Metadata["proxied"] != "false" {
-			t.Errorf("stored record = target %q proxied %q, want %q / false", rec.Target, rec.Metadata["proxied"], stateTestTarget)
-		}
-	})
-
-	t.Run("delete and create fallback receives the metadata", func(t *testing.T) {
-		mock := newTestMockProvider("plain")
-		mock.AddRecord(listedRecord(host, oldTarget, false))
-		mock.AddRecord(ownershipTXT(host))
-
-		providers := newStateTestRegistry(t, mock)
-		cache := newRecordCache(context.Background(), providers, quietLogger())
-		r := newStateTestReconciler(providers, DefaultConfig())
-
-		actions := r.ensureRecord(context.Background(), hostnameWithMetadata(host, hint), cache)
-		if len(actions) != 1 || actions[0].Type != ActionUpdate {
-			t.Fatalf("expected a single update action, got %+v", actions)
-		}
-
-		created := mock.GetCreatedDNSRecords()
-		if len(created) != 1 {
-			t.Fatalf("expected 1 created DNS record, got %d", len(created))
-		}
-		if created[0].Target != stateTestTarget || created[0].Metadata["proxied"] != "false" {
-			t.Errorf("created record = target %q proxied %q, want %q / false", created[0].Target, created[0].Metadata["proxied"], stateTestTarget)
-		}
-	})
+			created := mock.GetCreatedDNSRecords()
+			if len(created) != 1 {
+				t.Fatalf("expected 1 created DNS record, got %d", len(created))
+			}
+			if created[0].Target != stateTestTarget || created[0].Metadata["proxied"] != "false" {
+				t.Errorf("created record = target %q proxied %q, want %q / false", created[0].Target, created[0].Metadata["proxied"], stateTestTarget)
+			}
+			if deleted := deletedDNSRecords(mock); len(deleted) != 1 || deleted[0].Target != oldTarget {
+				t.Errorf("deleted DNS records = %+v, want only the old target %q", deleted, oldTarget)
+			}
+		})
+	}
 }
 
-func TestEnsureRecord_RecoveredMetadataDoesNotDriveStateUpdate(t *testing.T) {
-	// Metadata recovered from ownership TXT records on startup informs
-	// creation only. An existing record is compared against what the source
-	// declares now (or the instance default), otherwise a stale TXT copy would
-	// flip it back on every restart.
+func TestReconcileClaim_ExistingRecordFollowsDeclaredState(t *testing.T) {
+	// An existing record is compared against what the source declares now (or
+	// the instance default), never against the metadata copy in its ownership
+	// TXT record, which a label change does not refresh.
 	const host = "mail.example.com"
 
 	tests := []struct {
@@ -480,7 +474,7 @@ func TestEnsureRecord_RecoveredMetadataDoesNotDriveStateUpdate(t *testing.T) {
 		wantUpdate      bool
 		wantProxied     bool
 	}{
-		{"record matching the default stays put despite recovered proxied=false", true, false, true},
+		{"record matching the default stays put despite proxied=false in its ownership record", true, false, true},
 		{"record still carrying the removed label's state follows the default", false, true, true},
 	}
 
@@ -493,11 +487,8 @@ func TestEnsureRecord_RecoveredMetadataDoesNotDriveStateUpdate(t *testing.T) {
 			providers := newStateTestRegistry(t, mock)
 			cache := newRecordCache(context.Background(), providers, quietLogger())
 			r := newStateTestReconciler(providers, DefaultConfig())
-			r.recoveredMetadata = map[string]map[string]string{
-				host: {"proxied": "false"},
-			}
 
-			actions := r.ensureRecord(context.Background(), hostnameWithMetadata(host, nil), cache)
+			actions := r.reconcileClaim(context.Background(), hostnameWithMetadata(host, nil), cache)
 			if len(actions) != 1 {
 				t.Fatalf("expected 1 action, got %d", len(actions))
 			}
@@ -513,9 +504,6 @@ func TestEnsureRecord_RecoveredMetadataDoesNotDriveStateUpdate(t *testing.T) {
 			rec, _ := mock.record(host, provider.RecordTypeA)
 			if got := rec.Metadata["proxied"]; got != strconv.FormatBool(tt.wantProxied) {
 				t.Errorf("stored proxied = %q, want %v", got, tt.wantProxied)
-			}
-			if remaining := r.RecoveredMetadata(); len(remaining) != 0 {
-				t.Errorf("expected recovered metadata to be consumed, got %v", remaining)
 			}
 		})
 	}

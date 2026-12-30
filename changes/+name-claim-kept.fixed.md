@@ -1,0 +1,1 @@
+An old ownership record that covers a whole name now stays until every wanted record at that name has its own. Before, a failed change to one record could leave another record there without an owner, and dnsweaver no longer updated or removed it.

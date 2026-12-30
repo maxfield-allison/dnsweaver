@@ -16,11 +16,14 @@ dnsweaver can read Traefik configuration files to discover hostnames, enabling D
 
 ## Configuration
 
-Enable the Traefik file source:
+Enable the `traefik` source and mount the dynamic configuration directory.
+This example disables Docker and Kubernetes discovery for a file-only setup.
+Configure at least one [DNS provider instance](../configuration/multi-instance.md).
 
 ```yaml
 environment:
-  - DNSWEAVER_SOURCES=traefik,traefik-file
+  - DNSWEAVER_PLATFORM=none
+  - DNSWEAVER_SOURCES=traefik
 
   # File source settings
   - DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS=/config/traefik
@@ -35,9 +38,8 @@ volumes:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS` | *(none)* | Comma-separated paths to watch |
-| `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATTERN` | `*.yml,*.yaml,*.toml` | File patterns to match |
-| `DNSWEAVER_SOURCE_TRAEFIK_POLL_INTERVAL` | `60s` | How often to re-scan files |
-| `DNSWEAVER_SOURCE_TRAEFIK_WATCH_METHOD` | `auto` | `auto`, `inotify`, or `poll` |
+| `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATTERN` | `*.yml,*.yaml,*.toml` | Comma-separated file globs. Startup and `--validate` reject malformed globs when file discovery is enabled. |
+| `DNSWEAVER_SOURCE_TRAEFIK_POLL_INTERVAL` | `60s` | How often to re-scan files. Use a duration of at least `1s`. |
 
 ## Supported File Formats
 
@@ -77,41 +79,15 @@ dnsweaver parses Traefik router rules to extract hostnames:
 
 ## File Watching
 
-### inotify (Linux)
-
-Uses filesystem events for instant detection:
-
-```yaml
-- DNSWEAVER_SOURCE_TRAEFIK_WATCH_METHOD=inotify
-```
-
-### Polling
-
-Periodically scans for changes (works on all platforms):
-
-```yaml
-- DNSWEAVER_SOURCE_TRAEFIK_WATCH_METHOD=poll
-- DNSWEAVER_SOURCE_TRAEFIK_POLL_INTERVAL=30s
-```
-
-### Auto (Default)
-
-Uses inotify if available, falls back to polling.
+dnsweaver polls the configured paths for changes. Set
+`DNSWEAVER_SOURCE_TRAEFIK_POLL_INTERVAL` to change the polling interval.
+The file watcher uses the shortest interval when multiple sources have
+file discovery enabled.
 
 ## Directory Structure
 
-Mount your Traefik configuration directory:
-
-```
-/config/traefik/
-├── dynamic/
-│   ├── apps.yml
-│   ├── services.yml
-│   └── middlewares.yml
-└── traefik.yml  # Static config (typically not needed)
-```
-
-Configure dnsweaver to watch the dynamic config:
+If Traefik stores dynamic files such as `apps.yml` and `services.yml` in
+a `dynamic/` subdirectory, point dnsweaver at that subdirectory.
 
 ```yaml
 - DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS=/config/traefik/dynamic
@@ -127,17 +103,14 @@ Watch multiple directories:
 
 ## Combining with Docker Source
 
-Use file and Docker sources together:
-
-```yaml
-- DNSWEAVER_SOURCES=traefik,traefik-file
-```
-
-This enables DNS for both:
-- Docker containers with Traefik labels
-- Static routes in Traefik config files
+Keep `DNSWEAVER_SOURCES=traefik` and the file paths from the example
+above. Set `DNSWEAVER_PLATFORM=docker` and configure access to Docker
+to discover both Traefik labels on Docker workloads and routes in
+Traefik dynamic configuration files.
 
 ## Troubleshooting
+
+A missing path or a file that does not parse fails discovery. dnsweaver keeps existing records until discovery succeeds again.
 
 ### Files Not Found
 
@@ -149,7 +122,7 @@ docker exec dnsweaver ls -la /config/traefik
 
 ### Changes Not Detected
 
-Check watch method and interval:
+Check the configured paths and polling interval. Enable debug logs to see file scans.
 
 ```yaml
 - DNSWEAVER_LOG_LEVEL=debug  # See file scan logs

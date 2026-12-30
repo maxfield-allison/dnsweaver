@@ -327,24 +327,53 @@ type AgentIPAddress struct {
 }
 
 // ListClusterResources returns all QEMU VMs and LXC containers in the cluster.
-// Works on both standalone nodes and full cluster configurations.
+// Works on both standalone nodes and full cluster configurations. It fails
+// when a guest is missing its node or runtime status.
 func (c *Client) ListClusterResources(ctx context.Context) ([]ClusterResource, error) {
+	return c.listClusterResources(ctx, "")
+}
+
+// listClusterResources checks runtime status only for guests in the node scope.
+func (c *Client) listClusterResources(ctx context.Context, node string) ([]ClusterResource, error) {
 	var result struct {
-		Data []ClusterResource `json:"data"`
+		Data []*ClusterResource `json:"data"`
 	}
 
 	if err := c.get(ctx, "/api2/json/cluster/resources?type=vm", &result); err != nil {
 		return nil, fmt.Errorf("listing cluster resources: %w", err)
 	}
 
-	return result.Data, nil
+	if result.Data == nil {
+		return nil, fmt.Errorf("listing cluster resources: expected a data array")
+	}
+
+	resources := make([]ClusterResource, 0, len(result.Data))
+	for i, resource := range result.Data {
+		if resource == nil {
+			return nil, fmt.Errorf("listing cluster resources: null resource at index %d", i)
+		}
+		if strings.TrimSpace(resource.Node) == "" {
+			return nil, fmt.Errorf("listing cluster resources: node unavailable for guest %d", resource.VMID)
+		}
+		if node != "" && resource.Node != node {
+			continue
+		}
+		// PVE emits "unknown" before it has guest telemetry. That row can
+		// also lack the name and template data used by discovery.
+		status := strings.TrimSpace(resource.Status)
+		if status == "" || strings.EqualFold(status, "unknown") {
+			return nil, fmt.Errorf("listing cluster resources: runtime status unavailable for guest %d on node %q", resource.VMID, resource.Node)
+		}
+		resources = append(resources, *resource)
+	}
+	return resources, nil
 }
 
 // GetLXCConfig returns the configuration of an LXC container.
 // node is the Proxmox node name, vmid is the container ID.
 func (c *Client) GetLXCConfig(ctx context.Context, node string, vmid int) (*LXCConfig, error) {
 	var result struct {
-		Data LXCConfig `json:"data"`
+		Data *LXCConfig `json:"data"`
 	}
 
 	path := fmt.Sprintf("/api2/json/nodes/%s/lxc/%d/config", node, vmid)
@@ -352,14 +381,18 @@ func (c *Client) GetLXCConfig(ctx context.Context, node string, vmid int) (*LXCC
 		return nil, fmt.Errorf("getting LXC config for %s/%d: %w", node, vmid, err)
 	}
 
-	return &result.Data, nil
+	if result.Data == nil {
+		return nil, fmt.Errorf("getting LXC config for %s/%d: expected a data object", node, vmid)
+	}
+
+	return result.Data, nil
 }
 
 // GetVMConfig returns the configuration of a QEMU VM, including its cloud-init
 // ipconfigN entries. It needs only VM.Audit, like GetLXCConfig.
 func (c *Client) GetVMConfig(ctx context.Context, node string, vmid int) (*VMConfig, error) {
 	var result struct {
-		Data VMConfig `json:"data"`
+		Data *VMConfig `json:"data"`
 	}
 
 	path := fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/config", node, vmid)
@@ -367,7 +400,11 @@ func (c *Client) GetVMConfig(ctx context.Context, node string, vmid int) (*VMCon
 		return nil, fmt.Errorf("getting VM config for %s/%d: %w", node, vmid, err)
 	}
 
-	return &result.Data, nil
+	if result.Data == nil {
+		return nil, fmt.Errorf("getting VM config for %s/%d: expected a data object", node, vmid)
+	}
+
+	return result.Data, nil
 }
 
 // GetLXCInterfaces returns the live network interfaces of a running LXC
@@ -379,8 +416,9 @@ func (c *Client) GetVMConfig(ctx context.Context, node string, vmid int) (*VMCon
 // privilege already required to list resources.
 //
 // PVE returns a null payload (not an error) when the container is not running,
-// because the lookup starts by resolving the container PID. That case yields a
-// nil slice and a nil error, and callers should treat it as "no addresses".
+// because the lookup starts by resolving the container PID. A null payload
+// yields a nil slice and a nil error. An explicit empty array yields a non-nil
+// empty slice.
 func (c *Client) GetLXCInterfaces(ctx context.Context, node string, vmid int) ([]LXCInterface, error) {
 	var result struct {
 		Data []LXCInterface `json:"data"`
@@ -422,6 +460,10 @@ func (c *Client) GetVMAgentNetworks(ctx context.Context, node string, vmid int) 
 	path := fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/network-get-interfaces", node, vmid)
 	if err := c.get(ctx, path, &result); err != nil {
 		return nil, err
+	}
+
+	if result.Data.Result == nil {
+		return nil, fmt.Errorf("getting guest agent interfaces for %s/%d: expected a data.result array", node, vmid)
 	}
 
 	return result.Data.Result, nil

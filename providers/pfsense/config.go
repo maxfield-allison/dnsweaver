@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
 // Engine identifies which DNS resolver on pfSense this instance targets.
@@ -49,6 +51,11 @@ type Config struct {
 	TTL int
 	// ReconfigureMode controls automatic resolver reload after mutations.
 	ReconfigureMode ReconfigureMode
+	// InstanceID is the dnsweaver instance that owns the rows this provider
+	// writes. The provider factory sets it; it is not read from the environment
+	// here. It goes into the ownership marker so two dnsweaver processes that
+	// share a provider name do not own each other's rows.
+	InstanceID string
 }
 
 // Validate checks that all required configuration is present and correct.
@@ -61,7 +68,7 @@ func (c *Config) Validate() error {
 		parsed, err := url.Parse(c.URL)
 		switch {
 		case err != nil:
-			errs = append(errs, fmt.Sprintf("invalid URL: %v", err))
+			errs = append(errs, httputil.MalformedURL)
 		case parsed.Scheme != "http" && parsed.Scheme != "https":
 			errs = append(errs, "URL must start with http:// or https://")
 		case parsed.User != nil:

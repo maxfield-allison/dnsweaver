@@ -14,6 +14,7 @@ import (
 //	POST /api/dnsmasq/settings/searchHost
 //	POST /api/dnsmasq/settings/addHost
 //	POST /api/dnsmasq/settings/delHost/{uuid}
+//	POST /api/dnsmasq/settings/setHost/{uuid}
 //	POST /api/dnsmasq/service/reconfigure
 //
 // Add payload wraps the host in a top-level "host" key with dnsmasq's
@@ -31,6 +32,14 @@ func (dnsmasqEngine) ReconfigurePath() string { return "/api/dnsmasq/service/rec
 
 func (dnsmasqEngine) DelPath(uuid string) string {
 	return "/api/dnsmasq/settings/delHost/" + uuid
+}
+
+func (dnsmasqEngine) SetPath(uuid string) string {
+	return "/api/dnsmasq/settings/setHost/" + uuid
+}
+
+func (dnsmasqEngine) EncodeDescriptionPayload(description string) ([]byte, error) {
+	return json.Marshal(map[string]map[string]string{"host": {"descr": description}})
 }
 
 type dnsmasqHostPayload struct {
@@ -67,10 +76,6 @@ func (dnsmasqEngine) EncodeAddPayload(rec hostRecord) ([]byte, error) {
 	})
 }
 
-type dnsmasqSearchResponse struct {
-	Rows []dnsmasqSearchRow `json:"rows"`
-}
-
 type dnsmasqSearchRow struct {
 	UUID    string `json:"uuid"`
 	Enabled string `json:"enabled"`
@@ -81,17 +86,13 @@ type dnsmasqSearchRow struct {
 }
 
 func (dnsmasqEngine) DecodeSearchResponse(body []byte) ([]hostRecord, error) {
-	var resp dnsmasqSearchResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	rows, err := decodeSearchRows[dnsmasqSearchRow](body)
+	if err != nil {
 		return nil, fmt.Errorf("decoding dnsmasq search response: %w", err)
 	}
-	// A failed API envelope must not become an authoritative empty inventory.
-	if resp.Rows == nil {
-		return nil, fmt.Errorf("dnsmasq search response is missing the rows array")
-	}
 
-	records := make([]hostRecord, 0, len(resp.Rows))
-	for _, row := range resp.Rows {
+	records := make([]hostRecord, 0, len(rows))
+	for _, row := range rows {
 		rrType := "A"
 		if ip := net.ParseIP(strings.TrimSpace(row.IP)); ip != nil && ip.To4() == nil {
 			rrType = "AAAA"

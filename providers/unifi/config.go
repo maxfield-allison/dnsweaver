@@ -6,6 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
 // DefaultTTL is the default TTL for UniFi A, AAAA and CNAME records.
@@ -32,6 +34,16 @@ type Config struct {
 
 	// TTL is the record TTL for A, AAAA and CNAME records.
 	TTL int
+
+	// StateDir is a directory dnsweaver may write to and that survives a
+	// restart. The console stores no marker on a DNS policy, so dnsweaver
+	// keeps the IDs of the policies it created in a small file here. Empty
+	// means the IDs are not kept and dnsweaver proves no ownership.
+	StateDir string
+
+	// InstanceID is the dnsweaver instance that owns the policies this
+	// provider creates; it names the ID file.
+	InstanceID string
 }
 
 // Validate checks that all required configuration is present.
@@ -44,7 +56,7 @@ func (c *Config) Validate() error {
 		parsed, err := url.Parse(c.URL)
 		switch {
 		case err != nil:
-			errs = append(errs, fmt.Sprintf("invalid URL: %v", err))
+			errs = append(errs, httputil.MalformedURL)
 		case parsed.Scheme != "http" && parsed.Scheme != "https":
 			errs = append(errs, "URL must start with http:// or https://")
 		case parsed.Host == "":
@@ -93,6 +105,7 @@ func (c *Config) Validate() error {
 //   - SITE: Site internalReference or UUID (optional, default "default")
 //   - ZONE: DNS zone for record filtering (optional)
 //   - TTL: Record TTL (optional, default 300)
+//   - STATE_DIR: Directory for the file of created policy IDs (optional)
 func LoadConfig(instanceName string) (*Config, error) {
 	prefix := envPrefix(instanceName)
 
@@ -102,6 +115,8 @@ func LoadConfig(instanceName string) (*Config, error) {
 		Site:   siteOrDefault(getEnv(prefix + "SITE")),
 		Zone:   getEnv(prefix + "ZONE"),
 		TTL:    DefaultTTL,
+
+		StateDir: strings.TrimSpace(getEnv(prefix + "STATE_DIR")),
 	}
 
 	if ttlStr := getEnv(prefix + "TTL"); ttlStr != "" {
@@ -124,7 +139,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 // configuration that was already parsed from environment variables.
 //
 // Required keys: URL, API_KEY
-// Optional keys: SITE, ZONE, TTL
+// Optional keys: SITE, ZONE, TTL, STATE_DIR
 func LoadConfigFromMap(name string, m map[string]string) (*Config, error) {
 	config := &Config{
 		URL:    getMapValue(m, "URL"),
@@ -132,6 +147,8 @@ func LoadConfigFromMap(name string, m map[string]string) (*Config, error) {
 		Site:   siteOrDefault(getMapValue(m, "SITE")),
 		Zone:   getMapValue(m, "ZONE"),
 		TTL:    DefaultTTL,
+
+		StateDir: strings.TrimSpace(getMapValue(m, "STATE_DIR")),
 	}
 
 	if ttlStr := getMapValue(m, "TTL"); ttlStr != "" {

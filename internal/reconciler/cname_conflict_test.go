@@ -190,7 +190,7 @@ func TestMixedCNAMEHoldsPendingReplacementRecovery(t *testing.T) {
 	before, _ := backends[0].List(context.Background())
 	internal, _ := r.providers.Get("internal")
 	key := replacementKey{internal.Identity, "app.example.com"}
-	r.pendingReplacements = map[replacementKey]replacementRecovery{key: {
+	r.pendingReplacements = map[replacementKey]*replacementRecovery{key: {
 		Instance: internal,
 		Removed:  []provider.Record{{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.50", TTL: 300}},
 		Created:  []provider.Record{{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.1", TTL: 300}},

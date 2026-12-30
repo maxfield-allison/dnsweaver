@@ -3,9 +3,12 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -58,6 +61,9 @@ type ProviderInstanceConfig struct {
 	// to enable adoption for this provider. adopt=false hints are always honored.
 	AdoptExistingAllowOverrides bool
 
+	// RequireSelection routes only claims that explicitly name this instance.
+	RequireSelection bool
+
 	// Domain matching patterns
 	Domains             []string // Glob patterns (default)
 	DomainsRegex        []string // Regex patterns (opt-in)
@@ -73,10 +79,6 @@ type ProviderInstanceConfig struct {
 	// ProviderConfig holds provider-specific settings.
 	// Keys are setting names (e.g., "URL", "TOKEN", "ZONE").
 	ProviderConfig map[string]string
-
-	// SettingFindings lists the provider boolean values that dnsweaver 4.0 will
-	// read differently or refuse. Startup logs one warning for each.
-	SettingFindings []settings.Finding
 }
 
 // ToProviderConfig converts this config to the provider package's config type.
@@ -91,6 +93,7 @@ func (c *ProviderInstanceConfig) ToProviderConfig() provider.ProviderInstanceCon
 		Mode:                        c.Mode,
 		AdoptExisting:               c.AdoptExisting,
 		AdoptExistingAllowOverrides: c.AdoptExistingAllowOverrides,
+		RequireSelection:            c.RequireSelection,
 		Domains:                     c.Domains,
 		DomainsRegex:                c.DomainsRegex,
 		ExcludeDomains:              c.ExcludeDomains,
@@ -135,6 +138,10 @@ func loadInstanceConfig(instanceName string, defaultTTL int) (*ProviderInstanceC
 		ProviderConfig: make(map[string]string),
 	}
 	errs := applyProviderEnv(cfg)
+	errs = append(errs, applyProviderBooleans(cfg, "", "")...)
+	if err := applyRequireSelection(cfg, yaml.Node{}); err != nil {
+		errs = append(errs, err)
+	}
 	errs = append(errs, validateProviderRequired(cfg)...)
 	return cfg, errs
 }
@@ -224,61 +231,7 @@ func applyProviderEnv(cfg *ProviderInstanceConfig) []*ConfigError {
 		cfg.Mode = mode
 	}
 
-	// ADOPT_EXISTING (optional) overrides the global setting for this instance.
-	if value := getEnv(prefix + "ADOPT_EXISTING"); value != "" {
-		if parsed, err := settings.InstanceAdoptExisting.Read(prefix+"ADOPT_EXISTING", value, false); err == nil {
-			cfg.AdoptExisting = &parsed
-		} else {
-			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING", "invalid boolean", "Use true or false", prefix+"ADOPT_EXISTING=false"))
-		}
-	}
-
-	// Workload labels may only elevate adoption when the operator explicitly
-	// enables that capability for this provider instance.
-	if value := getEnv(prefix + "ADOPT_EXISTING_ALLOW_OVERRIDES"); value != "" {
-		if parsed, err := settings.AdoptExistingAllowOverrides.Read(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", value, false); err == nil {
-			cfg.AdoptExistingAllowOverrides = parsed
-		} else {
-			errs = append(errs, configErrFull(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", "invalid boolean", "Use true or false", prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES=false"))
-		}
-	}
-
-	// Domain patterns - either DOMAINS or DOMAINS_REGEX, not both
-	domainsStr := getEnv(prefix + "DOMAINS")
-	domainsRegexStr := getEnv(prefix + "DOMAINS_REGEX")
-
-	if domainsStr != "" || domainsRegexStr != "" {
-		cfg.Domains = splitPatterns(domainsStr)
-		cfg.DomainsRegex = splitPatterns(domainsRegexStr)
-	}
-	if len(cfg.Domains) > 0 && len(cfg.DomainsRegex) > 0 {
-		errs = append(errs, configErrHelp(prefix[:len(prefix)-1], "cannot set both DOMAINS and DOMAINS_REGEX", "Use either glob patterns (DOMAINS) or regex patterns (DOMAINS_REGEX), not both"))
-	}
-
-	// Changing pattern kinds in the environment replaces the file's kind.
-	excludeDomainsStr := getEnv(prefix + "EXCLUDE_DOMAINS")
-	excludeDomainsRegexStr := getEnv(prefix + "EXCLUDE_DOMAINS_REGEX")
-	if excludeDomainsStr != "" || excludeDomainsRegexStr != "" {
-		cfg.ExcludeDomains = splitPatterns(excludeDomainsStr)
-		cfg.ExcludeDomainsRegex = splitPatterns(excludeDomainsRegexStr)
-	}
-	if len(cfg.ExcludeDomains) > 0 && len(cfg.ExcludeDomainsRegex) > 0 {
-		errs = append(errs, configErrHelp(prefix[:len(prefix)-1], "cannot set both EXCLUDE_DOMAINS and EXCLUDE_DOMAINS_REGEX", "Use either glob patterns or regex patterns for exclusions, not both"))
-	}
-
-	// ENTRYPOINTS — Traefik-source filter that scopes the instance to one or
-	// more Traefik entrypoints. Translates to a generic metadata filter on
-	// the "traefik.entrypoint" key. Empty/unset = no filter (today's
-	// behavior).
-	if entrypointsStr := getEnv(prefix + "ENTRYPOINTS"); entrypointsStr != "" {
-		eps := splitPatterns(entrypointsStr)
-		if len(eps) > 0 {
-			if cfg.MetadataFilters == nil {
-				cfg.MetadataFilters = make(map[string][]string)
-			}
-			cfg.MetadataFilters["traefik.entrypoint"] = eps
-		}
-	}
+	errs = append(errs, applyRoutingEnv(cfg)...)
 
 	// Load provider-specific config using shared field definitions
 	// Secrets support the _FILE suffix for Docker secrets
@@ -293,20 +246,18 @@ func applyProviderEnv(cfg *ProviderInstanceConfig) []*ConfigError {
 				continue
 			}
 		} else {
-			value = getEnv(prefix + field.name)
-			configured = value != ""
+			if cfg.TypeName == "rfc2136" && (field.name == "TRANSPORT" || field.name == "USE_TLS") {
+				// An explicitly empty override must not restore plaintext defaults.
+				value, configured = os.LookupEnv(prefix + field.name)
+			} else {
+				value = getEnv(prefix + field.name)
+				configured = value != ""
+			}
 		}
 		if configured {
 			cfg.ProviderConfig[field.name] = value
 		}
 	}
-
-	// Resolve the legacy INSECURE_SKIP_VERIFY alias. The new canonical name
-	// is TLS_SKIP_VERIFY. If both are set, the new name wins and we log a
-	// conflict; if only the legacy name is set, promote it and log a
-	// one-line deprecation notice. The legacy key is always stripped from
-	// the map so downstream consumers see only the canonical TLS_* keys.
-	resolveLegacyTLSSkipVerify(cfg.ProviderConfig, instanceName)
 
 	return errs
 }
@@ -324,20 +275,42 @@ func validateProviderRequired(cfg *ProviderInstanceConfig) []*ConfigError {
 	if len(cfg.Domains) == 0 && len(cfg.DomainsRegex) == 0 {
 		errs = append(errs, configErrFull(prefix+"DOMAINS", "required but not set", fmt.Sprintf("Provider %q needs at least one domain pattern to match", cfg.Name), prefix+"DOMAINS=*.example.com"))
 	}
-	cfg.SettingFindings = auditProviderBooleans(cfg)
 	return errs
 }
 
-// auditProviderBooleans checks every cataloged per-instance boolean in the
-// merged provider configuration (file and environment) and reports the values
-// that dnsweaver 4.0 will read differently. A setting read only by another
-// provider type is reported when 4.0 would refuse the value, not when it would
-// merely read it differently, because the running provider ignores it.
-func auditProviderBooleans(cfg *ProviderInstanceConfig) []settings.Finding {
-	var findings []settings.Finding
+// applyProviderBooleans resolves adoption policy and checks the other settings
+// consumed by this provider type after merging the YAML and environment values.
+func applyProviderBooleans(cfg *ProviderInstanceConfig, fileAdopt, fileAllowOverrides string) []*ConfigError {
+	var errs []*ConfigError
 	prefix := envPrefix(cfg.Name)
+	instancePath := fmt.Sprintf("providers[%s]", cfg.Name)
+	readAdoption := func(spec *settings.Spec, raw string) *bool {
+		name := instancePath + "." + strings.ToLower(spec.Name)
+		if variable := spec.EnvName(prefix); getEnv(variable) != "" {
+			name, raw = variable, getEnv(variable)
+		}
+		if raw == "" {
+			return nil
+		}
+		value, err := spec.ReadStrict(name, raw, spec.Default)
+		if err != nil {
+			errs = append(errs, invalidBoolean(name))
+			return nil
+		}
+		return &value
+	}
+	if adopt := readAdoption(settings.InstanceAdoptExisting, fileAdopt); adopt != nil {
+		cfg.AdoptExisting = adopt
+	}
+	if allow := readAdoption(settings.AdoptExistingAllowOverrides, fileAllowOverrides); allow != nil {
+		cfg.AdoptExistingAllowOverrides = *allow
+	}
+
+	_, hasCanonicalTLS := cfg.ProviderConfig[settings.TLSSkipVerify.Name]
 	for _, spec := range settings.All() {
-		if spec.Scope != settings.ScopeInstance {
+		if spec.Scope != settings.ScopeInstance || !spec.AppliesToType(cfg.TypeName) ||
+			spec == settings.InstanceAdoptExisting || spec == settings.AdoptExistingAllowOverrides ||
+			(spec == settings.InsecureSkipVerify && hasCanonicalTLS) {
 			continue
 		}
 		raw, ok := cfg.ProviderConfig[spec.Name]
@@ -346,15 +319,47 @@ func auditProviderBooleans(cfg *ProviderInstanceConfig) []settings.Finding {
 		}
 		variable := spec.EnvName(prefix)
 		if getEnv(variable) == "" {
-			variable = fmt.Sprintf("providers[%s].config.%s", cfg.Name, strings.ToLower(spec.Name))
+			variable = instancePath + ".config." + strings.ToLower(spec.Name)
 		}
-		f := spec.Audit(variable, raw, spec.Default)
-		if f == nil || (!f.Unrecognized && !spec.AppliesToType(cfg.TypeName)) {
-			continue
+		if _, err := spec.ReadStrict(variable, raw, spec.Default); err != nil {
+			diagnostic := invalidBoolean(variable)
+			diagnostic.providerBoolean = providerBooleanField{instance: cfg.Name, spec: spec}
+			errs = append(errs, diagnostic)
 		}
-		findings = append(findings, *f)
 	}
-	return findings
+	resolveLegacyTLSSkipVerify(cfg.ProviderConfig, cfg.Name)
+	return errs
+}
+
+// applyRequireSelection rejects an explicitly empty effective value. A blank
+// deployment variable or YAML placeholder should not enable implicit routing.
+func applyRequireSelection(cfg *ProviderInstanceConfig, file yaml.Node) *ConfigError {
+	spec := settings.RequireSelection
+	field := spec.EnvName(envPrefix(cfg.Name))
+	raw, configured := os.LookupEnv(field)
+	if !configured {
+		if file.IsZero() {
+			return nil
+		}
+		field = fmt.Sprintf("providers[%s].require_selection", cfg.Name)
+		node := &file
+		if node.Kind == yaml.AliasNode {
+			node = node.Alias
+		}
+		if node == nil || node.Kind != yaml.ScalarNode || node.ShortTag() == "!!null" {
+			return invalidBoolean(field)
+		}
+		raw = InterpolateEnvVars(node.Value)
+	}
+	if raw == "" {
+		return invalidBoolean(field)
+	}
+	value, err := spec.ReadStrict(field, raw, spec.Default)
+	if err != nil {
+		return invalidBoolean(field)
+	}
+	cfg.RequireSelection = value
+	return nil
 }
 
 // resolveLegacyTLSSkipVerify migrates DNSWEAVER_{NAME}_INSECURE_SKIP_VERIFY
@@ -396,16 +401,17 @@ var providerConfigFields = []struct {
 	{"ZONE_ID", false},
 	{"API_KEY", true},
 	{"API_EMAIL", false},
-	{"PROXIED", false},     // Cloudflare-specific
-	{"AUTH_HEADER", false}, // Webhook-specific
-	{"AUTH_TOKEN", true},   // Webhook-specific
-	{"TIMEOUT", false},     // Webhook-specific
-	{"RETRIES", false},     // Webhook-specific
-	{"RETRY_DELAY", false}, // Webhook-specific
+	{"PROXIED", false},          // Cloudflare-specific
+	{"OWNERSHIP_MARKER", false}, // Cloudflare: txt or comment
+	{"AUTH_HEADER", false},      // Webhook-specific
+	{"AUTH_TOKEN", true},        // Webhook-specific
+	{"TIMEOUT", false},          // Webhook-specific
+	{"RETRIES", false},          // Webhook-specific
+	{"RETRY_DELAY", false},      // Webhook-specific
+	{"PROBE_NAME", false},       // Webhook-specific
 	{"CONFIG_DIR", false},
 	{"CONFIG_FILE", false},
-	{"STATE_DIR", false},   // Persistent upgrade evidence directory for Pi-hole and AdGuard Home
-	{"API_VERSION", false}, // Pi-hole: auto, v5, v6
+	{"API_VERSION", false}, // Pi-hole: auto, v6
 	{"SSH_HOST", false},
 	{"SSH_PORT", false},
 	{"SSH_USER", false},
@@ -420,6 +426,9 @@ var providerConfigFields = []struct {
 	{"ACCESS_MODE", false},          // Pi-hole specific (api/file) — renamed from MODE in v0.10.0
 	{"USERNAME", false},             // AdGuard Home specific
 	{"PASSWORD", true},              // Pi-hole and AdGuard Home specific
+	{"FILTER_DIR", false},           // AdGuard Home: directory dnsweaver writes its filter list into
+	{"FILTER_FILE", false},          // AdGuard Home: file name of the list
+	{"FILTER_ADGUARD_DIR", false},   // AdGuard Home: the same directory as AdGuard Home sees it
 	{"API_SECRET", true},            // OPNsense specific: paired with API_KEY for basic auth
 	{"ENGINE", false},               // OPNsense/pfSense: unbound|dnsmasq resolver selection
 	{"RECONFIGURE_MODE", false},     // OPNsense/pfSense: per_write|never
@@ -439,6 +448,8 @@ var providerConfigFields = []struct {
 	{"TSIG_KEY_NAME", false},  // RFC 2136: TSIG key name
 	{"TSIG_SECRET", true},     // RFC 2136: TSIG secret (supports _FILE)
 	{"TSIG_ALGORITHM", false}, // RFC 2136: TSIG algorithm (hmac-sha256, etc.)
+	{"USE_TLS", false},        // RFC 2136: compatibility with downstream TLS installations
+	{"TRANSPORT", false},      // RFC 2136: udp, tcp or verified tls
 	{"USE_TCP", false},        // RFC 2136: Force TCP transport
 	// OVH specific fields
 	{"APPLICATION_KEY", true},    // OVH: application key (supports _FILE)
@@ -447,22 +458,17 @@ var providerConfigFields = []struct {
 	{"ENDPOINT", false},          // OVH: API region (e.g. ovh-eu)
 	// PowerDNS specific fields
 	{"SERVER_ID", false}, // PowerDNS: server id segment in the API path (default "localhost")
+	// PowerDNS and Technitium DNS UPDATE path: every record write is a TSIG-signed update.
+	{"DNSUPDATE_SERVER", false},         // PowerDNS, Technitium: host:port for signed updates (default: URL host, port 53)
+	{"DNSUPDATE_TSIG_KEY_NAME", false},  // PowerDNS, Technitium: TSIG key name (default: derived from the instance name)
+	{"DNSUPDATE_TSIG_SECRET", true},     // PowerDNS, Technitium: TSIG secret (supports _FILE); default: read from the server
+	{"DNSUPDATE_TSIG_ALGORITHM", false}, // PowerDNS, Technitium: algorithm of a key dnsweaver creates (default hmac-sha256)
+	{"DNSUPDATE_AUTOPROVISION", false},  // PowerDNS, Technitium: create the TSIG key and update settings (default true)
 	// UniFi specific fields
-	{"SITE", false}, // UniFi: site internalReference or UUID (default "default")
-}
-
-// mergeProviderEnvOverrides applies environment variable overrides to a
-// file-based provider configuration. This allows users to:
-//  1. Define most config in YAML for readability
-//  2. Override specific values (especially secrets) via env vars
-//  3. Use Docker secrets with the _FILE suffix pattern
-//
-// Environment variables use the pattern: DNSWEAVER_{PROVIDER_NAME}_{FIELD}
-// For secrets, DNSWEAVER_{PROVIDER_NAME}_{FIELD}_FILE is also checked.
-//
-// Any env var that is set will override the corresponding YAML value.
-func mergeProviderEnvOverrides(cfg *ProviderInstanceConfig) []*ConfigError {
-	return applyProviderEnv(cfg)
+	{"SITE", false},      // UniFi: site internalReference or UUID (default "default")
+	{"STATE_DIR", false}, // UniFi, OVH and upgrade evidence: persistent provider state
+	{"UPGRADE_WRITERS_PAUSED", false},
+	{"UPGRADE_DNS_ADDRESS", false},
 }
 
 // splitPatterns splits a comma-separated pattern string into individual patterns.
@@ -476,4 +482,47 @@ func splitPatterns(s string) []string {
 		}
 	}
 	return patterns
+}
+
+func applyRoutingEnv(cfg *ProviderInstanceConfig) []*ConfigError {
+	var errs []*ConfigError
+	prefix := envPrefix(cfg.Name)
+	// Domain patterns - either DOMAINS or DOMAINS_REGEX, not both
+	domainsStr := getEnv(prefix + "DOMAINS")
+	domainsRegexStr := getEnv(prefix + "DOMAINS_REGEX")
+
+	if domainsStr != "" || domainsRegexStr != "" {
+		cfg.Domains = splitPatterns(domainsStr)
+		cfg.DomainsRegex = splitPatterns(domainsRegexStr)
+	}
+	if len(cfg.Domains) > 0 && len(cfg.DomainsRegex) > 0 {
+		errs = append(errs, configErrHelp(prefix[:len(prefix)-1], "cannot set both DOMAINS and DOMAINS_REGEX", "Use either glob patterns (DOMAINS) or regex patterns (DOMAINS_REGEX), not both"))
+	}
+
+	// Changing pattern kinds in the environment replaces the file's kind.
+	excludeDomainsStr := getEnv(prefix + "EXCLUDE_DOMAINS")
+	excludeDomainsRegexStr := getEnv(prefix + "EXCLUDE_DOMAINS_REGEX")
+	if excludeDomainsStr != "" || excludeDomainsRegexStr != "" {
+		cfg.ExcludeDomains = splitPatterns(excludeDomainsStr)
+		cfg.ExcludeDomainsRegex = splitPatterns(excludeDomainsRegexStr)
+	}
+	if len(cfg.ExcludeDomains) > 0 && len(cfg.ExcludeDomainsRegex) > 0 {
+		errs = append(errs, configErrHelp(prefix[:len(prefix)-1], "cannot set both EXCLUDE_DOMAINS and EXCLUDE_DOMAINS_REGEX", "Use either glob patterns or regex patterns for exclusions, not both"))
+	}
+
+	// ENTRYPOINTS — Traefik-source filter that scopes the instance to one or
+	// more Traefik entrypoints. Translates to a generic metadata filter on
+	// the "traefik.entrypoint" key. Empty/unset = no filter (today's
+	// behavior).
+	if entrypointsStr := getEnv(prefix + "ENTRYPOINTS"); entrypointsStr != "" {
+		eps := splitPatterns(entrypointsStr)
+		if len(eps) > 0 {
+			if cfg.MetadataFilters == nil {
+				cfg.MetadataFilters = make(map[string][]string)
+			}
+			cfg.MetadataFilters["traefik.entrypoint"] = eps
+		}
+	}
+
+	return errs
 }

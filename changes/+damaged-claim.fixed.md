@@ -1,0 +1,1 @@
+A damaged ownership TXT record now stops dnsweaver from removing records at that name. Before, one that named the same `DNSWEAVER_INSTANCE_ID` could be ignored, and one that was cut off could count as an old record for the whole name.

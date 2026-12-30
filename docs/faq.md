@@ -9,9 +9,9 @@ description: Frequently asked questions about dnsweaver — how it compares to e
 
 ### What's the difference between dnsweaver and external-dns?
 
-external-dns is primarily designed for Kubernetes and cloud DNS providers. dnsweaver reads from seven sources and writes to twelve providers:
+external-dns is primarily designed for Kubernetes and cloud DNS providers. The 4.0 code has eight source types and thirteen provider integrations. [Route 53](providers/route53.md) has not yet been tested against a live hosted zone. Check the [provider comparison](providers/index.md#provider-comparison) for new-record restrictions.
 
-- Seven sources as peers: Traefik, Caddy, nginx-proxy, native labels, Kubernetes, Proxmox VE, and Incus
+- Eight sources: Traefik, Caddy labels, Caddy API, nginx-proxy, native labels, Kubernetes, Proxmox VE, and Incus
 - Self-hosted DNS provider focus (Technitium, Pi-hole, AdGuard Home, dnsmasq, OPNsense, pfSense, UniFi Network)
 - Multi-provider for split-horizon DNS
 - Run any combination of sources simultaneously, set with `DNSWEAVER_SOURCES`
@@ -42,7 +42,7 @@ By default, dnsweaver only manages records it creates (tracked via ownership TXT
 ```
 
 !!! warning
-    This will modify existing records. Test with `DRY_RUN=true` first.
+    This can modify existing records. Test with `DNSWEAVER_DRY_RUN=true` first. A preview can skip new records and replacements, including changes to discovered names. Compare the desired names, types and targets with existing records and ownership before enabling writes. See [dry-run limits](upgrading/4.0.md#automatic-docker-discovery).
 
 You can override the policy for one provider or workload. Workload labels may
 only enable adoption when the matching provider explicitly allows it. See
@@ -54,7 +54,7 @@ only enable adoption when the matching provider explicitly allows it. See
 
 Common causes:
 
-1. **Swarm mode**: Labels must be on the service, not deploy labels
+1. **Swarm mode**: Put service labels under `deploy.labels` in the stack file
 2. **Label format**: Check Traefik Host rule syntax
 3. **Domain patterns**: Hostname might not match your `DOMAINS` patterns
 
@@ -68,7 +68,7 @@ Enable debug logging to see what's happening:
 Common causes:
 
 1. **RBAC**: The ServiceAccount needs `get`, `list`, `watch` on the resource types you're using (Ingress, IngressRoute, HTTPRoute, Service)
-2. **Namespace filtering**: If `DNSWEAVER_KUBE_NAMESPACES` is set, only those namespaces are watched
+2. **Namespace filtering**: If `DNSWEAVER_K8S_NAMESPACES` is set, only those namespaces are watched
 3. **Resource type**: dnsweaver watches Ingress, IngressRoute (Traefik CRD), HTTPRoute (Gateway API), and Service resources — verify yours is a supported type
 4. **Hostname extraction**: The hostname must be in a recognized field (e.g., `.spec.rules[].host` for Ingress)
 
@@ -133,8 +133,8 @@ In addition to the standard provider configuration, Kubernetes-specific options 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `DNSWEAVER_PLATFORM` | Platform to watch: `docker`, `kubernetes`, `both`, or `none` | `docker` |
-| `DNSWEAVER_KUBE_NAMESPACES` | Comma-separated list of namespaces to watch | All namespaces |
-| `DNSWEAVER_KUBE_LABEL_SELECTOR` | Label selector to filter watched resources | None |
+| `DNSWEAVER_K8S_NAMESPACES` | Comma-separated list of namespaces to watch | All namespaces |
+| `DNSWEAVER_K8S_LABEL_SELECTOR` | Label selector to filter watched resources | None |
 
 See the [Kubernetes source docs](sources/kubernetes.md) for the full list.
 
@@ -159,20 +159,22 @@ Possible causes:
 
 dnsweaver will:
 1. Log the error
-2. Continue processing other providers
-3. Retry on next reconciliation cycle
+2. Continue processing other providers. If a running provider cannot list its records, cleanup waits across providers.
+3. Try the provider again on the next reconciliation cycle
+
+If a provider cannot connect or initialize at startup, dnsweaver normally retries it in the background, first after 5 seconds and then at longer intervals up to 5 minutes. Check the startup error for a configuration problem, or run `dnsweaver --validate` to check the settings offline. [Pi-hole automatic API version detection](upgrading/4.0.md#pi-hole-v5-api-mode-is-removed) can hold startup for all providers. A confirmed v5 API stops the process. An active Swarm worker in Docker `auto` mode [cannot start while a provider is unavailable](upgrading/4.0.md#when-auto-uses-the-3x-discovery-inventory).
 
 Records in unavailable providers won't be updated until connectivity is restored.
 
 ### How do I clean up orphaned records?
 
-Orphaned records (records without corresponding containers) are cleaned up automatically if:
+Orphaned records (records without corresponding containers) are cleaned up automatically when dnsweaver can show it owns them and the provider runs in [`managed` or `authoritative` mode](configuration/modes.md), if:
 
 ```yaml
 - DNSWEAVER_CLEANUP_ORPHANS=true  # Default
 ```
 
-For manual cleanup, you'll need to delete records directly from the DNS provider.
+For manual cleanup, you'll need to delete records directly from the DNS provider. See [Records Left Behind by a Restart](configuration/multi-instance.md#records-left-behind-by-a-restart) for records dnsweaver can't show it owns.
 
 ### Can I preview changes without applying them?
 
@@ -198,15 +200,28 @@ Modern browsers use ECH (Encrypted Client Hello) when HTTPS records exist in pub
 
 See [Technitium — Companion HTTPS Records](providers/technitium.md#companion-https-records) for details.
 
-### "No matching providers for hostname"
+### "no matching providers for hostname"
 
-The extracted hostname doesn't match any provider's domain patterns. Check:
+This debug line means no provider accepts the hostname. Check:
 
 1. Provider `DOMAINS` patterns include the hostname
 2. Provider `EXCLUDE_DOMAINS` doesn't exclude it
 3. Hostname is fully qualified
+4. The provider's entrypoint filter and `REQUIRE_SELECTION` setting allow this workload. [`dnsweaver explain`](configuration/multi-instance.md) names the reason.
 
-### "Failed to connect to Docker"
+### "record change held" or "failed to create record"
+
+Each reconciliation ends with a count of created, updated, deleted, failed and skipped records. The lines before it show what happened and which names were affected.
+
+| Log line | Level | Meaning |
+|----------|-------|---------|
+| `created record`, `updated record`, `deleted record` | info | The provider accepted the change. The wording differs a little between providers. |
+| `failed to create record` (also `update`, `delete`) | error | The write failed. `error` has the reason. dnsweaver logs it again each time it fails. |
+| `failed to keep ownership of record` | error | The record is correct, but its ownership could not be saved. |
+| `record change held` | warning | The line names the provider, hostname, record type and reason. A hold on the whole name shows `all` as the type. Each new hold warns once, then appears at debug level until it clears. |
+| `existing unmanaged record found, skipping` | info | The record exists and dnsweaver does not own it, so it is left alone. See [existing records](#can-dnsweaver-manage-existing-dns-records). Logged once in the same way. |
+
+### "creating docker client"
 
 Check Docker socket access:
 
@@ -221,9 +236,11 @@ docker exec dnsweaver ls -la /var/run/docker.sock
 !!! tip
     If running on Kubernetes only, set `DNSWEAVER_PLATFORM=kubernetes` to skip the Docker connection entirely. If running with no container runtime at all (e.g. a bare host or LXC using only the Proxmox or a file-discovery source), set `DNSWEAVER_PLATFORM=none`.
 
-### "Failed to create Kubernetes watcher"
+### "creating kubernetes clients"
 
-Check RBAC permissions:
+dnsweaver could not build its Kubernetes client. Read the rest of the message, then check the kubeconfig path, or in a cluster that the pod runs with its ServiceAccount and has the token mounted.
+
+If the log later says that listing or watching a resource is forbidden, check the RBAC permissions:
 
 ```bash
 # Verify the ServiceAccount has the correct ClusterRole
@@ -232,14 +249,14 @@ kubectl auth can-i list ingresses --as=system:serviceaccount:dnsweaver:dnsweaver
 
 See the [Kubernetes deployment guide](deployment/kubernetes.md) for the required RBAC configuration.
 
-### "Provider authentication failed"
+### A provider rejects its credentials
 
 Verify credentials:
 - Token/password is correct
 - Token file path is accessible
 - Token has required permissions
 
-### "TLS certificate verification failed"
+### A TLS certificate cannot be verified
 
 For servers using a private/internal CA, supply the CA bundle so the chain
 validates normally:
@@ -289,7 +306,4 @@ Check existing issues on GitHub. If not requested, open a feature request. The w
 
 ### Can dnsweaver do load balancing / round-robin?
 
-dnsweaver creates single records per hostname. For load balancing, use:
-- Your reverse proxy (Traefik, Nginx)
-- DNS provider's native round-robin (if supported)
-- Multiple A records (requires custom provider implementation)
+Use a reverse proxy for health-aware load balancing. For DNS round-robin, configure distinct A record targets for the same hostname only if the selected provider supports multiple A values. You can specify each target using [named native records](sources/native-labels.md#named-record-labels).

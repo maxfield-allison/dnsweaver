@@ -139,14 +139,14 @@ func TestAdoptionOverride_ControlsExactMatchOwnership(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, inst, mock, cache := newAdoptionOverrideFixture(t, tt.global, tt.instance, tt.allowOverrides, provider.Record{
+			r, _, mock, cache := newAdoptionOverrideFixture(t, tt.global, tt.instance, tt.allowOverrides, provider.Record{
 				Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "10.0.0.1", TTL: 300,
 			})
 			hostname := &source.Hostname{Name: "app.example.com", Source: "test"}
 			if tt.hint != nil {
 				hostname.AdoptExisting = tt.hint
 			}
-			actions := r.ensureRecordForProvider(context.Background(), hostname, inst, cache)
+			actions := r.reconcileClaim(context.Background(), hostname, cache)
 			if len(actions) != 1 || actions[0].Type != ActionSkip {
 				t.Fatalf("actions = %+v, want one skip", actions)
 			}
@@ -158,35 +158,32 @@ func TestAdoptionOverride_ControlsExactMatchOwnership(t *testing.T) {
 	}
 }
 
+// A record with another target is a different member. Adoption applies to the
+// exact member only, so the unowned record stays whatever the label says.
 func TestAdoptionOverride_ProtectsUnownedWrongTarget(t *testing.T) {
 	tests := []struct {
 		name           string
 		allowOverrides bool
-		wantUpdate     bool
 	}{
 		{name: "blocked label leaves record untouched"},
-		{name: "allowed label adopts and updates", allowOverrides: true, wantUpdate: true},
+		{name: "allowed label still leaves the other target alone", allowOverrides: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r, inst, mock, cache := newAdoptionOverrideFixture(t, false, nil, tt.allowOverrides, provider.Record{
+			r, _, mock, cache := newAdoptionOverrideFixture(t, false, nil, tt.allowOverrides, provider.Record{
 				Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "10.0.0.99", TTL: 300,
 			})
 			hostname := &source.Hostname{
 				Name:          "app.example.com",
 				AdoptExisting: adoptionBool(true),
 			}
-			actions := r.ensureRecordForProvider(context.Background(), hostname, inst, cache)
-			if len(actions) != 1 {
-				t.Fatalf("actions = %+v", actions)
+			actions := r.reconcileClaim(context.Background(), hostname, cache)
+			if len(actions) != 1 || actions[0].Type != ActionCreate || actions[0].Target != "10.0.0.1" {
+				t.Fatalf("actions = %+v, want one create of the desired member", actions)
 			}
-			if tt.wantUpdate {
-				if actions[0].Type != ActionUpdate || len(mock.GetDeleted()) != 1 || len(mock.GetCreatedOwnershipRecords()) != 1 {
-					t.Errorf("adopted update did not complete: action=%+v deleted=%d ownership=%d", actions[0], len(mock.GetDeleted()), len(mock.GetCreatedOwnershipRecords()))
-				}
-			} else if actions[0].Type != ActionSkip || len(mock.GetDeleted()) != 0 || len(mock.GetCreated()) != 0 {
-				t.Errorf("unowned record was modified: action=%+v deleted=%d created=%d", actions[0], len(mock.GetDeleted()), len(mock.GetCreated()))
+			if got := mock.GetDeleted(); len(got) != 0 {
+				t.Errorf("unowned record was deleted: %+v", got)
 			}
 		})
 	}
@@ -199,14 +196,14 @@ func TestAdoptionOverride_ControlsTypeConflictReplacement(t *testing.T) {
 			name = "allowed"
 		}
 		t.Run(name, func(t *testing.T) {
-			r, inst, mock, cache := newAdoptionOverrideFixture(t, false, nil, allow, provider.Record{
+			r, _, mock, cache := newAdoptionOverrideFixture(t, false, nil, allow, provider.Record{
 				Hostname: "app.example.com", Type: provider.RecordTypeCNAME, Target: "old.example.com", TTL: 300,
 			})
 			hostname := &source.Hostname{
 				Name:          "app.example.com",
 				AdoptExisting: adoptionBool(true),
 			}
-			actions := r.ensureRecordForProvider(context.Background(), hostname, inst, cache)
+			actions := r.reconcileClaim(context.Background(), hostname, cache)
 			if allow {
 				if len(actions) != 2 || actions[0].Type != ActionDelete || actions[1].Type != ActionCreate {
 					t.Fatalf("actions = %+v, want delete then create", actions)
@@ -266,7 +263,7 @@ func TestAdoptionOverride_AppliesToTraefikWorkloadLabels(t *testing.T) {
 func TestAdoptionOverride_CreateConflictDoesNotBypassPolicy(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		t.Run(map[bool]string{false: "blocked", true: "allowed"}[allow], func(t *testing.T) {
-			r, inst, mock, cache := newAdoptionOverrideFixture(t, false, nil, allow, provider.Record{
+			r, _, mock, cache := newAdoptionOverrideFixture(t, false, nil, allow, provider.Record{
 				Hostname: "unrelated.example.com", Type: provider.RecordTypeA, Target: "10.0.0.1",
 			})
 			mock.createFn = func(_ context.Context, record provider.Record) error {
@@ -276,13 +273,12 @@ func TestAdoptionOverride_CreateConflictDoesNotBypassPolicy(t *testing.T) {
 				return nil
 			}
 			hostname := &source.Hostname{Name: "app.example.com", AdoptExisting: adoptionBool(true)}
-			actions := r.ensureRecordForProvider(context.Background(), hostname, inst, cache)
-			if len(actions) != 1 || actions[0].Type != ActionSkip {
-				t.Fatalf("actions = %+v, want one conflict skip", actions)
+			actions := r.reconcileClaim(context.Background(), hostname, cache)
+			if len(actions) != 1 || actions[0].Type != ActionCreate || actions[0].Status != StatusFailed {
+				t.Fatalf("actions = %+v, want one failed create", actions)
 			}
-			gotOwnership := len(mock.GetCreatedOwnershipRecords()) == 1
-			if gotOwnership != allow {
-				t.Errorf("ownership created after create conflict = %v, want %v", gotOwnership, allow)
+			if got := len(mock.GetCreatedOwnershipRecords()); got != 0 {
+				t.Errorf("ownership created after bare conflict = %d, want 0", got)
 			}
 		})
 	}

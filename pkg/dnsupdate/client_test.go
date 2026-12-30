@@ -300,6 +300,10 @@ func TestCheckResponse(t *testing.T) {
 		{"not found", dns.RcodeNXRrset, ErrRecordNotFound},
 		{"not zone", dns.RcodeNotZone, ErrZoneMismatch},
 		{"refused", dns.RcodeRefused, ErrUpdateFailed},
+		{"refused is told apart from other failures", dns.RcodeRefused, ErrUpdateRefused},
+		{"not implemented", dns.RcodeNotImplemented, ErrUpdateNotImplemented},
+		{"not implemented is an update failure", dns.RcodeNotImplemented, ErrUpdateFailed},
+		{"unsigned not auth", dns.RcodeNotAuth, ErrUpdateNotAuthoritative},
 	}
 
 	for _, tt := range tests {

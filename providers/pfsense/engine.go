@@ -7,7 +7,7 @@ package pfsense
 type resolver struct {
 	// name is the engine identifier ("unbound" or "dnsmasq").
 	name Engine
-	// single is the singular host-override endpoint (POST/PATCH/DELETE by id).
+	// single is the singular host-override endpoint (POST).
 	single string
 	// plural is the plural host-override endpoint (GET all rows).
 	plural string

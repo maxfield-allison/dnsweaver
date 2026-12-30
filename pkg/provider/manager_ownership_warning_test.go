@@ -42,8 +42,11 @@ func noTXTProviderConfig(name string) ProviderInstanceConfig {
 
 func assertRestartWarning(t *testing.T, logs string) {
 	t.Helper()
-	if !strings.Contains(logs, "records left behind across a restart are not cleaned up") {
+	if !strings.Contains(logs, "managed cleanup requires records the provider can identify as owned by this instance") {
 		t.Errorf("logs = %q, want the restart warning", logs)
+	}
+	if strings.Contains(logs, "records left behind across a restart are not cleaned up") {
+		t.Errorf("logs = %q, must allow for durable row and file ownership", logs)
 	}
 	if !strings.Contains(logs, "#records-left-behind-by-a-restart") {
 		t.Errorf("logs = %q, want a link to the Records Left Behind by a Restart section", logs)

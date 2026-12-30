@@ -221,7 +221,7 @@ func TestClient_CreateRecord_Success(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient("test-token", WithAPIEndpoint(server.URL))
-	err := client.CreateRecord(context.Background(), "zone-123", "A", "test.example.com", "10.0.0.1", 300, false)
+	_, err := client.CreateRecord(context.Background(), "zone-123", "A", "test.example.com", "10.0.0.1", 300, false)
 
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
@@ -237,7 +237,7 @@ func TestClient_CreateRecord_APIError(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient("test-token", WithAPIEndpoint(server.URL))
-	err := client.CreateRecord(context.Background(), "zone-123", "A", "invalid", "not-an-ip", 300, false)
+	_, err := client.CreateRecord(context.Background(), "zone-123", "A", "invalid", "not-an-ip", 300, false)
 
 	if err == nil {
 		t.Error("expected error, got nil")

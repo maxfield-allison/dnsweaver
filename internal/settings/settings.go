@@ -2,12 +2,16 @@ package settings
 
 import (
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/envbool"
 )
+
+// ErrInvalidBoolean is wrapped by Read and ReadStrict when a value is not a
+// boolean the setting accepts. Callers use it instead of importing pkg/envbool,
+// which TestNoBooleanParsingOutsideTheCatalog keeps inside this package.
+var ErrInvalidBoolean = envbool.ErrInvalid
 
 // Kind is the type of value a setting holds. Only booleans are cataloged
 // today; the other settings are still read where they are defined.
@@ -74,7 +78,7 @@ type Spec struct {
 	Scope Scope
 	Kind  Kind
 
-	// AppliesTo names the provider type that reads an instance setting. It is
+	// AppliesTo names the provider types that read an instance setting, separated by commas. It is
 	// empty when every type reads it or the setting is not per-provider.
 	AppliesTo string
 
@@ -88,9 +92,11 @@ type Spec struct {
 	// Description is one line for the settings reference.
 	Description string
 
-	// Legacy is how dnsweaver 3.x reads the value. It is the reading in force
-	// until 4.0 (see the package comment).
+	// Legacy is how dnsweaver 3.x reads the value.
 	Legacy Reading
+
+	// NewInFourZero indicates that stock 3.x ignored this setting.
+	NewInFourZero bool
 }
 
 // guide locations. The path is relative to the repository root.
@@ -123,10 +129,10 @@ func (s *Spec) Pattern() string {
 	}
 }
 
-// Read resolves the raw value of the variable called variable the way this
-// release does. An empty value returns current, which is the default or a value
-// already loaded from the configuration file. An error is returned only for
-// settings whose 3.x reading already rejects unrecognized values.
+// Read resolves the named variable using the 3.x behavior. An empty value
+// returns current, which is the default or a value already loaded from the
+// configuration file. Only settings that rejected unrecognized values in 3.x
+// return an error.
 func (s *Spec) Read(variable, raw string, current bool) (bool, error) {
 	if raw == "" {
 		return current, nil
@@ -138,16 +144,21 @@ func (s *Spec) Read(variable, raw string, current bool) (bool, error) {
 	case FallbackFalse:
 		return false, nil
 	case FallbackError:
-		return current, fmt.Errorf("%w for %s: %s", envbool.ErrInvalid, variable, strictHint)
+		return current, fmt.Errorf("%w for %s: %s", ErrInvalidBoolean, variable, strictHint)
 	default:
 		return current, nil
 	}
 }
 
-// ReadStrict resolves the raw value the way dnsweaver 4.0 will: one spelling
-// table for every setting, and an error for anything else.
+// ReadStrict resolves a variable using the 4.0 spelling rules. An empty value
+// keeps current. Errors name the variable and omit its value, since environment
+// values may be copied from the wrong setting and contain secrets.
 func (s *Spec) ReadStrict(variable, raw string, current bool) (bool, error) {
-	return envbool.Setting(variable, raw, current)
+	value, err := envbool.Setting(variable, raw, current)
+	if err != nil {
+		return value, fmt.Errorf("%s: %w: %s", variable, ErrInvalidBoolean, strictHint)
+	}
+	return value, nil
 }
 
 func (r Reading) apply(raw string) (value, matched bool) {
@@ -208,11 +219,19 @@ func capitalize(s string) string {
 // AppliesToType reports whether a provider of the given type reads this
 // setting. Settings with no AppliesTo apply to every type.
 func (s *Spec) AppliesToType(providerType string) bool {
-	return s.AppliesTo == "" || strings.EqualFold(s.AppliesTo, providerType)
+	if s.AppliesTo == "" {
+		return true
+	}
+	for kind := range strings.SplitSeq(s.AppliesTo, ",") {
+		if strings.EqualFold(strings.TrimSpace(kind), providerType) {
+			return true
+		}
+	}
+	return false
 }
 
-// Finding reports one value that dnsweaver 4.0 will read differently, or
-// refuse. It carries everything the startup warning and "config check" print.
+// Finding reports one value that dnsweaver 4.0 reads differently or refuses.
+// It includes the original value for the migration checker.
 type Finding struct {
 	Spec *Spec
 
@@ -243,7 +262,14 @@ type Finding struct {
 // check run wants to say, but a startup warning never sees it. current is the value kept when 3.x ignores raw: the default, or the value
 // loaded from the configuration file.
 func (s *Spec) Audit(variable, raw string, current bool) *Finding {
+	const refusal = "will refuse to start"
 	if raw == "" {
+		return nil
+	}
+	if s == UseTLS || s.NewInFourZero {
+		if _, err := s.ReadStrict(variable, raw, false); err != nil {
+			return &Finding{Spec: s, Variable: variable, Value: raw, Today: "ignored by stock 3.x", Next: refusal, Unrecognized: true}
+		}
 		return nil
 	}
 	today, err := s.Read(variable, raw, current)
@@ -253,7 +279,7 @@ func (s *Spec) Audit(variable, raw string, current bool) *Finding {
 			Variable:     variable,
 			Value:        raw,
 			Today:        "already refuses to start on it",
-			Next:         "will refuse to start",
+			Next:         refusal,
 			Unrecognized: true,
 		}
 	}
@@ -272,7 +298,7 @@ func (s *Spec) Audit(variable, raw string, current bool) *Finding {
 	}
 	finding.Today = s.describeToday(raw, today, current)
 	if unrecognized {
-		finding.Next = "will refuse to start"
+		finding.Next = refusal
 	} else {
 		finding.Next = fmt.Sprintf("will read it as %t", next)
 	}
@@ -329,20 +355,4 @@ func (f *Finding) Message() string {
 	}
 	return fmt.Sprintf("%s=%q: dnsweaver 3.x %s; dnsweaver 4.0 %s. %s See %s.",
 		f.Variable, f.DisplayValue(), f.Today, f.Next, advice, GuidePath)
-}
-
-// LogFindings writes one warning per finding, with the facts as attributes so
-// JSON logs stay searchable.
-func LogFindings(logger *slog.Logger, findings []Finding) {
-	for _, f := range findings {
-		logger.Warn("setting will be read differently in dnsweaver 4.0",
-			slog.String("variable", f.Variable),
-			slog.String("value", f.DisplayValue()),
-			slog.String("today", "dnsweaver 3.x "+f.Today),
-			slog.String("in_4_0", "dnsweaver 4.0 "+f.Next),
-			slog.String("replacement", f.Replacement),
-			slog.String("guide", GuidePath),
-			slog.String("guide_url", GuideURL),
-		)
-	}
 }

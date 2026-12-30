@@ -147,7 +147,7 @@ func NewWorkloadListerAdapter(c *Client, cfg AdapterConfig, logger *slog.Logger)
 // is returned with AddressesUnavailable set, so the reconciler holds that
 // guest's names and continues cleanup for everything else.
 func (a *WorkloadListerAdapter) ListWorkloads(ctx context.Context) ([]workload.Workload, error) {
-	resources, err := a.client.ListClusterResources(ctx)
+	resources, err := a.client.listClusterResources(ctx, a.cfg.NodeFilter)
 	if err != nil {
 		return nil, fmt.Errorf("listing proxmox cluster resources: %w", err)
 	}
@@ -214,7 +214,8 @@ func (a *WorkloadListerAdapter) Platform() workload.Platform {
 	return workload.PlatformProxmox
 }
 
-// matchesFilters returns true if the given resource passes all configured filters.
+// matchesFilters applies the tag, state and template filters after the node and
+// runtime status checks.
 func (a *WorkloadListerAdapter) matchesFilters(r ClusterResource) bool {
 	// A template is a disk image to clone, not a guest. It is always stopped, so
 	// a state filter that admits stopped guests would otherwise publish it.
@@ -222,9 +223,6 @@ func (a *WorkloadListerAdapter) matchesFilters(r ClusterResource) bool {
 		return false
 	}
 	if !a.matchesState(r) {
-		return false
-	}
-	if a.cfg.NodeFilter != "" && r.Node != a.cfg.NodeFilter {
 		return false
 	}
 	if a.cfg.TagFilter != "" && !hasTagWithPrefix(r.Tags, a.cfg.TagFilter) {
@@ -271,8 +269,7 @@ func toWorkload(r ClusterResource, ips ResolvedIPs, ipVersion IPVersion) workloa
 	// "proxmox.tag/<tagvalue>" = "true" labels.
 	labels := parseTags(r.Tags)
 
-	// Expose the PVE resource pool as a label so provider label selectors can
-	// route by pool — the closest thing PVE has to a tenant boundary.
+	// Include the PVE resource pool in workload labels and metadata.
 	if r.Pool != "" {
 		labels["proxmox.pool/"+r.Pool] = tagLabelValue
 	}

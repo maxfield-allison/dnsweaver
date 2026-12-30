@@ -151,8 +151,7 @@ func MapMemberOwnershipTXTTarget(value string, f func(string) string) string {
 		return value
 	}
 	encoded := encodeOwnershipField(mapped)
-	// Docker scope is safety evidence. Round-trip malformed or duplicate scope
-	// fields unchanged so an older reconciler can distinguish them from "none".
+	// Preserve raw scope fields so malformed or duplicate evidence stays held.
 	parts := strings.Split(value, ",")
 	targetIndex := -1
 	scoped := false

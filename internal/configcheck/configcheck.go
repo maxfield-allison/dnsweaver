@@ -103,8 +103,8 @@ type Skipped struct {
 // A value that reads another variable ("${NAME}") or whose final spelling is
 // uncertain is not judged. Rewriting a variable that another assignment
 // reads would also change that assignment, so the finding is held for review
-// and the reader is listed with a Reason. A setting that applies to one
-// provider type is also held for review if TYPE is itself a substitution.
+// and the reader is listed with a Reason. A provider-specific setting is also
+// held for review if its TYPE value is unresolved.
 func Check(blocks []Block) ([]Result, []Skipped) {
 	var results []Result
 	var skipped []Skipped
@@ -144,11 +144,9 @@ func Check(blocks []Block) ([]Result, []Skipped) {
 			review := ""
 			switch typeKind(spec, prefix, byName, block.Resolved) {
 			case typeOther:
-				if !f.Unrecognized {
-					continue
-				}
+				continue
 			case typeUnknown:
-				review = fmt.Sprintf("%sTYPE is set through a substitution, so the provider type is not known; "+
+				review = fmt.Sprintf("%sTYPE is unresolved, so the provider type is not known; "+
 					"%s matters only if it resolves to %s", prefix, v.Name, spec.AppliesTo)
 			case typeUnnamed, typeMatches:
 				// Judged on its own, as the setting reads in 3.x.
@@ -309,7 +307,7 @@ const (
 	typeUnnamed typeState = iota // the block names no type, or the setting applies to every type
 	typeMatches                  // the type is known and reads this setting
 	typeOther                    // the type is known and does not read this setting
-	typeUnknown                  // the type is a substitution that is not resolved yet
+	typeUnknown                  // the type is present but its value is unresolved
 )
 
 // typeKind reports what the block says about the provider type that reads this
@@ -321,10 +319,12 @@ func typeKind(spec *settings.Spec, prefix string, vars map[string]Var, resolved 
 	}
 	providerType, ok := vars[prefix+"TYPE"]
 	switch {
-	case !ok || providerType.Value == "":
+	case !ok:
 		return typeUnnamed
-	case providerType.usesSubstitution(resolved):
+	case providerType.unresolvedValue != "" || providerType.usesSubstitution(resolved):
 		return typeUnknown
+	case providerType.Value == "":
+		return typeUnnamed
 	case spec.AppliesToType(providerType.Value):
 		return typeMatches
 	default:

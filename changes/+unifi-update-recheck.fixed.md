@@ -1,0 +1,1 @@
+The UniFi provider now reads a DNS policy again before updating it. If the name, type or value changed after dnsweaver listed it, dnsweaver reports a conflict and leaves the policy alone. A TTL-only edit does not trigger this check.

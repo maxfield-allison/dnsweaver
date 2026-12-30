@@ -12,7 +12,6 @@ import (
 	"github.com/maxfield-allison/dnsweaver/internal/config"
 	"github.com/maxfield-allison/dnsweaver/internal/docker"
 	k8s "github.com/maxfield-allison/dnsweaver/internal/kubernetes"
-	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 	"github.com/maxfield-allison/dnsweaver/pkg/source"
 	"github.com/maxfield-allison/dnsweaver/providers/adguard"
@@ -24,6 +23,7 @@ import (
 	"github.com/maxfield-allison/dnsweaver/providers/pihole"
 	"github.com/maxfield-allison/dnsweaver/providers/powerdns"
 	"github.com/maxfield-allison/dnsweaver/providers/rfc2136"
+	"github.com/maxfield-allison/dnsweaver/providers/route53"
 	"github.com/maxfield-allison/dnsweaver/providers/technitium"
 	"github.com/maxfield-allison/dnsweaver/providers/unifi"
 	"github.com/maxfield-allison/dnsweaver/providers/webhook"
@@ -36,25 +36,6 @@ import (
 	proxmoxsource "github.com/maxfield-allison/dnsweaver/sources/proxmox"
 	"github.com/maxfield-allison/dnsweaver/sources/traefik"
 )
-
-// validateOnlyFromEnv reads DNSWEAVER_VALIDATE_ONLY. dnsweaver 3.x reads only
-// "1", "true" and "yes" as true; the finding, when there is one, says what 4.0
-// will read instead.
-func validateOnlyFromEnv() (bool, []settings.Finding) {
-	spec := settings.ValidateOnly
-	raw := os.Getenv(spec.Name)
-	// ValidateOnly never rejects a value, so Read has no error to report.
-	value, _ := spec.Read(spec.Name, raw, false)
-	if f := spec.Audit(spec.Name, raw, false); f != nil {
-		return value, []settings.Finding{*f}
-	}
-	return value, nil
-}
-
-// boolPtr returns a pointer to a bool value.
-func boolPtr(b bool) *bool {
-	return &b
-}
 
 // setupLogger configures structured logging based on application config.
 func setupLogger(cfg *config.Config) *slog.Logger {
@@ -318,6 +299,9 @@ func registerProviderFactories(registry *provider.Registry) {
 	// Register Cloudflare provider factory (public DNS)
 	registry.RegisterFactory("cloudflare", cloudflare.Factory())
 
+	// Register Route 53 for managed DNS with legacy TXT ownership.
+	registry.RegisterFactory("route53", route53.Factory())
+
 	// Register Webhook provider factory (custom integrations)
 	registry.RegisterFactory("webhook", webhook.Factory())
 
@@ -353,14 +337,93 @@ func registerProviderFactories(registry *provider.Registry) {
 // Unlike createProviderInstances, this method does not fail fatally if a provider
 // is temporarily unavailable - it queues it for retry instead.
 func initializeProviders(manager *provider.Manager, cfg *config.Config) error {
+	manager.Registry().SetDryRun(cfg.DryRun())
+	return manager.InitializeProviders(providerConfigs(cfg))
+}
+
+func providerConfigs(cfg *config.Config) []provider.ProviderInstanceConfig {
+	configs := make([]provider.ProviderInstanceConfig, 0, len(cfg.ProviderInstances))
 	for _, inst := range cfg.ProviderInstances {
-		providerCfg := inst.ToProviderConfig()
-		if err := manager.InitializeProvider(providerCfg); err != nil {
-			// Only returns error for invalid configuration (not connection failures)
-			return fmt.Errorf("invalid provider config %s: %w", inst.Name, err)
+		configs = append(configs, inst.ToProviderConfig())
+	}
+	return configs
+}
+
+// newProviderRegistry returns an empty registry with every provider type and
+// the ownership settings (#84) that decide whether a provider can be built.
+func newProviderRegistry(cfg *config.Config, logger *slog.Logger) *provider.Registry {
+	registry := provider.NewRegistry(logger)
+	if cfg.OwnershipTracking() {
+		registry.SetOwnershipStorage(cfg.Global.OwnershipStorage)
+	}
+	registerProviderFactories(registry)
+	registry.SetInstanceID(cfg.InstanceID())
+	return registry
+}
+
+// checkProviders reports providers that could never start with this
+// configuration. Startup only logs them and keeps retrying, so an offline
+// check has to fail instead. It does not contact any provider.
+func checkProviders(cfg *config.Config) error {
+	registry := newProviderRegistry(cfg, slog.New(slog.DiscardHandler))
+	registry.SetDryRun(true)
+	return registry.CheckConfigs(providerConfigs(cfg))
+}
+
+// useLegacyDockerAuto decides once, after initial provider readiness and before background retries.
+func useLegacyDockerAuto(names []string, registry *provider.Registry, logger *slog.Logger) bool {
+	pending, unqualified := dockerAutoBlockers(names, registry)
+	if len(pending) == 0 && len(unqualified) == 0 {
+		return false
+	}
+	logger.Warn("using 3.x Docker auto discovery until restart; configured providers lack insertion proof",
+		slog.Any("providers", unqualified), slog.Any("pending_providers", pending))
+	return true
+}
+
+// dockerAutoBlockers lists the configured providers that keep Docker auto
+// mode on 3.x discovery: those not ready at startup, and those that cannot
+// confirm insertion of their default record type.
+func dockerAutoBlockers(names []string, registry *provider.Registry) (pending, unqualified []string) {
+	for _, name := range names {
+		instance, ready := registry.Get(name)
+		switch {
+		case !ready:
+			pending = append(pending, name)
+		case !canConfirmDefaultInsertion(instance):
+			unqualified = append(unqualified, name)
 		}
 	}
-	return nil
+	return pending, unqualified
+}
+
+// legacyDockerAutoStartError explains a Swarm worker refusing 3.x Docker
+// discovery. Which mode a worker gets depends on the providers at startup, so
+// the error names them: a provider that was only pending can make the same
+// configuration start on a later attempt.
+func legacyDockerAutoStartError(err error, names []string, registry *provider.Registry) error {
+	pending, unqualified := dockerAutoBlockers(names, registry)
+	return fmt.Errorf("%w: 3.x-compatible Docker discovery runs only on a Swarm manager, and it was selected because "+
+		"these providers were not ready at startup (%s) or cannot confirm insertion (%s); "+
+		"restart once pending providers are reachable, or run on a manager",
+		err, strings.Join(pending, ", "), strings.Join(unqualified, ", "))
+}
+
+func canConfirmDefaultInsertion(instance *provider.ProviderInstance) bool {
+	if instance.RequiresAtomicMemberOwnership() {
+		return instance.CanConfirmOwnedInsertionFor(instance.RecordType)
+	}
+	backend := instance.Provider
+	if compact, ok := backend.(*provider.CompactOwnershipProvider); ok {
+		backend = compact.Unwrap()
+	}
+	if capable, ok := backend.(interface {
+		provider.InsertionCapability
+		CanConfirmConfiguredInsertionFor(provider.RecordType) bool
+	}); ok {
+		return capable.CanConfirmConfiguredInsertionFor(instance.RecordType)
+	}
+	return instance.CanConfirmInsertionFor(provider.Record{Type: instance.RecordType})
 }
 
 // buildK8sConfig converts application config into Kubernetes watcher config.

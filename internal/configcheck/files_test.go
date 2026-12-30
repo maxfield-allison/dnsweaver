@@ -58,6 +58,9 @@ func TestReplaceFile_NeverOverwritesAnEarlierBackup(t *testing.T) {
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ReplaceFile(path, []byte("v1"), []byte("v2")); err != nil {
 		t.Fatal(err)
 	}

@@ -8,17 +8,21 @@ import (
 	"github.com/maxfield-allison/dnsweaver/pkg/workload"
 )
 
-// workloadInstances accepts the same selector on Docker labels and Kubernetes
+func workloadInstances(w workload.Workload) ([]string, error) {
+	return ParseInstances(w.Labels, w.Annotations)
+}
+
+// ParseInstances accepts the same selector on Docker labels and Kubernetes
 // annotations. If both exist they must describe the same set; neither silently
 // overrides a contradictory selection on the other surface.
-func workloadInstances(w workload.Workload) ([]string, error) {
+func ParseInstances(labels, annotations map[string]string) ([]string, error) {
 	var selected []string
 	for _, entry := range []struct {
 		key    string
 		values map[string]string
 	}{
-		{"dnsweaver.instances", w.Labels},
-		{"dnsweaver.dev/instances", w.Annotations},
+		{"dnsweaver.instances", labels},
+		{"dnsweaver.dev/instances", annotations},
 	} {
 		value, present := entry.values[entry.key]
 		if !present {

@@ -1,0 +1,1 @@
+RFC 2136: two dnsweaver instances that share a zone no longer drop each other's entries from the shared hostname catalog when they add or remove hostnames at the same time. Every instance on the zone needs this version; an older one can still overwrite the catalog.

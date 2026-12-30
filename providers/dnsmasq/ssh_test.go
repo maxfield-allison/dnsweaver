@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/sshutil"
 )
@@ -20,6 +23,26 @@ type recordingRunner struct {
 func (r *recordingRunner) Run(_ context.Context, command string) error {
 	r.commands = append(r.commands, command)
 	return r.err
+}
+
+type activationSSHRunner struct {
+	recordingRunner
+}
+
+func (*activationSSHRunner) HoldLock(context.Context, string, time.Duration) (func() error, error) {
+	return nil, errors.New("unexpected lock request")
+}
+
+func TestSSHActivationDoesNotReplayAfterConnectionLoss(t *testing.T) {
+	disconnect := fmt.Errorf("creating SSH session: %w", &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE})
+	runner := &activationSSHRunner{recordingRunner: recordingRunner{err: disconnect}}
+	transport := &sshTransport{sftp: &sshutil.SFTPFileSystem{}, runner: runner}
+	if err := transport.Run(t.Context(), "activate-dnsmasq"); !errors.Is(err, syscall.EPIPE) {
+		t.Fatalf("activation error = %v, want wrapped broken pipe", err)
+	}
+	if len(runner.commands) != 1 || runner.commands[0] != "activate-dnsmasq" || transport.sftp != nil {
+		t.Fatalf("commands = %v, stale SFTP connection retained = %t", runner.commands, transport.sftp != nil)
+	}
 }
 
 func TestClient_Reload_UsesInjectedRunner(t *testing.T) {
@@ -134,5 +157,102 @@ func TestProvider_Close_NoTransport(t *testing.T) {
 		if err := p.Close(); err != nil {
 			t.Fatalf("Close() call %d error = %v", i, err)
 		}
+	}
+}
+
+func TestLostLockNeverReplaysFileOperation(t *testing.T) {
+	for _, operation := range []string{"read", "rename"} {
+		t.Run(operation, func(t *testing.T) {
+			transport := &sshTransport{sftp: &sshutil.SFTPFileSystem{}}
+			unlocked := 0
+			release := transport.trackLock(func() error {
+				unlocked++
+				return io.ErrUnexpectedEOF
+			})
+			contents := "first writer"
+			calls := 0
+			err := transport.do(t.Context(), func() error {
+				calls++
+				if calls > 1 {
+					contents = "stale snapshot"
+					return nil
+				}
+				if operation == "rename" {
+					contents = "replacement before lost acknowledgment"
+				}
+				contents += " + intervening edit"
+				return io.ErrUnexpectedEOF
+			})
+			if !errors.Is(err, io.ErrUnexpectedEOF) || calls != 1 || transport.sftp != nil {
+				t.Fatalf("lost %s: calls=%d err=%v SFTP retained=%t", operation, calls, err, transport.sftp != nil)
+			}
+			// The lock still belongs to this transaction. No operation may
+			// open a fresh session and write the bytes read before failure.
+			err = transport.do(t.Context(), func() error {
+				contents = "stale snapshot"
+				return nil
+			})
+			if !errors.Is(err, sshutil.ErrNotConnected) || contents == "stale snapshot" {
+				t.Fatalf("operation after lost lock: err=%v contents=%q", err, contents)
+			}
+			if !errors.Is(release(), io.ErrUnexpectedEOF) || transport.locked || unlocked != 1 {
+				t.Fatal("failed release left the next transaction locked")
+			}
+			transport.sftp = &sshutil.SFTPFileSystem{}
+			next := transport.trackLock(func() error { return nil })
+			_ = release()
+			if !transport.locked || unlocked != 1 {
+				t.Fatal("old release affected the next transaction")
+			}
+			if err := transport.do(t.Context(), func() error {
+				if !strings.HasSuffix(contents, " + intervening edit") {
+					return errors.New("intervening edit lost")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := next(); err != nil || transport.locked {
+				t.Fatalf("next transaction release: %v", err)
+			}
+		})
+	}
+}
+
+func TestLogicalErrorDoesNotDropManagedLock(t *testing.T) {
+	transport := &sshTransport{sftp: &sshutil.SFTPFileSystem{}}
+	release := transport.trackLock(func() error { return nil })
+	rejected := errors.New("file belongs to another instance")
+	err := transport.do(t.Context(), func() error { return rejected })
+	if !errors.Is(err, rejected) || transport.sftp == nil || !transport.locked {
+		t.Fatalf("logical error unexpectedly discarded the lock: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloseDuringManagedUpdatePreventsUnlockedReplay(t *testing.T) {
+	transport := &sshTransport{sftp: &sshutil.SFTPFileSystem{}}
+	release := transport.trackLock(func() error { return nil })
+	if err := transport.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := transport.do(t.Context(), func() error {
+		t.Fatal("stale write attempted on a new session")
+		return nil
+	}); !errors.Is(err, sshutil.ErrNotConnected) {
+		t.Fatalf("got %v, want connection loss", err)
+	}
+	if err := release(); err != nil || transport.locked {
+		t.Fatalf("release after close: %v", err)
+	}
+}
+
+func TestReleaseErrorInvalidatesSessionEvenWithHealthySFTP(t *testing.T) {
+	transport := &sshTransport{sftp: &sshutil.SFTPFileSystem{}}
+	release := transport.trackLock(func() error { return io.EOF })
+	if !errors.Is(release(), io.EOF) || transport.locked || transport.sftp != nil {
+		t.Fatal("release failed without discarding the stale session")
 	}
 }

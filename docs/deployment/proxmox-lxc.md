@@ -74,6 +74,8 @@ DNSWEAVER_UNIFI_RECORD_TYPE=A
 DNSWEAVER_UNIFI_TARGET=192.0.2.1
 DNSWEAVER_UNIFI_DOMAINS=*.lab.example.test
 DNSWEAVER_UNIFI_MODE=additive
+# Keeps the IDs of the records dnsweaver creates. 4.0 adds no UniFi records without it.
+DNSWEAVER_UNIFI_STATE_DIR=/var/lib/dnsweaver
 ```
 
 UniFi requires a configured target even when the Proxmox source supplies the guest IP. `192.0.2.1` is only for the dry-run example. Choose a valid value for your instance before allowing writes, and verify the test guest resolves to its own address.
@@ -92,6 +94,7 @@ After=network-online.target
 User=dnsweaver
 Group=dnsweaver
 EnvironmentFile=/etc/dnsweaver/dnsweaver.env
+StateDirectory=dnsweaver
 ExecStartPre=/usr/local/bin/dnsweaver --validate
 ExecStart=/usr/local/bin/dnsweaver
 Restart=on-failure
@@ -115,7 +118,13 @@ The unit sets only `NoNewPrivileges`. Namespace-based hardening such as `Protect
 
 The unit validates the configuration as the service user before starting. Validation checks local configuration. Use the first dry-run logs to verify discovery, provider connectivity and the planned records. Once that matches the test guest, set `DNSWEAVER_DRY_RUN=false`, restart the service and query your DNS server to confirm the record. Enable the service at boot with `systemctl enable dnsweaver` after that check passes.
 
-For an upgrade, verify and extract the new archive, then replace the executable while keeping a copy of the working version. The rename keeps the running executable intact until the service restarts. The configuration stays in `/etc/dnsweaver`.
+## Upgrade or roll back
+
+Before upgrading from 3.x to 4.0, read the [4.0 upgrade guide](../upgrading/4.0.md) and complete the steps for your providers. Verify and extract the new archive. Run `systemctl stop dnsweaver` and confirm the service has stopped before changing any files. Save the current unit and environment file. Keep the existing dnsweaver instance ID, including an unset ID, and retain any existing state files.
+
+For the UniFi instance shown above, set `DNSWEAVER_UNIFI_STATE_DIR=/var/lib/dnsweaver` in `/etc/dnsweaver/dnsweaver.env` and add `StateDirectory=dnsweaver` to the unit's `[Service]` section. systemd creates the directory for the service account. If you already use a persistent state directory writable by that account, keep that path and its ledger. Without a state directory, 4.0 holds new UniFi workload records.
+
+Set `DNSWEAVER_DRY_RUN=true` for the first start. Replace the executable while keeping a copy of the working version.
 
 ```bash
 cp -p /usr/local/bin/dnsweaver /usr/local/bin/dnsweaver.previous
@@ -123,4 +132,6 @@ install -m 0755 dnsweaver /usr/local/bin/dnsweaver.new
 mv -T /usr/local/bin/dnsweaver.new /usr/local/bin/dnsweaver
 ```
 
-If the service was running, restart it and check the journal and health endpoint. If the new version fails, move `dnsweaver.previous` back over `/usr/local/bin/dnsweaver` and restart the service.
+Run `systemctl daemon-reload` if you changed the unit, then start dnsweaver in dry-run mode. Check the journal, the health endpoint and the planned records. Verify separately that the service account can access and write to the configured state directory. Enable writes only after these checks pass.
+
+Before rolling back from 4.0 to 3.x, follow the rollback checks in the [4.0 upgrade guide](../upgrading/4.0.md). Run `systemctl stop dnsweaver` and confirm the service has stopped before restoring any files. Restore the previous binary, unit and environment while keeping the state directory and its files. Set `DNSWEAVER_DRY_RUN=true` in the restored environment. Run `systemctl daemon-reload` if the unit changed, then start the older version. Verify discovery and ownership before allowing writes.

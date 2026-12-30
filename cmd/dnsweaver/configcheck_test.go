@@ -326,6 +326,57 @@ func TestConfigCheck_GlobalTypoIsReportedButNeverRewritten(t *testing.T) {
 	}
 }
 
+func TestConfigCheck_DNSUpdateAutoProvisionApplicability(t *testing.T) {
+	const key = "DNSWEAVER_DNS_DNSUPDATE_AUTOPROVISION"
+	const raw = "ignored-value"
+	for _, tt := range []struct {
+		kind string
+		code int
+	}{
+		{kind: "cloudflare", code: exitClean},
+		{kind: "powerdns", code: exitFindings},
+		{kind: "technitium", code: exitFindings},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			env := []string{"DNSWEAVER_DNS_TYPE=" + tt.kind, key + "=" + raw}
+			code, stdout, _ := runCheck(t, env)
+			assertAutoProvisionFinding(t, code, tt.code, stdout, key, raw)
+
+			const sibling = "DNSWEAVER_DNS_USE_TCP"
+			src := strings.Join(env, "\n") + "\n" + sibling + "=" + raw + "\n"
+			path := writeTemp(t, ".env", src)
+			code, stdout, _ = runCheck(t, nil, "--no-env", "--env-file", path, "--write")
+			assertAutoProvisionFinding(t, code, tt.code, stdout, key, raw)
+			if strings.Contains(stdout, sibling) {
+				t.Error("reported an invalid legacy setting unused by this provider")
+			}
+			if got := readTemp(t, path); got != src {
+				t.Error("--write changed the dotenv file")
+			}
+			if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+				t.Errorf("expected no dotenv backup, stat returned %v", err)
+			}
+		})
+	}
+}
+
+func assertAutoProvisionFinding(t *testing.T, code, wantCode int, stdout, key, raw string) {
+	t.Helper()
+	if code != wantCode {
+		t.Errorf("config check exited %d, want %d", code, wantCode)
+	}
+	if strings.Contains(stdout, raw) || strings.Contains(stdout, "To keep today's behavior") {
+		t.Error("config check disclosed or proposed a rewrite for the value")
+	}
+	if wantCode == exitFindings {
+		if !strings.Contains(stdout, key+"=[invalid]") || !strings.Contains(stdout, "Choose true or false") {
+			t.Error("config check omitted the invalid setting or its manual review guidance")
+		}
+	} else if strings.Contains(stdout, key) {
+		t.Error("config check reported an invalid setting unused by this provider")
+	}
+}
+
 func TestConfigCheck_AFileNamedTwiceIsRewrittenOnce(t *testing.T) {
 	path := writeTemp(t, ".env", dirtyEnv)
 	// The same file spelled two ways.

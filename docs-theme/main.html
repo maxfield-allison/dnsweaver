@@ -1,4 +1,7 @@
 {% extends "base.html" %}
+{% block announce %}
+  Review the <a href="{{ 'upgrading/4.0/' | url }}">4.0 upgrade guide</a> before trying a release candidate. Run the 3.7.1 configuration check and keep a pinned 3.x image for rollback.
+{% endblock %}
 {% block extrahead %}
   {{ super() }}
   <meta name="referrer" content="strict-origin-when-cross-origin">

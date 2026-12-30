@@ -1,0 +1,1 @@
+`dnsweaver_records_unowned` counts, for each provider, the records your workloads want that already exist but that dnsweaver can't show it owns. It needs ownership tracking, in managed or additive mode.

@@ -324,3 +324,26 @@ func TestFactory(t *testing.T) {
 
 // Verify compile-time interface satisfaction
 var _ provider.Provider = (*Provider)(nil)
+
+func TestCreateWithOutcomeOnlyConfirmsInsertion(t *testing.T) {
+	fs := newMockFileSystem()
+	fs.dirs["/etc/dnsmasq.d"] = true
+	client := NewClient("/etc/dnsmasq.d", "dnsweaver.conf", "echo reload", "", WithFileSystem(fs))
+	cfg := &Config{ConfigDir: "/etc/dnsmasq.d", ConfigFile: "dnsweaver.conf", ReloadCommand: "echo reload", TTL: 300}
+	p, err := New("test", cfg, WithClient(client), WithReloadOnWrite(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "10.0.0.10", TTL: 300}
+	// A different address starting with the same digits is not an existing member.
+	fs.files["/etc/dnsmasq.d/dnsweaver.conf"] = []byte("address=/app.example.com/10.0.0.100\n")
+	for _, want := range []bool{true, false} {
+		inserted, err := p.CreateWithOutcome(context.Background(), record)
+		if err != nil || inserted != want {
+			t.Fatalf("inserted=%v, want %v, err=%v", inserted, want, err)
+		}
+	}
+	if got := string(fs.files["/etc/dnsmasq.d/dnsweaver.conf"]); got != "address=/app.example.com/10.0.0.100\naddress=/app.example.com/10.0.0.10\n" {
+		t.Fatalf("unexpected file %q", got)
+	}
+}

@@ -117,6 +117,11 @@ var (
 		Description: "Track record ownership with TXT records.",
 		Legacy:      readingKeepDefault(),
 	})
+	ClaimUntaggedRecords = define(Spec{
+		Name: "DNSWEAVER_CLAIM_UNTAGGED_RECORDS", Scope: ScopeGlobal, Default: false,
+		Description:   "Transfer matching untagged TXT markers to the configured instance ID.",
+		NewInFourZero: true,
+	})
 	AdoptExisting = define(Spec{
 		Name: "DNSWEAVER_ADOPT_EXISTING", Scope: ScopeGlobal, Default: false,
 		Description: "Global default for adopting existing DNS records that dnsweaver did not create.",
@@ -174,6 +179,12 @@ var (
 	})
 )
 
+// RequireSelection was introduced in 4.0 and has no 3.x migration rule.
+var RequireSelection = &Spec{
+	Name: "REQUIRE_SELECTION", Scope: ScopeInstance,
+	Description: "Require workloads to explicitly select this provider instance.",
+}
+
 // Per-instance settings, read as DNSWEAVER_{NAME}_{KEY}.
 var (
 	InstanceAdoptExisting = define(Spec{
@@ -186,6 +197,11 @@ var (
 		Name: "ADOPT_EXISTING_ALLOW_OVERRIDES", Scope: ScopeInstance, Default: false,
 		Description: "Let workload labels turn adoption on for this provider instance.",
 		Legacy:      readingLikeFour0(),
+	})
+	UpgradeWritersPaused = define(Spec{
+		Name: "UPGRADE_WRITERS_PAUSED", Scope: ScopeInstance, AppliesTo: "pihole, adguard",
+		Description:   "Attest that all other writers are paused during this provider's upgrade.",
+		NewInFourZero: true,
 	})
 	TLSSkipVerify = define(Spec{
 		Name: "TLS_SKIP_VERIFY", Scope: ScopeInstance, Default: false,
@@ -210,6 +226,18 @@ var (
 		Name: "AUTO_HTTPS_RECORDS", Scope: ScopeInstance, AppliesTo: "technitium", Default: true,
 		Description: "Technitium: create a companion HTTPS record next to each address record.",
 		Legacy:      readingTrueOrOne(),
+	})
+	DNSUpdateAutoProvision = define(Spec{
+		Name: "DNSUPDATE_AUTOPROVISION", Scope: ScopeInstance, AppliesTo: "powerdns, technitium", Default: true,
+		Description:   "PowerDNS and Technitium: create the TSIG key and the zone's update settings through the HTTP API.",
+		NewInFourZero: true,
+	})
+	// USE_TLS was added by downstream builds. No stock 3.x setting
+	// should be rewritten when an operator upgrades from such a build.
+	UseTLS = define(Spec{
+		Name: "USE_TLS", Scope: ScopeInstance, AppliesTo: "rfc2136", Default: false,
+		Description: "RFC 2136 compatibility switch for DNS over TLS. Prefer TRANSPORT=tls.",
+		Legacy:      readingLikeFour0(),
 	})
 	UseTCP = define(Spec{
 		Name: "USE_TCP", Scope: ScopeInstance, AppliesTo: "rfc2136", Default: false,

@@ -1,0 +1,1 @@
+**Breaking:** A provider that pairs `DOMAINS` with `EXCLUDE_DOMAINS_REGEX`, or `DOMAINS_REGEX` with `EXCLUDE_DOMAINS`, now stops startup, `--validate` and `dnsweaver explain`. 3.x ignored that exclusion and could publish the names it listed. Rewrite the exclusion in the same style as the include before you upgrade. [Upgrade guide](docs/upgrading/4.0.md#exclusions-that-3x-ignored)

@@ -3,9 +3,13 @@ package pihole
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
 func TestVersionDetector_DetectV6(t *testing.T) {
@@ -14,7 +18,7 @@ func TestVersionDetector_DetectV6(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			resp := map[string]any{
 				"dns":        true,
-				"https_port": 443,
+				"https_port": 0,
 				"took":       0.001,
 			}
 			_ = json.NewEncoder(w).Encode(resp)
@@ -45,13 +49,14 @@ func TestVersionDetector_DetectV5(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		// V5 endpoint succeeds
-		if r.URL.Path == "/admin/api.php" {
+		if r.Method == http.MethodGet && r.URL.Path == "/admin/api.php" && r.URL.RawQuery == "version" &&
+			r.Header.Get("Cookie") == "" && r.Header.Get("Authorization") == "" {
 			w.Header().Set("Content-Type", "application/json")
 			resp := map[string]int{"version": 5}
 			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
 		http.NotFound(w, r)
 	}))
 	defer server.Close()
@@ -59,8 +64,8 @@ func TestVersionDetector_DetectV5(t *testing.T) {
 	detector := NewVersionDetector(server.URL, nil, nil)
 	version, versionStr, err := detector.Detect(context.Background())
 
-	if err != nil {
-		t.Fatalf("Detect() error = %v", err)
+	if !errors.Is(err, ErrV5APIRemoved) {
+		t.Fatalf("Detect() error = %v, want v5 removal diagnosis", err)
 	}
 	if version != APIVersionV5 {
 		t.Errorf("Detect() version = %v, want %v", version, APIVersionV5)
@@ -79,8 +84,8 @@ func TestVersionDetector_DetectFails(t *testing.T) {
 	detector := NewVersionDetector(server.URL, nil, nil)
 	version, _, err := detector.Detect(context.Background())
 
-	if err == nil {
-		t.Fatal("Detect() expected error, got nil")
+	if !errors.Is(err, ErrAPIVersionUndetermined) {
+		t.Fatalf("Detect() error = %v, want undetermined version", err)
 	}
 	if version != APIVersionUnknown {
 		t.Errorf("Detect() version = %v, want %v", version, APIVersionUnknown)
@@ -103,5 +108,30 @@ func TestAPIVersion_String(t *testing.T) {
 				t.Errorf("String() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// Stopping dnsweaver must not wait for a server that does not answer.
+func TestFactoryStopsTheVersionCheckWithItsContext(t *testing.T) {
+	asked, stop := make(chan struct{}, 8), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		asked <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	defer server.Close()
+	defer close(stop)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-asked
+		cancel()
+	}()
+	started := time.Now()
+	_, err := Factory()(provider.FactoryConfig{Context: ctx, Name: "dns", ProviderConfig: map[string]string{"URL": server.URL, "PASSWORD": "x"}})
+	if !errors.Is(err, context.Canceled) || time.Since(started) > versionProbeTimeout/2 {
+		t.Fatalf("the version check returned %v after %s", err, time.Since(started))
 	}
 }

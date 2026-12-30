@@ -1,0 +1,1 @@
+Amazon Route 53 can manage simple A, AAAA and CNAME records in one hosted zone. Set `ZONE`, `ZONE_ID` and a stable `DNSWEAVER_INSTANCE_ID`. Use managed mode with ownership tracking enabled, legacy TXT storage and adoption disabled. Keep every writer on the zone on legacy storage. This provider has been tested against a simulated API only. Try it in a disposable zone first.

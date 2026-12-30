@@ -1,18 +1,25 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
 	"strings"
 
+	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/internal/target"
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
+	"github.com/maxfield-allison/dnsweaver/providers/adguard"
+	"github.com/maxfield-allison/dnsweaver/providers/pihole"
+	"github.com/maxfield-allison/dnsweaver/sources/traefik"
 )
 
 // validateConfig performs cross-field validation on the complete configuration.
-// Returns a list of structured validation errors.
-func validateConfig(cfg *Config) []*ConfigError {
+// Provider parsers may reject the same booleans already reported by
+// applyProviderBooleans, which names their effective environment or YAML field.
+func validateConfig(cfg *Config, loadErrors ...*ConfigError) []*ConfigError {
 	var errs []*ConfigError
 
 	// Validate enum fields that can come from file or env vars
@@ -85,14 +92,89 @@ func validateConfig(cfg *Config) []*ConfigError {
 	// Validate target matches record type for each provider
 	for _, inst := range cfg.ProviderInstances {
 		errs = append(errs, validateTargetRecordType(inst)...)
+		if inst.TypeName == "rfc2136" {
+			transport, err := dnsupdate.TransportFromMap(inst.ProviderConfig)
+			if err == nil {
+				err = transport.Validate(inst.ProviderConfig["SERVER"], false)
+			}
+			if err != nil && !reportedProviderBoolean(err, inst.Name, loadErrors, settings.UseTLS, settings.TLSSkipVerify, settings.InsecureSkipVerify) {
+				errs = append(errs, configErr(fmt.Sprintf("providers[%s].config", inst.Name), err.Error()))
+			}
+		}
+		if inst.TypeName == "cloudflare" {
+			errs = append(errs, validateCloudflare(inst, cfg.Global)...)
+		}
+		if inst.TypeName == "route53" {
+			errs = append(errs, validateRoute53(inst, cfg.Global)...)
+		}
+		if err := validatePiHoleAPIVersion(inst); err != nil {
+			errs = append(errs, err)
+		}
+		if inst.TypeName == "pihole" {
+			if err := pihole.ValidateUpgradeSettings(inst.ProviderConfig); err != nil && !reportedProviderBoolean(err, inst.Name, loadErrors, settings.UpgradeWritersPaused) {
+				errs = append(errs, configErr(fmt.Sprintf("providers[%s].config", inst.Name), err.Error()))
+			}
+		}
+		if inst.TypeName == "adguard" {
+			if err := adguard.ValidateUpgradeSettings(inst.ProviderConfig); err != nil && !reportedProviderBoolean(err, inst.Name, loadErrors, settings.UpgradeWritersPaused) {
+				errs = append(errs, configErr(fmt.Sprintf("providers[%s].config", inst.Name), err.Error()))
+			}
+		}
 	}
 
 	// Validate domain patterns for each provider
 	for _, inst := range cfg.ProviderInstances {
+		if err := validateDomainPatternStyle(inst); err != nil {
+			errs = append(errs, configErr("domain patterns", err.Error()))
+		}
 		errs = append(errs, validateDomainPatterns(inst)...)
 	}
 
+	if src := cfg.GetSourceInstance("traefik"); src != nil && src.FileDiscovery.IsEnabled() {
+		if err := traefik.ValidateFilePattern(src.FileDiscovery.FilePattern); err != nil {
+			errs = append(errs, configErrHelp(sourceEnvPrefix(src.Name)+"FILE_PATTERN", err.Error(),
+				"Set a comma-separated list of valid globs in file_discovery.pattern or the environment."))
+		}
+	}
+
 	return errs
+}
+
+// reportedProviderBoolean checks for a previously reported parse error from one
+// of the settings read by the provider validator for this instance.
+func reportedProviderBoolean(err error, instance string, loadErrors []*ConfigError, specs ...*settings.Spec) bool {
+	if !errors.Is(err, settings.ErrInvalidBoolean) {
+		return false
+	}
+	for _, spec := range specs {
+		field := providerBooleanField{instance: instance, spec: spec}
+		for _, diagnostic := range loadErrors {
+			if diagnostic.providerBoolean == field {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Validate the effective Pi-hole API selection before startup can initialize
+// any providers. Auto mode can only identify an actual server at runtime.
+func validatePiHoleAPIVersion(inst *ProviderInstanceConfig) *ConfigError {
+	if inst.TypeName != "pihole" {
+		return nil
+	}
+	mode := inst.ProviderConfig["ACCESS_MODE"]
+	if mode == "" {
+		mode = inst.ProviderConfig["MODE"]
+	}
+	if err := pihole.ValidateAPIVersion(pihole.Mode(mode), inst.ProviderConfig["API_VERSION"]); err != nil {
+		field := envPrefix(inst.Name) + "API_VERSION"
+		if getEnv(field) == "" {
+			field = fmt.Sprintf("providers[%s].config.api_version", inst.Name)
+		}
+		return configErr(field, err.Error())
+	}
+	return nil
 }
 
 // validateTargetRecordType ensures the target is appropriate for the record type.
@@ -174,6 +256,26 @@ func validateTargetRecordType(inst *ProviderInstanceConfig) []*ConfigError {
 	return errs
 }
 
+// DomainPatternStyleError identifies incompatible include and exclude settings.
+// It contains setting names and a quoted provider name, never pattern values.
+type DomainPatternStyleError struct {
+	provider, include, exclude string
+}
+
+func (e *DomainPatternStyleError) Error() string {
+	return fmt.Sprintf("provider %q: %s and %s must use the same pattern style", e.provider, e.include, e.exclude)
+}
+
+func validateDomainPatternStyle(inst *ProviderInstanceConfig) *DomainPatternStyleError {
+	if len(inst.Domains) > 0 && len(inst.ExcludeDomainsRegex) > 0 {
+		return &DomainPatternStyleError{provider: inst.Name, include: "DOMAINS", exclude: "EXCLUDE_DOMAINS_REGEX"}
+	}
+	if len(inst.DomainsRegex) > 0 && len(inst.ExcludeDomains) > 0 {
+		return &DomainPatternStyleError{provider: inst.Name, include: "DOMAINS_REGEX", exclude: "EXCLUDE_DOMAINS"}
+	}
+	return nil
+}
+
 // validateDomainPatterns validates glob and regex domain patterns for a provider.
 func validateDomainPatterns(inst *ProviderInstanceConfig) []*ConfigError {
 	var errs []*ConfigError
@@ -249,15 +351,4 @@ func validateGlobPattern(pattern string) error {
 	}
 
 	return nil
-}
-
-// validateProviderType checks that the provider type is known.
-// This is called later when registering providers, not during config load.
-func validateProviderType(typeName string, knownTypes []string) error {
-	for _, known := range knownTypes {
-		if typeName == known {
-			return nil
-		}
-	}
-	return fmt.Errorf("unknown provider type: %q (known types: %s)", typeName, strings.Join(knownTypes, ", "))
 }

@@ -201,7 +201,7 @@ func LoadConfig(prefix string) (*Config, error) {
 
 	// Parse strict host key checking
 	strictVar := settings.LibrarySSHStrictHostKeyChecking.EnvName(prefix)
-	strict, err := settings.LibrarySSHStrictHostKeyChecking.Read(strictVar, getEnv(strictVar), config.StrictHostKeyChecking)
+	strict, err := settings.LibrarySSHStrictHostKeyChecking.ReadStrict(strictVar, getEnv(strictVar), config.StrictHostKeyChecking)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +261,7 @@ func LoadConfigFromMap(configMap map[string]string) (*Config, error) {
 	}
 
 	// Parse strict host key checking
-	strict, err := settings.LibrarySSHStrictHostKeyChecking.Read(settings.LibrarySSHStrictHostKeyChecking.Name, configMap[settings.LibrarySSHStrictHostKeyChecking.Name], config.StrictHostKeyChecking)
+	strict, err := settings.LibrarySSHStrictHostKeyChecking.ReadStrict(settings.LibrarySSHStrictHostKeyChecking.Name, configMap[settings.LibrarySSHStrictHostKeyChecking.Name], config.StrictHostKeyChecking)
 	if err != nil {
 		return nil, err
 	}

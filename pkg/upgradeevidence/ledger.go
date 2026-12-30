@@ -1,5 +1,5 @@
 // Package upgradeevidence stores a fixed inventory of legacy rows eligible for
-// one-time upgrade adoption, and checkpoints each verified adoption.
+// one-time upgrade adoption, and checkpoints each adoption or skip.
 package upgradeevidence
 
 import (
@@ -40,7 +40,11 @@ type Snapshot struct {
 	Identity        provider.ProviderIdentity
 	Candidates      []Candidate
 	Verified        []int
-	Finished        bool
+	// Skipped lists candidates whose original row left the backend before
+	// adoption. They can never be adopted from this capture.
+	Skipped []int
+	// Finished means every candidate is either verified or skipped.
+	Finished bool
 }
 
 // CheckProducerVersion requires the caller to explicitly allow the version
@@ -52,30 +56,27 @@ func (s Snapshot) CheckProducerVersion(supported ...string) error {
 	return nil
 }
 
-// Pending lists unverified candidate indices in their original order.
+// Pending lists the candidate indices that are neither verified nor skipped, in
+// their original order. A pending candidate may be waiting for its workload.
 func (s Snapshot) Pending() []int {
 	var pending []int
 	for i := range s.Candidates {
-		if _, verified := slices.BinarySearch(s.Verified, i); !verified {
+		_, verified := slices.BinarySearch(s.Verified, i)
+		_, skipped := slices.BinarySearch(s.Skipped, i)
+		if !verified && !skipped {
 			pending = append(pending, i)
 		}
 	}
 	return pending
 }
 
+func (s Snapshot) settled() bool {
+	return len(s.Verified)+len(s.Skipped) == len(s.Candidates)
+}
+
 type document struct {
 	Format string
 	Snapshot
-}
-
-// InstanceMismatchError reports valid evidence that was saved under another
-// instance ID. The file is left as it was.
-type InstanceMismatchError struct {
-	SavedID string
-}
-
-func (e *InstanceMismatchError) Error() string {
-	return fmt.Sprintf("upgrade evidence was saved for instance ID %q", e.SavedID)
 }
 
 // Ledger manages the upgrade evidence file for one instance and provider.
@@ -180,6 +181,9 @@ func (l *Ledger) Verify(ctx context.Context, captureID string, index int, applyA
 	if alreadyVerified {
 		return syncDirectory(filepath.Dir(l.path))
 	}
+	if _, skipped := slices.BinarySearch(doc.Skipped, index); skipped {
+		return errors.New("upgrade evidence candidate was skipped and cannot be adopted")
+	}
 	if applyAndVerify == nil {
 		return errors.New("upgrade evidence requires a verification callback")
 	}
@@ -190,7 +194,40 @@ func (l *Ledger) Verify(ctx context.Context, captureID string, index int, applyA
 		return fmt.Errorf("verifying upgrade evidence candidate %d: %w", index, err)
 	}
 	doc.Verified = slices.Insert(doc.Verified, pos, index)
-	doc.Finished = len(doc.Verified) == len(doc.Candidates)
+	doc.Finished = doc.settled()
+	return l.write(doc)
+}
+
+// Skip permanently retires one unverified candidate under the ledger lock. The
+// caller must have read the complete backend inventory and found neither the
+// original row nor a migration of it. A later identical row belongs to
+// whoever wrote it, so a skipped candidate never becomes pending again.
+func (l *Ledger) Skip(ctx context.Context, captureID string, index int) (retErr error) {
+	release, err := l.fs.Lock(ctx, l.path)
+	if err != nil {
+		return err
+	}
+	defer releaseLock(release, &retErr)
+
+	doc, err := l.read()
+	if err != nil {
+		return err
+	}
+	if doc.CaptureID != captureID || index < 0 || index >= len(doc.Candidates) {
+		return errors.New("upgrade evidence capture or candidate has changed")
+	}
+	if _, verified := slices.BinarySearch(doc.Verified, index); verified {
+		return errors.New("upgrade evidence candidate was already adopted")
+	}
+	pos, alreadySkipped := slices.BinarySearch(doc.Skipped, index)
+	if alreadySkipped {
+		return syncDirectory(filepath.Dir(l.path))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	doc.Skipped = slices.Insert(doc.Skipped, pos, index)
+	doc.Finished = doc.settled()
 	return l.write(doc)
 }
 
@@ -216,11 +253,11 @@ func (l *Ledger) read() (document, error) {
 	if err != nil {
 		return document{}, err
 	}
-	if doc.InstanceID != l.instanceID {
-		return document{}, &InstanceMismatchError{SavedID: doc.InstanceID}
-	}
 	if doc.Identity != l.identity {
 		return document{}, errors.New("upgrade evidence belongs to a different provider")
+	}
+	if doc.InstanceID != l.instanceID {
+		return document{}, &InstanceMismatchError{SavedID: doc.InstanceID, snapshot: doc.Snapshot}
 	}
 	return doc, nil
 }

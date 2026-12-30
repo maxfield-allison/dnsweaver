@@ -13,6 +13,12 @@ import (
 )
 
 func TestOVHOwnershipMigrationConformance(t *testing.T) {
+	t.Run("without STATE_DIR", func(t *testing.T) { runOVHOwnershipMigration(t, "") })
+	t.Run("with STATE_DIR", func(t *testing.T) { runOVHOwnershipMigration(t, t.TempDir()) })
+}
+
+func runOVHOwnershipMigration(t *testing.T, stateDir string) {
+	t.Helper()
 	var mu sync.Mutex
 	records := make(map[int64]ovhRecord)
 	var nextID int64
@@ -71,6 +77,7 @@ func TestOVHOwnershipMigrationConformance(t *testing.T) {
 	testutil.RunOwnershipMigrationConformance(t, func(t *testing.T, owner, storage string) provider.Provider {
 		factory := func(provider.FactoryConfig) (provider.Provider, error) {
 			p := testProvider(t, server.URL)
+			p.stateDir = stateDir
 			p.logger = testutil.QuietLogger()
 			p.client.logger = p.logger
 			return p, nil

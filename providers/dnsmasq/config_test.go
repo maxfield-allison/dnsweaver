@@ -30,12 +30,12 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "missing config file",
+			name: "no config file means the file this instance owns",
 			config: Config{
 				ConfigDir:     "/etc/dnsmasq.d",
 				ReloadCommand: "systemctl reload dnsmasq",
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name: "missing reload command",
@@ -43,7 +43,7 @@ func TestConfig_Validate(t *testing.T) {
 				ConfigDir:  "/etc/dnsmasq.d",
 				ConfigFile: "dnsweaver.conf",
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name: "negative TTL",
@@ -184,10 +184,9 @@ func TestLoadConfigFromMap(t *testing.T) {
 			},
 			wantErr: false,
 			wantConfig: &Config{
-				ConfigDir:     DefaultConfigDir,
-				ConfigFile:    DefaultConfigFile,
-				ReloadCommand: DefaultReloadCommand,
-				TTL:           DefaultTTL,
+				ConfigDir:  DefaultConfigDir,
+				ConfigFile: "",
+				TTL:        DefaultTTL,
 			},
 		},
 		{
@@ -226,14 +225,13 @@ func TestLoadConfigFromMap(t *testing.T) {
 			},
 			wantErr: false,
 			wantConfig: &Config{
-				ConfigDir:     DefaultConfigDir,
-				ConfigFile:    DefaultConfigFile,
-				ReloadCommand: DefaultReloadCommand,
-				TTL:           DefaultTTL,
-				SSHHost:       "192.168.1.100",
-				SSHPort:       2222,
-				SSHUser:       "admin",
-				SSHKeyFile:    "/path/to/key",
+				ConfigDir:  DefaultConfigDir,
+				ConfigFile: "",
+				TTL:        DefaultTTL,
+				SSHHost:    "192.168.1.100",
+				SSHPort:    2222,
+				SSHUser:    "admin",
+				SSHKeyFile: "/path/to/key",
 			},
 		},
 		{
@@ -247,8 +245,7 @@ func TestLoadConfigFromMap(t *testing.T) {
 			wantErr: false,
 			wantConfig: &Config{
 				ConfigDir:        DefaultConfigDir,
-				ConfigFile:       DefaultConfigFile,
-				ReloadCommand:    DefaultReloadCommand,
+				ConfigFile:       "",
 				TTL:              DefaultTTL,
 				SSHHost:          "192.168.1.100",
 				SSHPort:          22,
@@ -371,5 +368,35 @@ func TestLoadConfig(t *testing.T) {
 	}
 	if config.TTL != 120 {
 		t.Errorf("TTL = %v, want 120", config.TTL)
+	}
+}
+
+func TestConfig_ManagedFile(t *testing.T) {
+	tests := []struct {
+		name   string
+		config Config
+		want   string
+	}{
+		{"an explicit file name wins", Config{ConfigFile: "custom.conf", InstanceID: "prod-01"}, "custom.conf"},
+		{"the default is one file per instance", Config{InstanceID: "prod-01"}, "dnsweaver-prod-01.conf"},
+		{"no instance ID means the default instance", Config{}, "dnsweaver-default.conf"},
+		{"the 3.x shared name is not the default", Config{ConfigDir: "/etc/dnsmasq.d", InstanceID: "prod-01"}, "dnsweaver-prod-01.conf"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.config.ManagedFile(); got != tt.want {
+				t.Errorf("ManagedFile() = %q, want %q", got, tt.want)
+			}
+			if tt.want == LegacyConfigFile {
+				t.Errorf("ManagedFile() = the 3.x shared file name %q", LegacyConfigFile)
+			}
+		})
+	}
+}
+
+func TestConfig_ConfigFilePath_UsesTheOwnedFileByDefault(t *testing.T) {
+	config := Config{ConfigDir: "/etc/dnsmasq.d", InstanceID: "prod-01"}
+	if got, want := config.ConfigFilePath(), "/etc/dnsmasq.d/dnsweaver-prod-01.conf"; got != want {
+		t.Errorf("ConfigFilePath() = %q, want %q", got, want)
 	}
 }

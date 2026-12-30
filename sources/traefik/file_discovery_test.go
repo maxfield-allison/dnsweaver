@@ -55,6 +55,27 @@ func TestParser_DiscoverFromFiles_SingleFile(t *testing.T) {
 	}
 }
 
+func TestParser_DiscoverFromFiles_RejectsMalformedPattern(t *testing.T) {
+	withRouter := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withRouter, "routers.yml"),
+		[]byte("http:\n  routers:\n    app:\n      rule: \"Host(`app.example.com`)\"\n      service: app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ name, dir, pattern string }{
+		{"no file matches", withRouter, "[broken"},
+		{"an earlier pattern matches", withRouter, "*.yml,[broken"},
+		{"the directory is empty", t.TempDir(), "[broken"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			extractions, err := NewParser().DiscoverFromFiles(t.Context(), []string{tt.dir}, tt.pattern)
+
+			if !errors.Is(err, filepath.ErrBadPattern) || len(extractions) != 0 {
+				t.Fatalf("DiscoverFromFiles() = %v, %v, want a bad pattern error and no names", extractions, err)
+			}
+		})
+	}
+}
+
 func TestParser_DiscoverFromFiles_Directory(t *testing.T) {
 	tmpDir := t.TempDir()
 

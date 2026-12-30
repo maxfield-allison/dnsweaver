@@ -48,10 +48,19 @@ For each provider enabled in the test environment:
 | ☐ Technitium | ☐ | ☐ | ☐ | ☐ | ☐ |
 | ☐ Cloudflare | ☐ | ☐ | ☐ | ☐ | ☐ |
 | ☐ RFC 2136 | ☐ | ☐ | ☐ | ☐ | ☐ |
-| ☐ Pi-hole v5 | ☐ | ☐ | ☐ | ☐ | ☐ |
-| ☐ Pi-hole v6 | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ PowerDNS | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ OVHcloud | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ Route 53 | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ Pi-hole v6 API | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ Pi-hole file mode | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ AdGuard Home | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ OPNsense | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ pfSense | ☐ | ☐ | ☐ | ☐ | ☐ |
+| ☐ UniFi Network | ☐ | ☐ | ☐ | ☐ | ☐ |
 | ☐ dnsmasq | ☐ | ☐ | ☐ | ☐ | ☐ |
 | ☐ Webhook | ☐ | ☐ | ☐ | ☐ | ☐ |
+
+For Ownership, restart dnsweaver and check that it still removes its own record and leaves a hand-made one alone, whether the proof is a TXT record, a row marker, an ID file or a managed file.
 
 ### Source Verification
 
@@ -63,6 +72,11 @@ For each source enabled in the test environment:
 | ☐ Traefik (File) | ☐ | ☐ | ☐ | ☐ |
 | ☐ Kubernetes | ☐ | ☐ | ☐ | ☐ |
 | ☐ dnsweaver Native | ☐ | ☐ | ☐ | ☐ |
+| ☐ Caddy (labels) | ☐ | ☐ | ☐ | ☐ |
+| ☐ Caddy Admin API | ☐ | N/A | ☐ | ☐ |
+| ☐ nginx-proxy | ☐ | ☐ | ☐ | ☐ |
+| ☐ Proxmox VE | ☐ | N/A | ☐ | ☐ |
+| ☐ Incus | ☐ | ☐ | ☐ | ☐ |
 
 ### Scenario Verification
 

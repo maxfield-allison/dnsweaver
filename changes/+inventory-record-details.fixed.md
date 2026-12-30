@@ -1,0 +1,1 @@
+DNSweaver reports an inventory error when OVH, Technitium, or AdGuard Home returns an incomplete record. It also rejects OVH record details that disagree with the requested ID or the filters used to list the record. OVH subdomain lookups still select the exact DNS owner when the API filter returns other matching names.

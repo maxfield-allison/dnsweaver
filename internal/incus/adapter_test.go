@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/workload"
@@ -114,6 +115,32 @@ func TestAdapterListWorkloads(t *testing.T) {
 	}
 	if vm.Kind != workload.KindIncusVM {
 		t.Errorf("vmguest Kind = %q, want incus-vm", vm.Kind)
+	}
+}
+
+func TestAdapterRejectsErrorRowsBeforeFiltering(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		code         int
+	}{
+		{name: "error status", status: "Error"},
+		{name: "error code", status: "Running", code: 112},
+		{name: "blank status", status: " "},
+		{name: "unknown status", status: "Unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newAdapterTestServer(t, []map[string]any{
+				{"name": "healthy", "type": "container", "status": "Running", "status_code": 103, "project": "default"},
+				{"name": "unavailable", "type": "container", "status": tc.status, "status_code": tc.code, "project": "default", "location": "offline-member"},
+			})
+			adapter := NewWorkloadListerAdapter(client, AdapterConfig{StateFilter: "running"}, nil)
+
+			workloads, err := adapter.ListWorkloads(t.Context())
+			const want = `instance "unavailable" in project "default" at location "offline-member"`
+			if err == nil || !strings.Contains(err.Error(), want) || workloads != nil {
+				t.Fatalf("got workloads=%+v, error=%v, want no workloads and error containing %q", workloads, err, want)
+			}
+		})
 	}
 }
 

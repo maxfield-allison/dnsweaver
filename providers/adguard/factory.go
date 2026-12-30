@@ -13,6 +13,8 @@ func Factory() provider.Factory {
 			return nil, err
 		}
 
+		providerCfg.InstanceID = cfg.InstanceID
+
 		// TLS settings (custom CA, mTLS, SNI, skip-verify) are configured
 		// framework-wide via cfg.HTTP.TLS. httputil.NewClient itself logs
 		// a WARN when verification is skipped, so providers no longer need

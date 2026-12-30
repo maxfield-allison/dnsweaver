@@ -44,7 +44,7 @@ func TestNew(t *testing.T) {
 	// so we test New with nil (which the reconciler handles gracefully in tests)
 	r := New(nil, sources, providers)
 
-	if !r.isEnabled() {
+	if !r.enabled.Load() {
 		t.Error("New should use default config with Enabled=true")
 	}
 
@@ -66,7 +66,7 @@ func TestNew(t *testing.T) {
 	if r.config.CleanupOrphans {
 		t.Error("WithConfig should set CleanupOrphans")
 	}
-	if r.isEnabled() {
+	if r.enabled.Load() {
 		t.Error("WithConfig should set Enabled")
 	}
 }
@@ -101,12 +101,12 @@ func TestReconciler_SetEnabled(t *testing.T) {
 	r.syncAtomics()
 
 	r.SetEnabled(false)
-	if r.isEnabled() {
+	if r.enabled.Load() {
 		t.Error("SetEnabled(false) should disable reconciliation")
 	}
 
 	r.SetEnabled(true)
-	if !r.isEnabled() {
+	if !r.enabled.Load() {
 		t.Error("SetEnabled(true) should enable reconciliation")
 	}
 }
@@ -224,9 +224,9 @@ func TestReconciler_Config(t *testing.T) {
 	}
 }
 
-// TestReconciler_EnsureRecord_NoMatchingProvider tests the case where
+// TestReconciler_ReconcileClaim_NoMatchingProvider tests the case where
 // no provider matches the hostname pattern.
-func TestReconciler_EnsureRecord_NoMatchingProvider(t *testing.T) {
+func TestReconciler_ReconcileClaim_NoMatchingProvider(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	providers := provider.NewRegistry(logger)
 
@@ -240,7 +240,7 @@ func TestReconciler_EnsureRecord_NoMatchingProvider(t *testing.T) {
 	r.syncAtomics()
 
 	hostname := &source.Hostname{Name: "unmatched.example.com", Source: "test"}
-	actions := r.ensureRecord(context.Background(), hostname, nil)
+	actions := r.reconcileClaim(context.Background(), hostname, nil)
 
 	if len(actions) != 1 {
 		t.Fatalf("ensureRecord should return 1 action, got %d", len(actions))
@@ -251,61 +251,6 @@ func TestReconciler_EnsureRecord_NoMatchingProvider(t *testing.T) {
 	if actions[0].Status != StatusSkipped {
 		t.Errorf("Action status = %v, want StatusSkipped", actions[0].Status)
 	}
-}
-
-// TestReconciler_DeleteRecord_NoMatchingProvider tests deletion when
-// no provider matches (should be a no-op).
-func TestReconciler_DeleteRecord_NoMatchingProvider(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	providers := provider.NewRegistry(logger)
-
-	r := &Reconciler{
-		providers:      providers,
-		config:         DefaultConfig(),
-		logger:         logger,
-		knownHostnames: make(map[string]struct{}),
-	}
-	r.syncAtomics()
-
-	actions := r.deleteRecord(context.Background(), "unmatched.example.com")
-
-	if len(actions) != 0 {
-		t.Errorf("deleteRecord with no matching provider should return 0 actions, got %d", len(actions))
-	}
-}
-
-// TestReconciler_CleanupOrphans tests orphan detection and cleanup.
-func TestReconciler_CleanupOrphans(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	providers := provider.NewRegistry(logger)
-
-	r := &Reconciler{
-		providers: providers,
-		config:    DefaultConfig(),
-		logger:    logger,
-		knownHostnames: map[string]struct{}{
-			"old1.example.com":    {},
-			"old2.example.com":    {},
-			"current.example.com": {},
-		},
-	}
-	r.syncAtomics()
-
-	currentHostnames := map[string]*source.Hostname{
-		"current.example.com": {Name: "current.example.com", Source: "test"},
-		"new.example.com":     {Name: "new.example.com", Source: "test"},
-	}
-
-	// Since no providers match, we won't get actual delete actions,
-	// but we can verify the orphan detection logic runs
-	actions := r.cleanupOrphans(context.Background(), currentHostnames, nil)
-
-	// With no matching providers, actions will be empty
-	// But we've verified the logic doesn't panic and handles the case
-	_ = actions
-
-	// After reconciliation, old hostnames should be detected as orphans
-	// This test primarily verifies the logic compiles and runs without error
 }
 
 // TestReconciler_DryRun_EnsureRecord verifies dry-run doesn't call provider.

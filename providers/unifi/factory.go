@@ -1,7 +1,6 @@
 package unifi
 
 import (
-	"context"
 	"time"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
@@ -19,6 +18,7 @@ func Factory() provider.Factory {
 		if err != nil {
 			return nil, err
 		}
+		providerCfg.InstanceID = cfg.InstanceID
 
 		// TLS settings (custom CA, mTLS, SNI, skip-verify) are configured
 		// framework-wide via cfg.HTTP.TLS. httputil.NewClient itself logs
@@ -40,11 +40,15 @@ func Factory() provider.Factory {
 			return nil, err
 		}
 
+		if cfg.Offline {
+			return p, nil
+		}
+
 		// The registry records Identity as soon as the factory returns, so the
 		// site must be resolved to its UUID now for "default" and that UUID to
 		// group as one backend. An unreachable console fails the factory and
 		// the provider manager retries it with backoff.
-		ctx, cancel := context.WithTimeout(context.Background(), siteResolveTimeout)
+		ctx, cancel := cfg.WithTimeout(siteResolveTimeout)
 		defer cancel()
 		if _, err := p.resolveSiteID(ctx); err != nil {
 			return nil, err

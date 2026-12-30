@@ -9,10 +9,9 @@ services:
   # dnsweaver service
   dnsweaver:
     build:
-      context: .
+      context: ../..
       dockerfile: Dockerfile
     container_name: dnsweaver-dev
-    user: root  # Required for Docker socket access in local dev
     environment:
       - DNSWEAVER_LOG_LEVEL=debug
       - DNSWEAVER_LOG_FORMAT=text
@@ -29,7 +28,6 @@ services:
       - DNSWEAVER_TEST_DNS_URL=http://dns.example.com:5380
       - DNSWEAVER_TEST_DNS_TOKEN=${TECHNITIUM_TOKEN}
       - DNSWEAVER_TEST_DNS_ZONE=test.example.com
-      - DNSWEAVER_TEST_DNS_DOMAIN_FILTER=test.example.com
       - DNSWEAVER_TEST_DNS_TARGET=192.0.2.100
       - DNSWEAVER_TEST_DNS_DOMAINS=*.test.example.com
     volumes:
@@ -46,7 +44,8 @@ services:
       - "dnsweaver.records.ipv6.hostname=whoami-v6.test.example.com"
       - "dnsweaver.records.ipv6.type=AAAA"
       - "dnsweaver.records.ipv6.target=fd00::1"
-      # SRV record for testing
+      # SRV record: Technitium supports this write in 4.0 after its startup write check.
+      # A process started in dry-run mode skips that check and holds new records.
       - "dnsweaver.records.minecraft.hostname=_minecraft._tcp.test.example.com"
       - "dnsweaver.records.minecraft.type=SRV"
       - "dnsweaver.records.minecraft.target=mc.test.example.com"

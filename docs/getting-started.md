@@ -17,7 +17,7 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
 
 === "Kubernetes"
 
-    - Kubernetes 1.25+ cluster
+    - Kubernetes 1.26+ cluster
     - Helm 3+ or kubectl with Kustomize
     - A supported DNS provider with API access
     - Ingress, IngressRoute (Traefik CRD), HTTPRoute (Gateway API), or annotated Service resources
@@ -45,39 +45,35 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
         candidate, pull its exact tag, such as `v4.0.0-rc.1`. See
         [Pin the version](upgrading/4.0.md#pin-the-version).
 
+=== "Homebrew"
+
+    ```bash
+    brew install dnsweaver
+    ```
+
+    This installs the `dnsweaver` program on macOS or Linux. You start it yourself, with the same
+    environment variables or a [YAML file](configuration/index.md).
+
+    !!! tip "Pin the version"
+        `brew upgrade` installs the newest version, also across major versions. Run
+        `brew pin dnsweaver` to keep the one you have.
+
 === "Kubernetes (Helm)"
+
+    Create the namespace and Secret as shown in the [Kubernetes deployment guide](deployment/kubernetes.md#credentials). Save the Helm values from [Minimal Example](#minimal-example) as `values.yaml`.
+
+    Install the published 3.7.1 chart. Leave `image.tag` empty to use the chart's `appVersion`.
 
     ```bash
     helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver \
-      --version 3.7.1 --namespace dnsweaver --create-namespace \
-      -f my-values.yaml
+      --version 3.7.1 --namespace dnsweaver -f values.yaml
     ```
 
-    !!! note "Chart availability"
-        The first planned OCI chart release is v3.7.1. Until it's published, check out `v3.6.1` and use `deploy/helm/dnsweaver/` as the chart path. Skip `v3.7.0` because that tag has no release image. The chart has no providers configured by default, so configure at least one in `my-values.yaml` and supply its credentials through a Kubernetes Secret. The [Kubernetes guide](deployment/kubernetes.md#helm) has a complete example.
-
-    Pin the chart with `--version`, for example `--version 3.7.1`. The chart runs the image tagged with
-    its own `appVersion`, an exact release, so leave `image.tag` empty. See
-    [Pin the version](upgrading/4.0.md#pin-the-version).
-
-    Or from the repository:
-
-    ```bash
-    git clone https://github.com/maxfield-allison/dnsweaver.git
-    cd dnsweaver
-    helm install dnsweaver deploy/helm/dnsweaver/ \
-      --namespace dnsweaver --create-namespace \
-      -f my-values.yaml
-    ```
+    To try a chart from a candidate checkout, follow [Test a release candidate](upgrading/4.0.md#test-a-release-candidate).
 
 === "Kubernetes (Kustomize)"
 
-    ```bash
-    kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
-    ```
-
-    Add `?ref=v3.7.1` to the URL to pin the manifests to one release. See
-    [Pin the version](upgrading/4.0.md#pin-the-version).
+    Follow [Quick Start (Kustomize)](deployment/kubernetes.md#quick-start-kustomize) to configure your provider and add the Secret reference before applying the base.
 
 ### Supported Architectures
 
@@ -120,27 +116,35 @@ dnsweaver is configured via environment variables (Docker) or a combination of e
           - /var/run/docker.sock:/var/run/docker.sock:ro
     ```
 
+    With dnsweaver 4.0, configure [Technitium's DNS UPDATE prerequisites](providers/technitium.md) before you start it.
+
 === "Kubernetes (Helm values)"
 
     ```yaml
     # values.yaml
     config:
-      instances: "my-dns"
       providers:
-        my-dns:
+        - name: my-dns
           type: technitium
-          url: http://dns-server.dns.svc:5380
-          zone: example.com
-          recordType: A
+          domains:
+            - "*.example.com"
+          record_type: A
           target: "192.0.2.100"
-          domains: "*.example.com"
+          config:
+            url: http://dns-server.dns.svc:5380
+            zone: example.com
 
-    secrets:
-      technitium:
-        token: "your-api-token"  # Or reference an existing Secret
+    extraEnv:
+      - name: DNSWEAVER_MY_DNS_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: dnsweaver-credentials
+            key: technitium-token
     ```
 
 === "Kubernetes (raw manifest)"
+
+    Create the namespace, ServiceAccount, RBAC binding, and credentials Secret before applying this Deployment. See the [Kubernetes deployment guide](deployment/kubernetes.md).
 
     ```yaml
     apiVersion: apps/v1
@@ -150,6 +154,8 @@ dnsweaver is configured via environment variables (Docker) or a combination of e
       namespace: dnsweaver
     spec:
       replicas: 1
+      strategy:
+        type: Recreate
       selector:
         matchLabels:
           app: dnsweaver
@@ -163,6 +169,8 @@ dnsweaver is configured via environment variables (Docker) or a combination of e
             - name: dnsweaver
               image: maxamill/dnsweaver:v3
               env:
+                - name: DNSWEAVER_PLATFORM
+                  value: kubernetes
                 - name: DNSWEAVER_INSTANCES
                   value: "my-dns"
                 - name: DNSWEAVER_MY_DNS_TYPE
@@ -225,7 +233,7 @@ For production deployments, avoid passing credentials as plain environment varia
 
     secrets:
       dns_token:
-        external: true
+        file: ./secrets/dns_token
     ```
 
 === "Kubernetes Secrets"
@@ -274,20 +282,21 @@ sequenceDiagram
 ```
 
 Records that dnsweaver created are tracked so it only ever modifies or removes
-its own entries — DNS you manage by hand is never touched.
+its own entries by default. [Existing-record adoption](configuration/environment.md#existing-record-adoption) is an opt-in.
 
 ## Verify It's Working
 
 === "Docker"
 
-    1. **Check logs:**
+    1. **Start the Compose service and check logs:**
        ```bash
-       docker logs dnsweaver
+       docker compose up -d dnsweaver
+       docker compose logs dnsweaver
        ```
 
     2. **Check health endpoint:**
        ```bash
-       docker exec dnsweaver /usr/local/bin/dnsweaver --healthcheck
+       docker compose exec -T dnsweaver /usr/local/bin/dnsweaver --healthcheck
        ```
 
     3. **View metrics:** Metrics are local to the container by default. See
@@ -297,7 +306,7 @@ its own entries — DNS you manage by hand is never touched.
     4. **Start a container with Traefik labels:**
        ```bash
        docker run -d \
-         --label "traefik.http.routers.test.rule=Host(\`test.example.com\`)" \
+         --label 'traefik.http.routers.test.rule=Host(`test.example.com`)' \
          nginx
        ```
 

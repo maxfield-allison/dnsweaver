@@ -1,6 +1,7 @@
 package ovh
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -40,6 +41,18 @@ type Config struct {
 	Endpoint          string // API region (e.g. "ovh-eu"); defaults to DefaultEndpoint
 	Zone              string // DNS zone name (e.g. "example.com")
 	TTL               int    // Record TTL (defaults to DefaultTTL; 0 = zone default)
+
+	// StateDir is a directory dnsweaver may write to and that survives a
+	// restart. OVH records carry no field dnsweaver may write a marker into,
+	// so dnsweaver keeps the IDs of the A, AAAA and CNAME records it creates in
+	// a small file here. A separate file remembers whether the zone needs a
+	// refresh. With an empty StateDir, no IDs are kept and a pending refresh
+	// only lasts until restart.
+	StateDir string
+
+	// InstanceID is the dnsweaver instance that owns the records this provider
+	// creates; it names the ID file.
+	InstanceID string
 }
 
 // EndpointURL returns the API base URL for the configured endpoint region.
@@ -68,18 +81,25 @@ func (c *Config) Validate() error {
 	} else if _, ok := endpoints[c.Endpoint]; !ok {
 		errs = append(errs, fmt.Sprintf("ENDPOINT %q is not a known OVH region (valid: %s)", c.Endpoint, validEndpoints()))
 	}
-	if c.TTL < 0 {
-		errs = append(errs, "TTL must be non-negative")
-	}
-	// OVH minimum TTL is 60 seconds; 0 means "use the zone default".
-	if c.TTL > 0 && c.TTL < 60 {
-		errs = append(errs, "TTL must be at least 60 seconds (or 0 for the zone default)")
+	if err := validateTTL(c.TTL); err != nil {
+		errs = append(errs, err.Error())
 	}
 
 	if len(errs) > 0 {
 		return fmt.Errorf("ovh config validation failed: %s", strings.Join(errs, "; "))
 	}
 
+	return nil
+}
+
+func validateTTL(ttl int) error {
+	if ttl < 0 {
+		return errors.New("TTL must be non-negative")
+	}
+	// A zero backend TTL asks OVH to use the zone default.
+	if ttl > 0 && ttl < 60 {
+		return errors.New("TTL must be at least 60 seconds")
+	}
 	return nil
 }
 
@@ -107,6 +127,7 @@ func validEndpoints() string {
 //   - ZONE: DNS zone name (required)
 //   - ENDPOINT: API region (optional, defaults to "ovh-eu")
 //   - TTL: Record TTL (optional, defaults to 3600; 0 = zone default)
+//   - STATE_DIR: Directory for created record IDs and pending zone refreshes (optional)
 func LoadConfig(instanceName string) (*Config, error) {
 	prefix := envPrefix(instanceName)
 
@@ -117,6 +138,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 		Zone:              getEnv(prefix + "ZONE"),
 		Endpoint:          DefaultEndpoint,
 		TTL:               DefaultTTL,
+		StateDir:          strings.TrimSpace(getEnv(prefix + "STATE_DIR")),
 	}
 
 	if endpoint := getEnv(prefix + "ENDPOINT"); endpoint != "" {
@@ -147,6 +169,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 //   - ZONE (required)
 //   - ENDPOINT (optional, defaults to "ovh-eu")
 //   - TTL (optional, defaults to 3600)
+//   - STATE_DIR (optional)
 func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, error) {
 	cfg := &Config{
 		ApplicationKey:    config["APPLICATION_KEY"],
@@ -155,6 +178,7 @@ func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, 
 		Zone:              config["ZONE"],
 		Endpoint:          DefaultEndpoint,
 		TTL:               DefaultTTL,
+		StateDir:          strings.TrimSpace(config["STATE_DIR"]),
 	}
 
 	if endpoint := config["ENDPOINT"]; endpoint != "" {

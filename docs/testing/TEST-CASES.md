@@ -2,14 +2,14 @@
 
 Comprehensive test case documentation for dnsweaver integration testing. This document defines the test matrix for every provider, source, and end-to-end scenario that must pass before release.
 
-For test templates and patterns, see the [templates/](templates/) directory.
+Choose the template for the code you are testing. See [providers](templates/provider-template.md), [sources](templates/source-template.md), [configuration](templates/config-template.md), [core components](templates/core-template.md) or [observability](templates/observability-template.md).
 
 ## Overview
 
 | Category | Test Cases | Description |
 |----------|-----------|-------------|
-| [Provider Tests](#provider-tests) | 12 providers × record types | CRUD operations, orphan cleanup |
-| [Source Tests](#source-tests) | 3 sources × modes | Service discovery, watch/poll |
+| [Provider Tests](#provider-tests) | 13 provider factories | CRUD operations, orphan cleanup |
+| [Source Tests](#source-tests) | 8 sources | Service discovery, watch/poll |
 | [Scenario Tests](#scenario-tests) | 9 scenarios | End-to-end behavior, recovery |
 | [Reconciler Tests](#reconciler-tests) | Edge cases | Multi-provider, conflict resolution |
 
@@ -17,35 +17,40 @@ For test templates and patterns, see the [templates/](templates/) directory.
 
 ## Provider Tests
 
-Each provider must pass the full test matrix for every record type it supports.
+Apply the cases that match each provider’s advertised record types and mutation path.
 
 ### Record Type Support Matrix
 
-| Provider | A | AAAA | CNAME | SRV | TXT | Ownership |
-|----------|---|------|-------|-----|-----|-----------|
-| Technitium | ✅ | ✅ | ✅ | ✅ | ✅ | TXT record |
-| Cloudflare | ✅ | ✅ | ✅ | ✅ | ✅ | TXT record |
-| OVHcloud | ✅ | ✅ | ✅ | ✅ | ✅ | TXT record |
-| RFC 2136 | ✅ | ✅ | ✅ | ✅ | ✅ | TXT record |
-| PowerDNS | ✅ | ✅ | ✅ | ✅ | ✅ | TXT record |
-| Pi-hole v5 | ✅ | ✅ | ✅ | ❌ | ❌ | Custom list |
-| Pi-hole v6 | ✅ | ✅ | ✅ | ❌ | ❌ | Custom list |
-| AdGuard Home | ✅ | ✅ | ✅ | ❌ | ❌ | DNS rewrite |
-| OPNsense | ✅ | ✅ | ❌ | ❌ | ❌ | Description prefix |
-| UniFi Network | ✅ | ✅ | ✅ | ✅ | ✅ | TXT record |
-| dnsmasq | ✅ | ✅ | ✅ | ❌ | ❌ | Config file |
-| Webhook | ✅ | ✅ | ✅ | ✅ | ✅ | Callback |
+The matrix lists provider-advertised record types and the ownership mechanism.
+Route 53 uses TXT for ownership metadata in addition to its advertised workload record types.
+
+| Provider factory | Record types | Ownership |
+|------------------|--------------|-----------|
+| Technitium (`technitium`) | A, AAAA, CNAME, SRV, TXT, HTTPS | TXT |
+| Cloudflare (`cloudflare`) | A, AAAA, CNAME, SRV, TXT, MX, NS | TXT, or record comments when selected |
+| OVHcloud (`ovh`) | A, AAAA, CNAME, SRV, TXT | TXT and a record ID file |
+| RFC 2136 (`rfc2136`) | A, AAAA, CNAME, SRV, TXT | TXT |
+| PowerDNS (`powerdns`) | A, AAAA, CNAME, SRV, TXT | TXT |
+| Pi-hole (`pihole`), v6 API | A, AAAA, CNAME | Ownership comments on API rows |
+| Pi-hole (`pihole`), file mode | A, CNAME | Instance-specific dnsmasq file |
+| AdGuard Home (`adguard`) | A, AAAA, CNAME | Instance-specific filter-list file |
+| OPNsense (`opnsense`) | A, AAAA | Row description marker |
+| pfSense (`pfsense`) | A, AAAA | Row description marker |
+| UniFi Network (`unifi`) | A, AAAA, CNAME, SRV, TXT | TXT and a policy ID file |
+| dnsmasq (`dnsmasq`) | A, CNAME | Instance-specific config file |
+| Route 53 (`route53`) | A, AAAA, CNAME | TXT |
+| Webhook (`webhook`) | A, AAAA, CNAME, SRV, TXT | TXT through the webhook backend; `GET /owned` with protocol 2 |
 
 ### Per-Provider Test Cases
 
-For each supported record type, every provider must pass these operations:
+Check each configured record type against the [provider comparison](../providers/index.md#provider-comparison). For a type without insertion proof, expect a skipped create, no new record and no ownership claim. Test subsequent operations on eligible records.
 
 #### TC-P-001: Create Record
 
 | Step | Action | Expected Result |
 |------|--------|-----------------|
 | 1 | Discover a new service with matching domain | Record appears in desired state |
-| 2 | Reconciler creates the record | Provider API confirms creation |
+| 2 | Reconcile a type with insertion proof | Provider confirms the new member and dnsweaver records ownership |
 | 3 | Verify DNS resolution | Record resolves to expected target |
 
 #### TC-P-002: Update Record (Target Change)
@@ -61,7 +66,7 @@ For each supported record type, every provider must pass these operations:
 | Step | Action | Expected Result |
 |------|--------|-----------------|
 | 1 | Remove the source service | Service disappears from desired state |
-| 2 | Reconciler identifies orphan | Record deleted from provider |
+| 2 | Reconciler sees complete discovery and an eligible owned orphan | Record deleted if cleanup is enabled and the deletion circuit breaker permits it |
 | 3 | Verify DNS resolution | Record no longer resolves |
 
 #### TC-P-004: Orphan Cleanup
@@ -69,7 +74,7 @@ For each supported record type, every provider must pass these operations:
 | Step | Action | Expected Result |
 |------|--------|-----------------|
 | 1 | Start dnsweaver with pre-existing managed records | Provider has stale records |
-| 2 | Reconciler runs with current desired state | Orphaned records cleaned up |
+| 2 | Reconciler runs with complete discovery and a small owned withdrawal | Eligible orphaned records cleaned up |
 | 3 | Only valid records remain | No stale entries in provider |
 
 #### TC-P-005: Ownership Verification
@@ -77,8 +82,8 @@ For each supported record type, every provider must pass these operations:
 | Step | Action | Expected Result |
 |------|--------|-----------------|
 | 1 | Manually create a record outside dnsweaver | Record exists without ownership marker |
-| 2 | Reconciler encounters unowned record | Record is NOT modified or deleted |
-| 3 | Create same hostname via dnsweaver | Ownership marker is set on creation |
+| 2 | Reconcile with adoption disabled | Manual record is preserved |
+| 3 | Discover a different, unoccupied hostname | New record has the backend’s ownership evidence |
 
 #### TC-P-006: Idempotent Apply
 
@@ -94,11 +99,11 @@ For each supported record type, every provider must pass these operations:
 
 | ID | Test Case | Notes |
 |----|-----------|-------|
-| TC-TECH-001 | Zone creation when zone doesn't exist | Auto-create primary zone |
+| TC-TECH-001 | Missing zone | The error names the zone; dnsweaver does not create it |
 | TC-TECH-002 | SRV record with port and weight | Full SRV fields |
-| TC-TECH-003 | Multiple zones in single instance | Zone isolation |
+| TC-TECH-003 | Multiple instances, one zone each | Zone isolation |
 | TC-TECH-004 | Token-based authentication | `_FILE` suffix support |
-| TC-TECH-005 | API error handling (429, 500) | Retry and backoff |
+| TC-TECH-005 | API error handling (429, 500) | Report the failure and converge on a later cycle |
 
 #### Cloudflare (TC-CF-xxx)
 
@@ -120,23 +125,27 @@ For each supported record type, every provider must pass these operations:
 | TC-RFC-004 | Multiple record updates in single message | Batch efficiency |
 | TC-RFC-005 | SOA serial increment verification | After update |
 
-#### Pi-hole v5 (TC-PH5-xxx)
+#### Route 53
+
+Check atomic answer and legacy TXT claim creation and deletion in a disposable
+hosted zone. Use managed mode, a stable owner ID and adoption disabled. Verify
+preservation of sibling values.
+
+#### pfSense
+
+Check A and AAAA host override rows, exact description markers, restart recovery
+and preservation of operator-managed rows.
+
+#### Pi-hole (TC-PH6-xxx)
 
 | ID | Test Case | Notes |
 |----|-----------|-------|
-| TC-PH5-001 | Custom DNS entry via API | Admin API |
-| TC-PH5-002 | CNAME via local DNS records | File-based CNAME |
-| TC-PH5-003 | Auth token handling | `_FILE` suffix support |
-| TC-PH5-004 | Gravity database interaction | Verify no interference |
-
-#### Pi-hole v6 (TC-PH6-xxx)
-
-| ID | Test Case | Notes |
-|----|-----------|-------|
-| TC-PH6-001 | New v6 API endpoint usage | `/api/dns/` |
+| TC-PH6-001 | v6 configuration endpoint | `/api/config/dns` |
 | TC-PH6-002 | Session-based authentication | Login/session flow |
-| TC-PH6-003 | Migration from v5 to v6 | Config continuity |
-| TC-PH6-004 | Custom DNS entry via v6 API | New API format |
+| TC-PH6-003 | Removed v5 API mode | Offline validation rejects explicit v5. Auto mode rejects a confirmed v5 server before reconciliation, including on retry. |
+| TC-PH6-004 | Temporary v6 outage | Keep the provider pending. Reconcile once every auto-mode Pi-hole's API version is confirmed. |
+| TC-PH6-005 | File mode | Persist and recover A/CNAME ownership from the instance-specific dnsmasq file. |
+| TC-PH6-006 | API row provenance | Read back owned, single-name rows by comment after restart. Preserve operator-managed and multi-name rows. |
 
 #### dnsmasq (TC-DM-xxx)
 
@@ -145,8 +154,8 @@ For each supported record type, every provider must pass these operations:
 | TC-DM-001 | Config file creation | New file in config dir |
 | TC-DM-002 | Config file update (add record) | Append to existing |
 | TC-DM-003 | Config file update (remove record) | Remove line from file |
-| TC-DM-004 | Reload via SIGHUP | Kill -HUP command |
-| TC-DM-005 | Reload via systemctl | systemctl reload |
+| TC-DM-004 | Activation command succeeds | Query dnsmasq: a zero exit status alone does not prove the new answer is served |
+| TC-DM-005 | Activation command that does not re-read config files | SIGHUP and `systemctl reload` exit 0 and leave the old answer; check the documentation's warning |
 | TC-DM-006 | SSH remote management | SFTP write + SSH reload |
 | TC-DM-007 | File permission handling | Write access validation |
 
@@ -154,12 +163,12 @@ For each supported record type, every provider must pass these operations:
 
 | ID | Test Case | Notes |
 |----|-----------|-------|
-| TC-WH-001 | POST on record create | Custom URL + payload |
-| TC-WH-002 | POST on record update | Updated payload |
-| TC-WH-003 | POST on record delete | Delete notification |
-| TC-WH-004 | Custom headers | Auth headers |
+| TC-WH-001 | `POST /create` on record creation | Custom URL + payload |
+| TC-WH-002 | `PUT /update` on record update | Updated payload |
+| TC-WH-003 | `DELETE /delete` on record removal | Delete notification |
+| TC-WH-004 | Authentication header | `AUTH_HEADER` and `AUTH_TOKEN` |
 | TC-WH-005 | Webhook failure retry | Transient error handling |
-| TC-WH-006 | Template rendering | Go template in payload |
+| TC-WH-006 | Payload format | Check the JSON payload against the protocol |
 
 ---
 
@@ -175,7 +184,7 @@ Each source must pass discovery and mode-specific tests.
 |------|--------|-----------------|
 | 1 | Deploy a service with DNS labels/annotations | Source discovers the service |
 | 2 | Verify hostname extraction | Correct FQDN(s) parsed |
-| 3 | Verify target extraction | Correct IP/hostname parsed |
+| 3 | Verify target extraction, where the source supplies one | Correct IP/hostname parsed |
 | 4 | Verify record type assignment | Matches configured type |
 
 #### TC-S-002: Service Removal
@@ -221,14 +230,13 @@ Each source must pass discovery and mode-specific tests.
 | ID | Test Case | Mode | Notes |
 |----|-----------|------|-------|
 | TC-TRK-001 | Label-based discovery | Docker labels | `traefik.http.routers.*.rule` |
-| TC-TRK-002 | File provider discovery | File config | Static routes from YAML/TOML |
-| TC-TRK-003 | Watch mode (real-time) | Watch | Event-driven updates |
+| TC-TRK-002 | File provider discovery | File config | Dynamic routes from YAML/TOML |
+| TC-TRK-003 | Docker label changes | Docker events | Re-evaluate the updated router |
 | TC-TRK-004 | Poll mode (interval) | Poll | Timer-based refresh |
 | TC-TRK-005 | Router rule parsing (Host) | Both | `Host(\`example.com\`)` |
-| TC-TRK-006 | Router rule parsing (HostSNI) | Both | TLS routes |
+| TC-TRK-006 | `HostSNI` rules | Both | No hostname is extracted |
 | TC-TRK-007 | Router rule parsing (multiple hosts) | Both | `Host(\`a.com\`) \|\| Host(\`b.com\`)` |
 | TC-TRK-008 | EntryPoint filtering | Both | Only specific entrypoints |
-| TC-TRK-009 | Service target from loadbalancer | Both | IP extraction |
 
 #### Kubernetes (TC-K8S-xxx)
 
@@ -236,11 +244,9 @@ Each source must pass discovery and mode-specific tests.
 |----|-----------|------|-------|
 | TC-K8S-001 | Ingress discovery | Watch | Standard Ingress resources |
 | TC-K8S-002 | Service annotation discovery | Watch | `dnsweaver.dev/hostname` |
-| TC-K8S-003 | Namespace filtering | Both | Include/exclude namespaces |
+| TC-K8S-003 | Namespace filtering | Both | Only listed namespaces |
 | TC-K8S-004 | Watch mode reconnection | Watch | After API server restart |
 | TC-K8S-005 | Poll mode fallback | Poll | Timer-based refresh |
-| TC-K8S-006 | LoadBalancer IP extraction | Both | From service status |
-| TC-K8S-007 | NodePort target resolution | Both | Node IP + port |
 
 #### dnsweaver Native (TC-DWN-xxx)
 
@@ -248,12 +254,21 @@ Each source must pass discovery and mode-specific tests.
 |----|-----------|------|-------|
 | TC-DWN-001 | Label-based discovery | Docker | `dnsweaver.hostname` label |
 | TC-DWN-002 | Multi-hostname labels | Docker | Comma-separated hostnames |
-| TC-DWN-003 | Container IP extraction | Docker | Bridge/overlay network |
 | TC-DWN-004 | Watch mode (Docker events) | Watch | Real-time container events |
 | TC-DWN-005 | Poll mode (Docker API) | Poll | Timer-based container list |
 | TC-DWN-006 | Container start/stop lifecycle | Watch | Full lifecycle tracking |
 
 ---
+
+#### Additional source coverage
+
+| Source | Inputs and behaviors to check |
+|--------|-------------------------------|
+| Caddy (`caddy`) | Extract hosts from Caddy Docker labels. |
+| Caddy Admin API (`caddy-api`) | Discover routes from the Admin API using a mocked HTTP endpoint. |
+| nginx-proxy (`nginx-proxy`) | Extract `VIRTUAL_HOST` or `com.nginx-proxy.virtual_host` from workload labels. |
+| Proxmox (`proxmox`) | Extract guest names and hostname tags and check `guest-ip` and `instance` target modes. |
+| Incus (`incus`) | Extract instance metadata and check `guest-ip` and `instance` target modes. |
 
 ## Scenario Tests
 
@@ -265,7 +280,7 @@ End-to-end scenarios testing system behavior across sources and providers.
 |------|--------|-----------------|
 | 1 | Start a service with DNS labels | Record created in provider |
 | 2 | Verify DNS resolution | Name resolves correctly |
-| 3 | Stop the service | Record removed from provider |
+| 3 | Stop the service with orphan cleanup enabled | Eligible owned record removed from provider |
 | 4 | Verify DNS resolution | Name no longer resolves |
 
 #### TC-E2E-002: Service Hostname Change
@@ -288,9 +303,9 @@ End-to-end scenarios testing system behavior across sources and providers.
 
 | Step | Action | Expected Result |
 |------|--------|-----------------|
-| 1 | Two services claim same hostname | Conflict detected |
-| 2 | Reconciler applies conflict policy | One record wins (deterministic) |
-| 3 | Remove winning service | Remaining service takes over |
+| 1 | Two services declare distinct addresses at the same hostname | Both claims reach reconciliation |
+| 2 | Reconcile distinct A or AAAA values | Compatible claims coexist on a backend that supports them |
+| 3 | Remove one contributing service | Its eligible member is withdrawn and the sibling is preserved |
 
 #### TC-E2E-005: Multi-Hostname Service
 
@@ -298,7 +313,7 @@ End-to-end scenarios testing system behavior across sources and providers.
 |------|--------|-----------------|
 | 1 | Service declares 3 hostnames | 3 DNS records created |
 | 2 | All records point to same target | Correct target for all |
-| 3 | Remove service | All 3 records cleaned up |
+| 3 | Remove service while at least 3 other baseline members remain desired | All 3 eligible records cleaned up |
 
 #### TC-E2E-006: Provider Outage Recovery
 
@@ -324,7 +339,7 @@ End-to-end scenarios testing system behavior across sources and providers.
 |------|--------|-----------------|
 | 1 | Service running with DNS record | Record exists |
 | 2 | Deploy new version of service (rolling) | Old and new containers overlap |
-| 3 | Rollout completes | Record points to new container |
+| 3 | Rollout completes | Record is unchanged; its target does not depend on the container |
 | 4 | Verify no DNS gaps | Resolution always succeeds |
 
 #### TC-E2E-009: Multi-Provider Same Hostname
@@ -333,7 +348,7 @@ End-to-end scenarios testing system behavior across sources and providers.
 |------|--------|-----------------|
 | 1 | Two providers configured for same domain | Both active |
 | 2 | Service discovered with matching hostname | Both providers create records |
-| 3 | Service removed | Both providers clean up |
+| 3 | Service removed while enough baseline members remain desired | Both providers clean up eligible members |
 
 ---
 
@@ -346,7 +361,7 @@ Tests for the reconciler's edge case handling and correctness.
 | Step | Action | Expected Result |
 |------|--------|-----------------|
 | 1 | No services discovered | Desired state is empty |
-| 2 | Reconciler runs | All owned records cleaned up |
+| 2 | Reconcile after a complete discovery result | One eligible owned member can be deleted. A drop of more than one member and more than half of the baseline trips the deletion circuit breaker. |
 | 3 | Unowned records untouched | No accidental deletions |
 
 #### TC-R-002: Empty Provider State
@@ -369,8 +384,8 @@ Tests for the reconciler's edge case handling and correctness.
 | Step | Action | Expected Result |
 |------|--------|-----------------|
 | 1 | Large batch of record changes | Many API calls needed |
-| 2 | Provider returns rate limit error | Reconciler backs off |
-| 3 | Retries after backoff period | All changes eventually applied |
+| 2 | Provider returns rate limit error | Report failures and verify any provider-specific retry behavior |
+| 3 | Provider accepts requests again | A later successful cycle converges |
 
 #### TC-R-005: Partial Failure Recovery
 
@@ -382,6 +397,15 @@ Tests for the reconciler's edge case handling and correctness.
 
 ---
 
+#### TC-R-006: Member Deletion Circuit Breaker
+
+- Start with four distinct previous or persisted owned members and remove three
+  from complete discovery. Assert that the cycle skips member removals.
+- Repeat with two removals out of four. The 50% boundary permits otherwise
+  eligible cleanup. A single eligible removal also stays below the breaker.
+- Repeat the large drop after restart with persisted ownership. Verify the
+  behavior without relying on the previous process's memory.
+
 ## Running Tests
 
 ### Unit Tests
@@ -392,19 +416,26 @@ go test ./... -count=1
 
 ### Integration Tests
 
-Integration tests require a running test environment with real provider backends.
+Use a dedicated test backend and configure the fixtures for the packages being
+tested. Record fixture-dependent skips when reporting coverage.
 
 ```bash
-# All integration tests
+# Tagged tests with names matching TestIntegration
 make test-integration
 
-# Specific provider
-go test -tags=integration ./providers/technitium/... -v
+# RFC 2136 client tests only
+go test -tags=integration -run '^TestIntegration' ./pkg/dnsupdate -v
 
-# Specific source
-go test -tags=integration ./sources/traefik/... -v
+# Discover tagged tests, including names outside the Makefile filter
+go test -tags=integration -list . ./...
 ```
 
-### Test Environment
+`TestIntegration` covers RFC 2136 client and provider paths, AdGuard Home,
+OPNsense, pfSense, Pi-hole, PowerDNS and UniFi Network. The RFC 2136 client
+fixture requires `DNSUPDATE_TEST_SERVER` and `DNSUPDATE_TEST_ZONE`, with optional
+TSIG and TCP settings documented in `pkg/dnsupdate/integration_test.go`.
 
-See [README.md](README.md) for test environment setup and the [templates/](templates/) directory for writing new tests.
+Tagged Technitium and PowerDNS `TestLive_*` suites and the tagged reconciler
+live suites use their own test names and fixture variables. Select them
+explicitly by package and name. Source parser and discovery unit tests run
+through the ordinary Go test command.

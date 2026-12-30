@@ -1,9 +1,14 @@
 package webhook
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
 func TestConfig_Validate(t *testing.T) {
@@ -344,4 +349,32 @@ func containsStringHelper(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// A typed-wrong retry setting kept its default without a word.
+func TestFactoryWarnsAboutUnreadableSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting, value string
+		warns                bool
+	}{
+		{"delay without a unit", "RETRY_DELAY", "5", true},
+		{"timeout without a unit", "TIMEOUT", "30", true},
+		{"word for a count", "RETRIES", "three", true},
+		{"readable", "RETRY_DELAY", "5s", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log bytes.Buffer
+			_, err := Factory()(provider.FactoryConfig{
+				Name:           "hook",
+				ProviderConfig: map[string]string{"URL": "http://receiver.example.test", tc.setting: tc.value},
+				HTTP:           provider.HTTPConfig{Logger: slog.New(slog.NewTextHandler(&log, nil))},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(log.String(), "level=WARN") && strings.Contains(log.String(), tc.setting+"]"); got != tc.warns {
+				t.Fatalf("warned = %t, want %t: %s", got, tc.warns, log.String())
+			}
+		})
+	}
 }

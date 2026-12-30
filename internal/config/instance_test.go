@@ -584,7 +584,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 		// Set env var override
 		os.Setenv(prefix+"TOKEN", "env-token-value")
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		if cfg.ProviderConfig["TOKEN"] != "env-token-value" {
 			t.Errorf("TOKEN = %q, want %q", cfg.ProviderConfig["TOKEN"], "env-token-value")
@@ -622,7 +622,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 		// Set env var to point to file
 		os.Setenv(prefix+"TOKEN_FILE", secretFile)
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		if cfg.ProviderConfig["TOKEN"] != "file-secret-token" {
 			t.Errorf("TOKEN = %q, want %q", cfg.ProviderConfig["TOKEN"], "file-secret-token")
@@ -641,7 +641,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 			},
 		}
 
-		errs := mergeProviderEnvOverrides(cfg)
+		errs := applyProviderEnv(cfg)
 		if len(errs) != 1 || !strings.Contains(errs[0].Error(), prefix+"TOKEN_FILE") {
 			t.Fatalf("merge errors = %v, want TOKEN_FILE error", errs)
 		}
@@ -665,7 +665,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 			},
 		}
 
-		if errs := mergeProviderEnvOverrides(cfg); len(errs) != 0 {
+		if errs := applyProviderEnv(cfg); len(errs) != 0 {
 			t.Fatalf("merge errors = %v", errs)
 		}
 		if got := cfg.ProviderConfig["TOKEN"]; got != "" {
@@ -691,7 +691,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 		// Set env var override
 		os.Setenv(prefix+"TARGET", "192.168.1.1")
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		if cfg.Target != "192.168.1.1" {
 			t.Errorf("Target = %q, want %q", cfg.Target, "192.168.1.1")
@@ -715,7 +715,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 
 		os.Setenv(prefix+"TTL", "60")
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		if cfg.TTL != 60 {
 			t.Errorf("TTL = %d, want %d", cfg.TTL, 60)
@@ -740,7 +740,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 
 		os.Setenv(prefix+"MODE", "authoritative")
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		if cfg.Mode != provider.ModeAuthoritative {
 			t.Errorf("Mode = %q, want %q", cfg.Mode, provider.ModeAuthoritative)
@@ -771,7 +771,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 			},
 		}
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		// All values should remain unchanged
 		if cfg.ProviderConfig["TOKEN"] != "yaml-token" {
@@ -803,7 +803,7 @@ func TestMergeProviderEnvOverrides(t *testing.T) {
 
 		os.Setenv(prefix+"TOKEN", "new-token")
 
-		mergeProviderEnvOverrides(cfg)
+		applyProviderEnv(cfg)
 
 		if cfg.ProviderConfig == nil {
 			t.Error("ProviderConfig should be initialized")
@@ -988,19 +988,55 @@ func TestLoadInstanceConfig_UniFiFields(t *testing.T) {
 	os.Setenv(prefix+"URL", "https://192.168.1.1")
 	os.Setenv(prefix+"API_KEY_FILE", keyFile)
 	os.Setenv(prefix+"SITE", "branch")
+	os.Setenv(prefix+"STATE_DIR", "/var/lib/dnsweaver")
 	os.Setenv(prefix+"TARGET", "192.0.2.100")
 	os.Setenv(prefix+"DOMAINS", "*.example.com")
 	defer os.Unsetenv(prefix + "API_KEY_FILE")
 	defer os.Unsetenv(prefix + "SITE")
+	defer os.Unsetenv(prefix + "STATE_DIR")
 
 	cfg, errs := loadInstanceConfig(instanceName, 300)
 	if len(errs) > 0 {
 		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if got := cfg.ProviderConfig["STATE_DIR"]; got != "/var/lib/dnsweaver" {
+		t.Errorf("ProviderConfig[STATE_DIR] = %q, want %q", got, "/var/lib/dnsweaver")
 	}
 	if got := cfg.ProviderConfig["API_KEY"]; got != "file-api-key" {
 		t.Errorf("ProviderConfig[API_KEY] = %q, want %q (from _FILE)", got, "file-api-key")
 	}
 	if got := cfg.ProviderConfig["SITE"]; got != "branch" {
 		t.Errorf("ProviderConfig[SITE] = %q, want %q", got, "branch")
+	}
+}
+
+// AdGuard Home needs a directory it shares with dnsweaver, and most people
+// configure dnsweaver from the environment.
+func TestLoadInstanceConfig_AdGuardFilterSettings(t *testing.T) {
+	const instanceName = "adguard-filter-env"
+	want := map[string]string{
+		"FILTER_DIR":         "/shared/adguard-filters",
+		"FILTER_FILE":        "mine.txt",
+		"FILTER_ADGUARD_DIR": "/opt/adguardhome/work/userfilters",
+	}
+	clearInstanceEnv(t, instanceName)
+	prefix := envPrefix(instanceName)
+	for name, value := range map[string]string{
+		"TYPE": "adguard", "URL": "http://adguard.example.com:3000", "TARGET": "192.0.2.100", "DOMAINS": "*.example.com",
+	} {
+		t.Setenv(prefix+name, value)
+	}
+	for name, value := range want {
+		t.Setenv(prefix+name, value)
+	}
+
+	cfg, errs := loadInstanceConfig(instanceName, 300)
+	if len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	for name, value := range want {
+		if got := cfg.ProviderConfig[name]; got != value {
+			t.Errorf("ProviderConfig[%s] = %q, want %q", name, got, value)
+		}
 	}
 }

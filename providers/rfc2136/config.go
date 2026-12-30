@@ -23,8 +23,10 @@ const (
 // Config holds RFC 2136 provider configuration.
 // This wraps dnsupdate.Config and adds provider-specific settings.
 type Config struct {
+	dnsupdate.TransportConfig
+
 	// Server is the DNS server address in host:port format (required).
-	// If port is omitted, defaults to 53.
+	// If port is omitted, defaults to 853 for TLS and 53 otherwise.
 	Server string
 
 	// Zone is the DNS zone to update (required).
@@ -56,6 +58,9 @@ type Config struct {
 // Validate checks that all required configuration is present and valid.
 func (c *Config) Validate() error {
 	var errs []string
+	if err := c.TransportConfig.Validate(c.Server, c.UseTCP); err != nil {
+		errs = append(errs, err.Error())
+	}
 
 	if c.Server == "" {
 		errs = append(errs, "SERVER is required")
@@ -98,13 +103,14 @@ func (c *Config) Validate() error {
 // ToDNSUpdateConfig converts this config to dnsupdate.Config.
 func (c *Config) ToDNSUpdateConfig() *dnsupdate.Config {
 	return &dnsupdate.Config{
-		Server:        c.Server,
-		Zone:          c.Zone,
-		TSIGKeyName:   c.TSIGKeyName,
-		TSIGSecret:    c.TSIGSecret,
-		TSIGAlgorithm: c.TSIGAlgorithm,
-		Timeout:       time.Duration(c.Timeout) * time.Second,
-		UseTCP:        c.UseTCP,
+		TransportConfig: c.TransportConfig,
+		Server:          c.Server,
+		Zone:            c.Zone,
+		TSIGKeyName:     c.TSIGKeyName,
+		TSIGSecret:      c.TSIGSecret,
+		TSIGAlgorithm:   c.TSIGAlgorithm,
+		Timeout:         time.Duration(c.Timeout) * time.Second,
+		UseTCP:          c.UseTCP,
 	}
 }
 
@@ -121,7 +127,10 @@ func (c *Config) ToDNSUpdateConfig() *dnsupdate.Config {
 //   - TSIG_SECRET: TSIG secret (supports _FILE suffix for Docker secrets)
 //   - TSIG_ALGORITHM: TSIG algorithm (default: hmac-sha256)
 //   - TIMEOUT: Timeout in seconds (default: 10)
-//   - USE_TCP: Force TCP transport (default: false)
+//   - TRANSPORT: udp, tcp or tls (default: udp)
+//   - USE_TLS: compatibility alias for downstream builds
+//   - TLS_CA_FILE, TLS_SERVER_NAME, TLS_MIN_VERSION: verified TLS settings
+//   - USE_TCP: legacy TCP selection when TRANSPORT is omitted
 //   - TTL: Default TTL for records (default: 300)
 func LoadConfig(instanceName string) (*Config, error) {
 	prefix := envPrefix(instanceName)
@@ -147,11 +156,15 @@ func LoadConfig(instanceName string) (*Config, error) {
 
 	// Parse use_tcp
 	useTCPVar := settings.UseTCP.EnvName(prefix)
-	useTCP, err := settings.UseTCP.Read(useTCPVar, getEnv(useTCPVar), config.UseTCP)
+	useTCP, err := settings.UseTCP.ReadStrict(useTCPVar, getEnv(useTCPVar), config.UseTCP)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
 	config.UseTCP = useTCP
+	config.TransportConfig, err = dnsupdate.TransportFromEnv(prefix)
+	if err != nil {
+		return nil, err
+	}
 
 	// Parse TTL
 	if ttlStr := getEnv(prefix + "TTL"); ttlStr != "" {
@@ -174,7 +187,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 // configuration that was already parsed from environment variables.
 //
 // Required keys: SERVER, ZONE
-// Optional keys: TSIG_KEY_NAME, TSIG_SECRET, TSIG_ALGORITHM, TIMEOUT, USE_TCP, TTL
+// Optional keys: TSIG_KEY_NAME, TSIG_SECRET, TSIG_ALGORITHM, TIMEOUT, TRANSPORT, TLS_CA_FILE, TLS_SERVER_NAME, TLS_MIN_VERSION, USE_TCP, TTL
 func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Config, error) {
 	config := &Config{
 		Server:        configMap["SERVER"],
@@ -196,11 +209,15 @@ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Confi
 	}
 
 	// Parse use_tcp
-	useTCP, err := settings.UseTCP.Read(settings.UseTCP.Name, configMap[settings.UseTCP.Name], config.UseTCP)
+	useTCP, err := settings.UseTCP.ReadStrict(settings.UseTCP.Name, configMap[settings.UseTCP.Name], config.UseTCP)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
 	config.UseTCP = useTCP
+	config.TransportConfig, err = dnsupdate.TransportFromMap(configMap)
+	if err != nil {
+		return nil, err
+	}
 
 	// Parse TTL
 	if ttlStr, ok := configMap["TTL"]; ok && ttlStr != "" {

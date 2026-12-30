@@ -13,6 +13,7 @@ import (
 //	POST /api/unbound/settings/searchHostOverride
 //	POST /api/unbound/settings/addHostOverride
 //	POST /api/unbound/settings/delHostOverride/{uuid}
+//	POST /api/unbound/settings/setHostOverride/{uuid}
 //	POST /api/unbound/service/reconfigure
 //
 // Add payload wraps the host in a top-level "host" key:
@@ -29,6 +30,14 @@ func (unboundEngine) ReconfigurePath() string { return "/api/unbound/service/rec
 
 func (unboundEngine) DelPath(uuid string) string {
 	return "/api/unbound/settings/delHostOverride/" + uuid
+}
+
+func (unboundEngine) SetPath(uuid string) string {
+	return "/api/unbound/settings/setHostOverride/" + uuid
+}
+
+func (unboundEngine) EncodeDescriptionPayload(description string) ([]byte, error) {
+	return json.Marshal(map[string]map[string]string{"host": {"description": description}})
 }
 
 // unboundHostPayload is the JSON body shape OPNsense's Unbound API expects.
@@ -64,11 +73,6 @@ func (unboundEngine) EncodeAddPayload(rec hostRecord) ([]byte, error) {
 	})
 }
 
-// unboundSearchResponse mirrors the OPNsense grid response shape.
-type unboundSearchResponse struct {
-	Rows []unboundSearchRow `json:"rows"`
-}
-
 type unboundSearchRow struct {
 	UUID        string `json:"uuid"`
 	Enabled     string `json:"enabled"`
@@ -80,17 +84,13 @@ type unboundSearchRow struct {
 }
 
 func (unboundEngine) DecodeSearchResponse(body []byte) ([]hostRecord, error) {
-	var resp unboundSearchResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	rows, err := decodeSearchRows[unboundSearchRow](body)
+	if err != nil {
 		return nil, fmt.Errorf("decoding unbound search response: %w", err)
 	}
-	// A failed API envelope must not become an authoritative empty inventory.
-	if resp.Rows == nil {
-		return nil, fmt.Errorf("unbound search response is missing the rows array")
-	}
 
-	records := make([]hostRecord, 0, len(resp.Rows))
-	for _, row := range resp.Rows {
+	records := make([]hostRecord, 0, len(rows))
+	for _, row := range rows {
 		// OPNsense sometimes returns the RR name with a trailing description,
 		// e.g. "A (IPv4 Address)". Trim to the token to normalize.
 		rrType := strings.TrimSpace(row.RR)

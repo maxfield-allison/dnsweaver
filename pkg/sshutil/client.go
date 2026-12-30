@@ -213,16 +213,17 @@ func (c *Client) buildSSHConfig() (*ssh.ClientConfig, error) {
 		return nil, fmt.Errorf("building auth methods: %w", err)
 	}
 
-	hostKeyCallback, err := c.buildHostKeyCallback()
+	hostKeyCallback, hostKeyAlgorithms, err := c.buildHostKeyCallback()
 	if err != nil {
 		return nil, fmt.Errorf("building host key callback: %w", err)
 	}
 
 	return &ssh.ClientConfig{
-		User:            c.config.User,
-		Auth:            authMethods,
-		HostKeyCallback: hostKeyCallback,
-		Timeout:         c.config.GetTimeout(),
+		User:              c.config.User,
+		Auth:              authMethods,
+		HostKeyCallback:   hostKeyCallback,
+		HostKeyAlgorithms: hostKeyAlgorithms,
+		Timeout:           c.config.GetTimeout(),
 	}, nil
 }
 
@@ -288,53 +289,58 @@ func (c *Client) parsePrivateKey(keyData []byte) (ssh.Signer, error) {
 //   - StrictHostKeyChecking with no file (or "ignore") is a configuration
 //     error: strict mode cannot verify without a known_hosts file.
 //   - Otherwise verification is disabled (insecure) with a loud warning.
-func (c *Client) buildHostKeyCallback() (ssh.HostKeyCallback, error) {
+//
+// The second result is the order in which to ask the server for its host key
+// types. It is nil, the library's own order, when nothing is verified.
+func (c *Client) buildHostKeyCallback() (ssh.HostKeyCallback, []string, error) {
 	path := c.config.HostKeyCallback
 
 	// An explicit known_hosts file path enables verification regardless of the
 	// StrictHostKeyChecking flag. "ignore" is a sentinel handled below.
 	if path != "" && path != hostKeyCallbackIgnore {
-		cb, err := knownHostsCallback(path, c.logger)
+		cb, algorithms, err := knownHostsCallback(path, c.config.Address(), c.logger)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		c.logger.Debug("host key verification enabled via known_hosts",
 			slog.String("host", c.config.Host),
 			slog.String("known_hosts", path),
 		)
-		return cb, nil
+		return cb, algorithms, nil
 	}
 
 	// Strict checking requires a known_hosts file; without one we cannot verify.
 	if c.config.StrictHostKeyChecking {
 		if path == hostKeyCallbackIgnore {
-			return nil, errors.New("strict host key checking enabled but HOST_KEY_CALLBACK is set to 'ignore' - these settings conflict")
+			return nil, nil, errors.New("strict host key checking enabled but HOST_KEY_CALLBACK is set to 'ignore' - these settings conflict")
 		}
-		return nil, errors.New("strict host key checking enabled but no known_hosts file configured - set HOST_KEY_CALLBACK to a known_hosts file path")
+		return nil, nil, errors.New("strict host key checking enabled but no known_hosts file configured - set HOST_KEY_CALLBACK to a known_hosts file path")
 	}
 
 	// No verification configured - insecure mode with a warning.
 	c.logger.Warn("host key verification disabled - this is insecure",
 		slog.String("host", c.config.Host),
 	)
-	return ssh.InsecureIgnoreHostKey(), nil //nolint:gosec // User explicitly requested skip
+	return ssh.InsecureIgnoreHostKey(), nil, nil //nolint:gosec // User explicitly requested skip
 }
 
 // knownHostsCallback builds an ssh.HostKeyCallback that verifies the remote
 // host key against an OpenSSH-format known_hosts file. Errors are wrapped to
 // distinguish an unknown host from a key mismatch (the latter is a strong
 // signal of a man-in-the-middle attack or a legitimately rotated host key).
-func knownHostsCallback(path string, logger *slog.Logger) (ssh.HostKeyCallback, error) {
+// It also returns the host key algorithms to ask address for, see
+// hostKeyAlgorithms.
+func knownHostsCallback(path, address string, logger *slog.Logger) (ssh.HostKeyCallback, []string, error) {
 	if _, err := os.Stat(path); err != nil {
-		return nil, fmt.Errorf("known_hosts file %q: %w", path, err)
+		return nil, nil, fmt.Errorf("known_hosts file %q: %w", path, err)
 	}
 
 	base, err := knownhosts.New(path)
 	if err != nil {
-		return nil, fmt.Errorf("loading known_hosts file %q: %w", path, err)
+		return nil, nil, fmt.Errorf("loading known_hosts file %q: %w", path, err)
 	}
 
-	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+	verify := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		err := base(hostname, remote, key)
 		if err == nil {
 			return nil
@@ -354,7 +360,8 @@ func knownHostsCallback(path string, logger *slog.Logger) (ssh.HostKeyCallback, 
 			return fmt.Errorf("host key verification failed for %s: host is not present in known_hosts %q: %w", hostname, path, err)
 		}
 		return fmt.Errorf("host key verification failed for %s: %w", hostname, err)
-	}, nil
+	}
+	return verify, hostKeyAlgorithms(base, address), nil
 }
 
 // keepalive sends periodic keepalive messages to maintain the connection.

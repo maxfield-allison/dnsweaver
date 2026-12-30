@@ -27,10 +27,12 @@ flowchart LR
 
 | Resource | API Group | Version | Hostname Source |
 | :------- | :-------- | :------ | :-------------- |
-| Ingress | `networking.k8s.io` | `v1` | `.spec.rules[].host` |
+| Ingress | `networking.k8s.io` | `v1` | `.spec.rules[].host` and `.spec.tls[].hosts[]` |
 | IngressRoute | `traefik.io` | `v1alpha1` | `Host()` matcher in `.spec.routes[].match` |
 | HTTPRoute | `gateway.networking.k8s.io` | `v1` | `.spec.hostnames[]` |
-| Service | _(core)_ | `v1` | LoadBalancer ingress hostnames, ExternalName |
+| Service | _(core)_ | `v1` | `external-dns.alpha.kubernetes.io/hostname`, `dnsweaver.dev/hostname`, `dnsweaver.dev/hostnames` annotations |
+
+Ingress, IngressRoute and HTTPRoute are watched by default. Service watching is off by default: set `DNSWEAVER_K8S_WATCH_SERVICES=true` or `kubernetes.watch_services: true`.
 
 ## Configuration
 
@@ -65,10 +67,11 @@ The Kubernetes source reads `dnsweaver.dev/*` annotations from resources to over
 | Annotation | Type | Default | Description |
 | :--------- | :--- | :------ | :---------- |
 | `dnsweaver.dev/enabled` | `bool` | `true` | Set to `"false"` to skip this resource entirely |
-| `dnsweaver.dev/record-type` | `string` | _(from provider)_ | Override record type: `A`, `AAAA`, `CNAME`, `SRV`, `TXT` |
+| `dnsweaver.dev/record-type` | `string` | _(from provider)_ | Override record type: `A`, `AAAA`, `CNAME`, `TXT`. For SRV or MX, use `dnsweaver.dev/records.<name>.*` with the `dnsweaver` source |
 | `dnsweaver.dev/target` | `string` | _(from provider)_ | Override DNS target (IP or hostname) |
 | `dnsweaver.dev/ttl` | `int` | _(from provider)_ | Override TTL in seconds |
 | `dnsweaver.dev/provider` | `string` | _(auto-matched)_ | Route to a specific DNS provider by name |
+| `dnsweaver.dev/instances` | `string` | _(all eligible)_ | Comma-separated provider instances that receive the resource's hostnames. See [Multiple Instances](../configuration/multi-instance.md) |
 | `dnsweaver.dev/proxied` | `bool` | _(from provider)_ | Enable Cloudflare proxy for this record |
 | `dnsweaver.dev/adopt` | `bool` | _(from provider/global policy)_ | Enable or disable existing-record adoption for every hostname on this resource. Enabling requires the matching provider's `ADOPT_EXISTING_ALLOW_OVERRIDES` gate. Disabling is always honored. |
 
@@ -78,8 +81,14 @@ The Kubernetes source reads `dnsweaver.dev/*` annotations from resources to over
 - **`dnsweaver.dev/enabled`** defaults to `true` when absent; explicitly set `"false"` to exclude a resource
 - **RecordHints are per-hostname** — all hostnames from a resource inherit the same annotations
 - **Provider matching** — if `dnsweaver.dev/provider` is set, only that provider handles the record; otherwise, normal domain-matching applies
-- **Multiple sources** — if both `dnsweaver` and `kubernetes` sources are enabled, annotations are processed by both (the dnsweaver source converts `dnsweaver.dev/*` annotations to its native label format)
+- **Multiple sources** — the `kubernetes` source reads hostnames from Kubernetes resources and applies the override annotations above. The `dnsweaver` source reads `dnsweaver.dev/hostname`, `dnsweaver.dev/hostnames` and named records under `dnsweaver.dev/records.*`. On its own, the native source supports `ttl` and `proxied` on simple hostnames and uses per-record settings for named records. When both sources discover the same simple hostname on the same Kubernetes resource, an explicit `dnsweaver.dev/provider` annotation governs the duplicate regardless of source order. Named records keep their own routing. This rule applies only to Kubernetes resources discovered by both sources.
 - **`dnsweaver.dev/proxied` applies to existing records too**: changing the annotation (or the Cloudflare instance's `PROXIED` default) updates a record that already exists on the next reconciliation, rather than only taking effect on creation
+
+### Upgrading with both sources enabled
+
+Before upgrading, inventory the existing DNS records and their ownership markers on each provider. Run the new version with `DNSWEAVER_DRY_RUN=true` against your configuration and review the planned changes for names restricted by `dnsweaver.dev/provider`. Use the inventory to check the actual answer and ownership at the intended provider.
+
+If an earlier version wrote the same hostname to another provider, orphan cleanup may retire the exact record it owns there and its ownership marker once DNSweaver verifies the intended destination. Ownership and provider checks still apply, and incomplete discovery can hold cleanup. With `DNSWEAVER_CLEANUP_ORPHANS=false`, the old record and marker remain. See [Multiple Instances](../configuration/multi-instance.md) for ownership and route change limits.
 
 ### Examples
 
@@ -163,14 +172,14 @@ spec:
 
 ## Router Attribution
 
-Each extracted hostname includes a router identifier for debugging and ownership tracking:
+Each extracted hostname includes a router identifier for debugging:
 
 | Resource Type | Router Format | Example |
 | :------------ | :------------ | :------ |
-| Ingress | `Ingress:namespace/name` | `Ingress:default/my-app` |
-| IngressRoute | `IngressRoute:namespace/name` | `IngressRoute:traefik/dashboard` |
-| HTTPRoute | `HTTPRoute:namespace/name` | `HTTPRoute:gateway/api-route` |
-| Service | `Service:namespace/name` | `Service:default/my-svc` |
+| Ingress | `ingress:namespace/name` | `ingress:default/my-app` |
+| IngressRoute | `ingressroute:namespace/name` | `ingressroute:traefik/dashboard` |
+| HTTPRoute | `httproute:namespace/name` | `httproute:gateway/api-route` |
+| Service | `k8s-service:namespace/name` | `k8s-service:default/my-svc` |
 
 ## Filtering
 
@@ -180,7 +189,9 @@ Limit watching to specific namespaces:
 
 ```yaml
 kubernetes:
-  namespaces: "production,staging"
+  namespaces:
+    - production
+    - staging
 ```
 
 ### Label Selector

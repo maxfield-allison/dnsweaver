@@ -242,6 +242,9 @@ func (c *Client) once(ctx context.Context, method, reqURL string, payload []byte
 		reader = bytes.NewReader(payload)
 	}
 
+	if method != http.MethodGet {
+		ctx = provider.TraceWrite(ctx)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, reader)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("creating request: %w", err)
@@ -254,13 +257,13 @@ func (c *Client) once(ctx context.Context, method, reqURL string, payload []byte
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%w: %w", provider.ErrProviderUnavailable, err)
+		return nil, 0, 0, provider.Unanswered(ctx, fmt.Errorf("%w: %w", provider.ErrProviderUnavailable, err))
 	}
 	defer resp.Body.Close()
 
 	respBody, err := httputil.ReadBody(resp, 0)
 	if err != nil {
-		return nil, resp.StatusCode, 0, fmt.Errorf("reading response body: %w", err)
+		return nil, resp.StatusCode, 0, provider.Unanswered(ctx, fmt.Errorf("reading response body: %w", err))
 	}
 
 	return respBody, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
@@ -292,7 +295,7 @@ func (c *Client) Ping(ctx context.Context) (string, error) {
 func (c *Client) ResolveSiteID(ctx context.Context, name string) (string, error) {
 	sites, err := listAll[site](ctx, c, "/sites")
 	if err != nil {
-		return "", fmt.Errorf("listing sites: %w", err)
+		return "", fmt.Errorf("listing sites: %w", provider.ReadFailed(err))
 	}
 
 	available := make([]string, 0, len(sites))
@@ -336,7 +339,7 @@ func (c *Client) ListDNSPolicies(ctx context.Context, siteID string) ([]dnsPolic
 
 	policies, err := listAll[dnsPolicy](ctx, c, path)
 	if err != nil {
-		return nil, fmt.Errorf("listing DNS policies: %w", err)
+		return nil, fmt.Errorf("listing DNS policies: %w", provider.ReadFailed(err))
 	}
 
 	c.logger.Debug("listed DNS policies",

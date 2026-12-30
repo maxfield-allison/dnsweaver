@@ -69,7 +69,8 @@ type testMockProvider struct {
 	listErr      error
 	createFn     func(ctx context.Context, r provider.Record) error
 	deleteFn     func(ctx context.Context, r provider.Record) error
-	capabilities *provider.Capabilities // nil = default (supports everything)
+	capabilities *provider.Capabilities       // nil = default (supports everything)
+	provenance   provider.InsertionProvenance // zero = conditional where insertion is supported
 
 	// identity, when non-nil, is returned from Identity() so the mock
 	// participates in per-identity precedence (issue #88). When nil the
@@ -346,4 +347,32 @@ func testLogger() *slog.Logger {
 //nolint:unused // Reserved for future pointer-based hostname tests
 func hostnamePtr(name, src string) *source.Hostname {
 	return &source.Hostname{Name: name, Source: src}
+}
+
+// reconcileDesiredSet runs one compiled set through the same member diff the
+// full cycle uses, with discovery complete and removals allowed.
+func (r *Reconciler) reconcileDesiredSet(ctx context.Context, set *desiredRecordSet, cache *recordCache, previous []provider.Record) []Action {
+	actions, _ := r.reconcileDesiredSetWithState(ctx, set, cache, previous, true, true)
+	return actions
+}
+
+// reconcileClaim sends one claim through the live path: compile its routes, then
+// reconcile each resulting set with discovery complete. A nil cache is built
+// from the providers, as a full cycle does.
+func (r *Reconciler) reconcileClaim(ctx context.Context, claim *source.Hostname, cache *recordCache) []Action {
+	compiled := r.compileDesiredRecordSets([]*source.Hostname{claim})
+	if cache == nil {
+		cache = newRecordCache(ctx, r.providers, r.logger)
+	}
+	actions := append([]Action(nil), compiled.Skipped...)
+	for _, set := range compiled.Sets {
+		setActions, _ := r.reconcileDesiredSetWithState(ctx, set, cache, nil, true, true)
+		actions = append(actions, setActions...)
+	}
+	return actions
+}
+
+// newRecordCache reads the records of all providers, as a preview does.
+func newRecordCache(ctx context.Context, providers *provider.Registry, logger *slog.Logger) *recordCache {
+	return buildRecordCache(ctx, providers, logger, false, nil)
 }

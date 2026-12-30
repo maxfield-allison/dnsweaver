@@ -1,6 +1,6 @@
 ---
 title: UniFi Network DNS Provider
-description: Automate UniFi Network DNS records from Docker, Kubernetes, and Proxmox with dnsweaver — managed A, AAAA, CNAME, TXT, and SRV records via the official UniFi Integration API.
+description: Automate UniFi Network DNS records from Docker, Kubernetes, and Proxmox with dnsweaver, the UniFi Integration API and persistent ownership state.
 ---
 
 # UniFi Network
@@ -9,8 +9,11 @@ description: Automate UniFi Network DNS records from Docker, Kubernetes, and Pro
 
 ## Requirements
 
+!!! warning "The latest 4.0 changes have not run on a real console"
+    An earlier 4.0 build passed its trial on a real UniFi OS Server with Network 10.6.109. The changes since then, including SRV and TXT records, have run against a simulated API only. Try 4.0 on a test site first.
+
 - A **UniFi OS console** (Dream Machine, Cloud Gateway, Cloud Key) or **UniFi OS Server** (Ubiquiti's self-hosted UniFi OS for Linux)
-- UniFi Network **10.6 or later**, the oldest release this provider has been verified against. dnsweaver refuses to start against an older or unrecognized version.
+- UniFi Network **10.6 or later**, the oldest release this provider has been verified against. Against an older or unrecognized version, the instance does not start: dnsweaver logs the reason and retries.
 - A **UniFi gateway** (for example a Dream Machine, Cloud Gateway or UniFi Gateway) that serves DNS to your clients
 - An Integration API key, created under **Settings → Control Plane → Integrations → Create API Key**
 - Network reachability from dnsweaver to the console's HTTPS port
@@ -29,6 +32,8 @@ description: Automate UniFi Network DNS records from Docker, Kubernetes, and Pro
 ```yaml
 environment:
   - DNSWEAVER_INSTANCES=unifi
+  - DNSWEAVER_INSTANCE_ID=unifi-writer
+  - DNSWEAVER_UNIFI_STATE_DIR=/var/lib/dnsweaver
 
   - DNSWEAVER_UNIFI_TYPE=unifi
   - DNSWEAVER_UNIFI_URL=https://192.168.1.1
@@ -41,6 +46,8 @@ environment:
   - DNSWEAVER_UNIFI_DOMAINS=*.home.example.com
 ```
 
+Mount persistent storage at `/var/lib/dnsweaver` and make it writable by dnsweaver.
+
 ## Configuration Reference
 
 | Variable | Required | Default | Description |
@@ -52,9 +59,10 @@ environment:
 | `SITE` | No | `default` | Site `internalReference` (as shown in the console URL) or site UUID; letters, digits, `-` and `_` only |
 | `ZONE` | No | - | DNS zone for record filtering |
 | `TTL` | No | `300` | TTL for A, AAAA, and CNAME records (TXT and SRV have no TTL on UniFi) |
-| `RECORD_TYPE` | Yes | - | `A`, `AAAA`, or `CNAME` |
-| `TARGET` | Yes | - | Record value (IP or hostname) |
-| `DOMAINS` | Yes | - | Glob patterns to match |
+| `STATE_DIR` | For new workload records | - | A directory dnsweaver can write to that survives a restart. dnsweaver keeps the IDs of the policies it creates there. See [Proving which policies dnsweaver created](#proving-which-policies-dnsweaver-created). |
+| `RECORD_TYPE` | No | `A` | `A`, `AAAA`, or `CNAME` |
+| `TARGET` | Yes, unless `TARGET_MODE` is set | - | Record value (IP or hostname) |
+| `DOMAINS` | Yes, or `DOMAINS_REGEX` | - | Glob patterns to match |
 | `EXCLUDE_DOMAINS` | No | - | Patterns to exclude |
 
 ## Record Types
@@ -88,24 +96,67 @@ Points hostnames to another hostname:
 
 ### SRV and TXT Records
 
-SRV records are created from workload labels (see [Native Labels](../sources/native-labels.md#srv-record-minecraft-server)). UniFi stores SRV records as separate service, protocol, and domain fields, so the hostname must have the standard `_service._proto.domain` form, for example `_minecraft._tcp.home.example.com`.
-
-TXT records are used for [ownership tracking](#capabilities-and-limitations) and are managed automatically.
+Use [native labels](../sources/native-labels.md) to declare SRV and workload TXT policies.
+With a persistent state directory, dnsweaver saves the ID of each policy it creates
+and uses it to track the policy across restarts.
 
 ## Capabilities and Limitations
 
-UniFi's Integration API supports TXT records, so dnsweaver uses its standard `_dnsweaver.*` ownership records here. Managed mode works fully: orphan cleanup only ever removes records dnsweaver created, and records you add by hand in the console are left alone.
+UniFi's Integration API supports TXT records, so dnsweaver uses its standard `_dnsweaver.*` ownership records here. The ID file records which workload policies dnsweaver created. Managed cleanup uses that evidence to identify them.
 
 | Feature | UniFi Network | Notes |
 |---------|:-------------:|-------|
 | A records | ✅ | |
 | AAAA records | ✅ | |
 | CNAME records | ✅ | |
-| SRV records | ✅ | Hostname must be `_service._proto.domain` |
-| TXT records | ✅ | Ownership tracking supported |
+| SRV records | ✅ | Service discovery |
+| TXT records | ✅ | Workload records and ownership tracking |
 | Per-record TTL | ⚡ | A, AAAA, and CNAME only; TXT and SRV have no TTL on UniFi and report the instance `TTL` |
-| Native update | ✅ | Records are replaced in place via `PUT` |
+| Native update | ✅ | The API supports `PUT`. A CNAME target change deletes the old policy, then creates the new one. |
 | Ownership tracking | ✅ | Standard `_dnsweaver.*` TXT records |
+
+## Proving which policies dnsweaver created
+
+A DNS policy has no comment or description field, so the console cannot hold a marker beside the
+record. dnsweaver instead keeps the ID the console returns when it creates a policy, in a small
+file under `STATE_DIR` named `dnsweaver-unifi-<instance ID>-<site digest>.ids.json`. A policy is
+dnsweaver's only while that file names its ID and the policy still reads as the record dnsweaver
+wrote. After a restart dnsweaver lists those policies as its own without an adoption step, so they
+qualify for cleanup when their workloads go away.
+
+- **Set `STATE_DIR` to a persistent directory** (a volume in Docker, a PersistentVolumeClaim in
+  Kubernetes). Keep the existing instance ID and state directory across restarts and upgrades.
+  Use distinct, stable IDs for independent writers. Without
+  `STATE_DIR`, dnsweaver adds no new workload records and logs
+  each one as held. This hold is new in 4.0: 3.x created them. Records that 3.x created are still
+  managed through their TXT ownership records.
+- **Keep the ID that created the state file.** An unset `DNSWEAVER_INSTANCE_ID` uses a file with
+  `default` in its name. A different ID selects a different file, so dnsweaver cannot use the
+  original file to prove ownership of those policies. Keep the original ID and file to retain that
+  proof. If you already changed the ID, see the
+  [state-file rollback steps](../upgrading/4.0.md#keep-the-unifi-and-ovhcloud-state-file-with-its-instance-id).
+- **A delete reads the policy first.** The console offers no delete that checks the policy's
+  content, so dnsweaver reads the site's policies right before the delete and removes by ID only
+  while the policy is still the record it was asked to remove. A policy someone repoints in that
+  moment is left alone; a policy someone repoints in the single request between the read and the
+  delete is the one case this cannot close.
+- **A lost reply can leave an unowned policy.** If a create reaches the console but its reply does
+  not reach dnsweaver, or dnsweaver stops before it writes the ID, the console holds a policy
+  dnsweaver cannot show it wrote. If the provider finds a duplicate during a create, it can log
+  `leaving it unowned`. With ownership tracking on, in managed or additive mode, the
+  [`dnsweaver_records_unowned` gauge](../observability.md#reconciliation) counts the policy while a
+  workload still wants it. Check the policy in the console. If dnsweaver should manage it, remove it
+  by hand so dnsweaver can recreate it.
+- **Known issue: the console's duplicate check is not atomic.** The console refuses a create for a
+  record that already exists. Two writers that create the same record at the same moment can both
+  succeed, which leaves duplicate policies. This was observed on Network 10.6.109 with 2 and 8
+  concurrent writers. Instances that manage different hostnames never create the same record, so
+  they are not affected. Each instance owns only the policies it created. If dnsweaver lists two
+  policies for the same record, cleanup can leave both in place even if it saved one of their IDs.
+- **If the ID file cannot be read** (a file from another instance, a damaged file or an unusable
+  directory), dnsweaver creates nothing and reports that ownership is unknown, so no removals run
+  until it is fixed. Move a damaged file aside after reviewing it.
+- The ID file tracks A, AAAA, CNAME, SRV and workload TXT policies. Ownership metadata stays in DNS.
 
 !!! info "What dnsweaver will and won't touch"
     - Only policies the console marks as **user-defined** are managed. Entries the console derives from clients, devices, or other settings, and any policy with no reported origin, are never listed, updated or deleted, even in authoritative mode.
@@ -128,7 +179,8 @@ UniFi's Integration API supports TXT records, so dnsweaver uses its standard `_d
 # Write-only — no deletions
 - DNSWEAVER_UNIFI_MODE=additive
 
-# Full control — deletes any user-defined record in scope, use on a dedicated subdomain
+# Authoritative — at names dnsweaver manages, also deletes undeclared records of the managed type,
+# except TXT values it does not own
 - DNSWEAVER_UNIFI_MODE=authoritative
 ```
 
@@ -140,8 +192,10 @@ Each provider instance targets one site. dnsweaver resolves `SITE` to the site's
 
 ```yaml
 - DNSWEAVER_INSTANCES=unifi-main,unifi-branch
+- DNSWEAVER_INSTANCE_ID=unifi-writer
 
 - DNSWEAVER_UNIFI_MAIN_TYPE=unifi
+- DNSWEAVER_UNIFI_MAIN_STATE_DIR=/var/lib/dnsweaver
 - DNSWEAVER_UNIFI_MAIN_URL=https://192.168.1.1
 - DNSWEAVER_UNIFI_MAIN_API_KEY_FILE=/run/secrets/unifi_api_key
 - DNSWEAVER_UNIFI_MAIN_SITE=default
@@ -149,6 +203,7 @@ Each provider instance targets one site. dnsweaver resolves `SITE` to the site's
 - DNSWEAVER_UNIFI_MAIN_TARGET=192.168.1.100
 
 - DNSWEAVER_UNIFI_BRANCH_TYPE=unifi
+- DNSWEAVER_UNIFI_BRANCH_STATE_DIR=/var/lib/dnsweaver
 - DNSWEAVER_UNIFI_BRANCH_URL=https://192.168.1.1
 - DNSWEAVER_UNIFI_BRANCH_API_KEY_FILE=/run/secrets/unifi_api_key
 - DNSWEAVER_UNIFI_BRANCH_SITE=branch
@@ -158,16 +213,23 @@ Each provider instance targets one site. dnsweaver resolves `SITE` to the site's
 
 ## Docker Deployment
 
+Create `./dnsweaver-state` on the host before starting the container. Grant the container user
+(UID 1000 by default) read, write and directory traversal access so it can lock and replace the
+ledger. Preserve this directory across container replacements. Mount your console CA bundle and
+use a URL whose host matches the certificate.
+
 ```yaml
 services:
   dnsweaver:
-    image: maxamill/dnsweaver:v3
+    image: ${DNSWEAVER_IMAGE:?Set the dnsweaver 4.0 image}
     environment:
       - DNSWEAVER_INSTANCES=unifi
+      - DNSWEAVER_INSTANCE_ID=unifi-writer
+      - DNSWEAVER_UNIFI_STATE_DIR=/var/lib/dnsweaver
       - DNSWEAVER_UNIFI_TYPE=unifi
       - DNSWEAVER_UNIFI_URL=https://192.168.1.1
       - DNSWEAVER_UNIFI_API_KEY_FILE=/run/secrets/unifi_api_key
-      - DNSWEAVER_UNIFI_TLS_SKIP_VERIFY=true
+      - DNSWEAVER_UNIFI_TLS_CA_FILE=/etc/dnsweaver/unifi-ca.pem
       - DNSWEAVER_UNIFI_MODE=managed
       - DNSWEAVER_UNIFI_RECORD_TYPE=A
       - DNSWEAVER_UNIFI_TARGET=192.168.1.100
@@ -176,6 +238,8 @@ services:
       - unifi_api_key
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./dnsweaver-state:/var/lib/dnsweaver
+      - ./unifi-ca.pem:/etc/dnsweaver/unifi-ca.pem:ro
 
 secrets:
   unifi_api_key:
@@ -184,7 +248,7 @@ secrets:
 
 ## TLS Configuration
 
-UniFi consoles present a self-signed certificate by default. dnsweaver supports the unified TLS surface used by every HTTP provider:
+UniFi consoles present a self-signed certificate by default. dnsweaver supports the unified TLS surface used by every HTTP provider except Route 53:
 
 | Env key | Purpose |
 |---------|---------|

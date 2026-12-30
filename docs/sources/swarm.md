@@ -14,7 +14,7 @@ Docker Swarm mode provides service discovery across a cluster. dnsweaver integra
 | Labels on | Containers | Services |
 | Watch events | Container start/stop | Service create/update/remove |
 | Replicas | 1 container | Multiple tasks |
-| DNS target | Container IP or gateway | Service VIP or ingress |
+| DNS target | Provider `TARGET`, or a native label override | Provider `TARGET`, or a native label override |
 
 ## Enabling Swarm Mode
 
@@ -27,17 +27,17 @@ environment:
 
 ## Swarm Service Labels
 
-Labels must be on the **service definition**, not deploy labels:
+Put hostname labels under `deploy.labels` in a Swarm stack. dnsweaver reads
+the service's `Spec.Labels`. Top-level `labels` under a Compose service
+apply to its task containers.
 
 ```yaml
 services:
   myapp:
     image: myapp:latest
-    labels:  # ✅ Service labels (top-level)
-      - "traefik.http.routers.myapp.rule=Host(`app.example.com`)"
     deploy:
-      labels:  # ❌ Deploy labels (not read by dnsweaver)
-        - "some.deploy.label=value"
+      labels:
+        - "traefik.http.routers.myapp.rule=Host(`app.example.com`)"
 ```
 
 ## Target Configuration
@@ -140,100 +140,63 @@ Running multiple instances could cause duplicate record creation or deletion rac
 When a Swarm service is updated:
 
 1. dnsweaver detects the update event
-2. Compares old vs new labels
-3. Removes records for deleted hostnames
-4. Creates records for new hostnames
-5. Updates records if target changes
+2. After a short debounce, runs a full reconciliation
+3. Creates records for new hostnames and updates records whose target changed
+4. Removes records for deleted hostnames if orphan cleanup is on and ownership allows it
 
 ## Per-Entrypoint Routing
 
-When the same Traefik router is bound to multiple `entrypoints`, dnsweaver
-emits one extraction per `(host, entrypoint)` pair. Combined with the
-per-instance `DNSWEAVER_{NAME}_ENTRYPOINTS` filter, this lets you point
-each Traefik entrypoint at a different DNS target — useful for
-split-horizon LAN/VPN setups, or any scenario where one router needs to
-resolve to different IPs depending on which listener it was published on.
-
-### Example: Split LAN / VPN Targets
-
-Two entrypoints (`webA`, `webB`) on the same Traefik router need to
-resolve `web.example.com` to different IPs:
+Set `DNSWEAVER_{NAME}_ENTRYPOINTS` to restrict a provider instance to
+specific Traefik entrypoints. For example, set
+`DNSWEAVER_LAN_ENTRYPOINTS=webA` to match claims carrying `webA`. Configure
+the provider's DNS zone, credentials and domains as usual.
 
 ```yaml
 services:
-  reverse-proxy:
-    image: traefik:v3
-    command:
-      - "--entrypoints.webA.address=:80"
-      - "--entrypoints.webB.address=:8080"
-
   myapp:
     image: myapp:latest
-    labels:
-      - "traefik.http.routers.myapp.rule=Host(`web.example.com`)"
-      - "traefik.http.routers.myapp.entrypoints=webA,webB"
-
-  dnsweaver:
-    image: maxamill/dnsweaver:v3
-    environment:
-      - DNSWEAVER_INSTANCES=lan,vpn
-      # LAN instance answers only routers bound to webA -> 192.0.2.10
-      - DNSWEAVER_LAN_TYPE=technitium
-      - DNSWEAVER_LAN_TARGET=192.0.2.10
-      - DNSWEAVER_LAN_DOMAINS=*.example.com
-      - DNSWEAVER_LAN_ENTRYPOINTS=webA
-      # VPN instance answers only routers bound to webB -> 10.99.0.10
-      - DNSWEAVER_VPN_TYPE=technitium
-      - DNSWEAVER_VPN_TARGET=10.99.0.10
-      - DNSWEAVER_VPN_DOMAINS=*.example.com
-      - DNSWEAVER_VPN_ENTRYPOINTS=webB
+    deploy:
+      labels:
+        - "traefik.http.routers.myapp.rule=Host(`web.example.com`)"
+        - "traefik.http.routers.myapp.entrypoints=webA"
 ```
 
 ### Matching Semantics
 
-- `DNSWEAVER_{NAME}_ENTRYPOINTS` accepts a comma-separated allowlist
-  (`webA,webB`). Whitespace is trimmed; empty values are ignored.
-- A router with **no** `entrypoints` label produces a wildcard extraction
-  that matches every instance regardless of `ENTRYPOINTS` filter
-  (preserves pre-1.4 behavior).
-- A router with `entrypoints=webA,webB` produces two distinct
-  extractions; each instance only receives the ones whose entrypoint is
-  in its allowlist.
-- The same `(host, entrypoint)` pair declared in multiple
-  containers/files is deduplicated.
+- The provider setting accepts a comma-separated allowlist such as
+  `webA,webB`. Whitespace is trimmed and empty values are ignored.
+- Traefik extraction can return a claim for each entrypoint. For multiple
+  bare claims for the same hostname on one workload, reconciliation
+  keeps the first entrypoint before evaluating provider filters. For a
+  single router with `entrypoints=webA,webB`, a provider restricted to
+  `webB` does not match that claim.
+- A claim without entrypoint metadata passes any entrypoint allowlist.
+  Domain filters and other provider conditions still apply.
 
 ### Traefik `asDefault` Entrypoints
 
-Traefik supports flagging entrypoints as
-[`asDefault = true`](https://doc.traefik.io/traefik/reference/install-configuration/entrypoints/#opt-asdefault).
-When set, routers without an explicit `entryPoints` declaration bind
-**only** to the `asDefault` entrypoints — not to all entrypoints.
-
-dnsweaver cannot read Traefik's static config, so the wildcard behavior
-above will silently over-publish records for unlabeled routers in this
-case. If you use `asDefault`, declare the same defaults to dnsweaver via
-the source-level setting:
+Traefik binds routers with no explicit entrypoints to the entrypoints
+marked [`asDefault = true`](https://doc.traefik.io/traefik/reference/install-configuration/entrypoints/#opt-asdefault)
+when any are configured. Set the corresponding dnsweaver defaults for
+routers that omit their entrypoints:
 
 ```yaml
 environment:
   - DNSWEAVER_SOURCE_TRAEFIK_DEFAULT_ENTRYPOINTS=webA,webC
 ```
 
-With this set, an unlabeled router fans out one extraction per default
-entrypoint — exactly mirroring what Traefik itself does — and per-instance
-`ENTRYPOINTS` filters then claim each pair as usual. Routers with explicit
-`entrypoints` labels are unaffected.
-
-Unset (default) preserves pre-1.4.2 wildcard behavior.
+These defaults supply entrypoint metadata during extraction. The same
+first-entrypoint rule applies during reconciliation. Without configured
+defaults, routers that omit entrypoints are treated as wildcards.
 
 ## Troubleshooting
 
 ### Labels Not Detected
 
-Verify labels are on the service (not deploy):
+Check that the labels from `deploy.labels` appear in the service metadata. `docker stack deploy` puts the stack name before each service name; replace `mystack` with yours.
 
 ```bash
-docker service inspect myapp --format '{{json .Spec.Labels}}'
+docker service inspect mystack_myapp --format '{{json .Spec.Labels}}'
 ```
 
 ### Socket Connection Failed
@@ -249,5 +212,5 @@ docker node ls  # Run from manager
 Check dnsweaver logs:
 
 ```bash
-docker service logs dnsweaver 2>&1 | grep -i "myapp"
+docker service logs mystack_dnsweaver 2>&1 | grep -i "myapp"
 ```

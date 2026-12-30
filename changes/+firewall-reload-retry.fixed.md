@@ -1,0 +1,1 @@
+When an OPNsense resolver reload fails because the firewall is unavailable or does not answer, dnsweaver reports the failure and retries on later reconciliations. When pfSense refuses a reload with HTTP 503, dnsweaver reports the write with an error and retries the reload on each complete reconciliation that permits writes.

@@ -1,0 +1,1 @@
+RFC 2136 now writes workload TXT values longer than 255 bytes and recognizes values containing quotes or non-ASCII characters. dnsweaver can remove a TXT value even when the server splits it into strings differently.

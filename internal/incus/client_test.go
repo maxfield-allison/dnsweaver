@@ -122,7 +122,7 @@ func TestListInstancesAllProjects(t *testing.T) {
 			t.Errorf("expected no project filter, got %q", r.URL.Query().Get("project"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[]}`))
+		_, _ = w.Write([]byte(`{"type":"sync","status":"Success","status_code":200,"metadata":[]}`))
 	}))
 	defer srv.Close()
 
@@ -132,6 +132,45 @@ func TestListInstancesAllProjects(t *testing.T) {
 	}
 	if _, err := client.ListInstances(context.Background()); err != nil {
 		t.Fatalf("ListInstances: %v", err)
+	}
+}
+
+func TestListInstancesRequiresASynchronousSuccessArray(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		wantErr    bool
+	}{
+		{"explicit empty", `{"type":"sync","status":"Success","status_code":200,"metadata":[]}`, false},
+		{"missing type", `{"status":"Success","status_code":200,"metadata":[]}`, true},
+		{"unknown type", `{"type":"async","status":"Success","status_code":200,"metadata":[]}`, true},
+		{"missing status", `{"type":"sync","status_code":200,"metadata":[]}`, true},
+		{"failure status", `{"type":"sync","status":"Failure","status_code":200,"metadata":[]}`, true},
+		{"missing status code", `{"type":"sync","status":"Success","metadata":[]}`, true},
+		{"wrong status code", `{"type":"sync","status":"Success","status_code":202,"metadata":[]}`, true},
+		{"contradictory error", `{"type":"sync","status":"Success","status_code":200,"error":"unavailable","metadata":[]}`, true},
+		{"contradictory error code", `{"type":"sync","status":"Success","status_code":200,"error_code":500,"metadata":[]}`, true},
+		{"missing metadata", `{"type":"sync","status":"Success","status_code":200}`, true},
+		{"null metadata", `{"type":"sync","status":"Success","status_code":200,"metadata":null}`, true},
+		{"wrong metadata type", `{"type":"sync","status":"Success","status_code":200,"metadata":{}}`, true},
+		{"missing instance status", `{"type":"sync","status":"Success","status_code":200,"metadata":[{"name":"web","type":"container"},{"name":"db","type":"container","status":"Running"}]}`, true},
+		{"empty instance status", `{"type":"sync","status":"Success","status_code":200,"metadata":[{"name":"web","type":"container","status":""}]}`, true},
+		{"null instance", `{"type":"sync","status":"Success","status_code":200,"metadata":[null]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			client, err := NewClient(ClientConfig{BaseURL: srv.URL})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			instances, err := client.ListInstances(t.Context())
+			if (err != nil) != tc.wantErr || len(instances) != 0 {
+				t.Fatalf("ListInstances = %v, %v; want error = %v and zero instances", instances, err, tc.wantErr)
+			}
+		})
 	}
 }
 

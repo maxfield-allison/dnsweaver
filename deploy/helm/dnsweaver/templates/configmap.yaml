@@ -24,7 +24,11 @@ data:
       kubeconfig: {{ . | quote }}
       {{- end }}
       {{- with .Values.config.kubernetes.namespaces }}
-      namespaces: {{ . | quote }}
+      {{- if kindIs "string" . }}
+      namespaces: {{ splitList "," (nospace .) | compact | toJson }}
+      {{- else }}
+      namespaces: {{ toJson . }}
+      {{- end }}
       {{- end }}
       watch_ingress: {{ .Values.config.kubernetes.watchIngress }}
       watch_ingressroute: {{ .Values.config.kubernetes.watchIngressRoute }}

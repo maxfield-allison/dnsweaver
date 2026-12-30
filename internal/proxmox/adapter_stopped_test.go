@@ -88,6 +88,38 @@ func listMetadata(t *testing.T, a *WorkloadListerAdapter) map[string]map[string]
 	return out
 }
 
+func TestListWorkloads_LXCOnlyLooksUpMissingRequestedFamilies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		version  IPVersion
+		wantIPv4 string
+		wantLive bool
+	}{
+		{name: "static IPv6", version: IPVersionIPv6},
+		{name: "dual stack needs live IPv4", version: IPVersionDual, wantIPv4: "10.0.0.9", wantLive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &stoppedFixture{
+				resources: `[{"vmid":100,"name":"web","node":"n","type":"lxc","status":"running"}]`,
+				bodies: map[string]string{
+					"/api2/json/nodes/n/lxc/100/config":     `{"net0":"name=eth0,ip=dhcp,ip6=fd00::9/64"}`,
+					"/api2/json/nodes/n/lxc/100/interfaces": `[{"name":"eth0","inet":"10.0.0.9/24"}]`,
+				},
+			}
+			_, client := newTestServer(t, f.handler(t))
+			a := NewWorkloadListerAdapter(client, AdapterConfig{IPVersion: tc.version}, testLogger())
+
+			got := listMetadata(t, a)["web"]
+			if got["ip"] != tc.wantIPv4 || got["ip6"] != "fd00::9" {
+				t.Fatalf("guest addresses = %v; want IPv4 %q and IPv6 fd00::9", got, tc.wantIPv4)
+			}
+			if called := f.requested("/interfaces"); called != tc.wantLive {
+				t.Errorf("live interfaces requested = %v, want %v", called, tc.wantLive)
+			}
+		})
+	}
+}
+
 func TestMatchesFilters_StateAllListsEveryStatus(t *testing.T) {
 	for _, filter := range []string{"all", "ALL"} {
 		a := &WorkloadListerAdapter{cfg: AdapterConfig{StateFilter: filter}}
@@ -330,10 +362,9 @@ const (
 )
 
 // A running VM whose guest agent is absent resolves from its static ipconfigN
-// through the same path a stopped VM uses. Any other agent failure fails the
-// listing, with or without a static address, so the reconciler keeps its last
-// complete snapshot. If the agent is absent and the static addresses are
-// incomplete, the listing still succeeds and dnsweaver holds this VM's names.
+// through the same path a stopped VM uses. If that fallback is unavailable,
+// the reconciler holds this guest's records while other guests can still publish.
+// Agent failures unrelated to an absent agent still fail the listing.
 func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -421,8 +452,8 @@ func TestListWorkloads_RunningVMFallsBackToStaticIPConfig(t *testing.T) {
 	}
 }
 
-// If the static config read fails after the agent is unavailable, keep this VM's
-// records and return the rest of the listing.
+// A config outage holds this guest's records. The VM may have a static address
+// that the outage hides, and treating it as absent would let orphan cleanup delete it.
 func TestListWorkloads_RunningVMConfigOutageHoldsTheGuest(t *testing.T) {
 	tests := []struct {
 		name string

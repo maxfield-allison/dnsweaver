@@ -555,6 +555,41 @@ func TestEnvFile_ResolvedTypeThatDoesNotApplyStillHidesTheSetting(t *testing.T) 
 	}
 }
 
+func TestEnvFile_ApplicabilityDoesNotDiscardUncertainValues(t *testing.T) {
+	const key = "DNSWEAVER_DNS_DNSUPDATE_AUTOPROVISION"
+	for _, tt := range []struct {
+		name, provider, value string
+		findings, skipped     int
+		conditional           bool
+	}{
+		{name: "missing type", value: "invalid", findings: 1},
+		{name: "substituted type", provider: "${DRIVER:-powerdns}", value: "invalid", findings: 1, conditional: true},
+		{name: "ambiguous type", provider: "\u2003powerdns", value: "invalid", findings: 1, conditional: true},
+		{name: "unresolved value", provider: "cloudflare", value: "${AUTO_PROVISION}", skipped: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := key + "=" + tt.value + "\n"
+			if tt.provider != "" {
+				src = "DNSWEAVER_DNS_TYPE=" + tt.provider + "\n" + src
+			}
+			results, skipped := Check([]Block{ParseEnvFile(".env", []byte(src))})
+			if len(results) != tt.findings || len(skipped) != tt.skipped {
+				t.Fatalf("Check() returned %d findings and %d skipped, want %d and %d", len(results), len(skipped), tt.findings, tt.skipped)
+			}
+			if tt.findings > 0 && (results[0].Rewritable() || (results[0].Review != "") != tt.conditional) {
+				t.Error("invalid setting must stay unrewritable and keep any conditional review")
+			}
+			if tt.skipped > 0 && skipped[0].Variable != key {
+				t.Error("unresolved setting must be identified for review")
+			}
+			got, changed, err := Rewrite([]byte(src), ".env", results)
+			if err != nil || changed != 0 || string(got) != src {
+				t.Errorf("Rewrite() changed %d values, error = %v, want byte-identical content", changed, err)
+			}
+		})
+	}
+}
+
 func TestProcessEnvironment_DollarIsPartOfTheValue(t *testing.T) {
 	block := Block{Source: "environment", Resolved: true, Vars: []Var{{Name: "DNSWEAVER_DRY_RUN", Value: "$oops"}}}
 

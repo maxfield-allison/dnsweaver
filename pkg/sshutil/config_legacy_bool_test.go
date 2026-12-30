@@ -1,47 +1,62 @@
 package sshutil
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-// These cases pin how dnsweaver 3.x reads STRICT_HOST_KEY_CHECKING: only "true"
-// enables it; yes, on and 1 leave verification off.
-func TestLoadConfigFromMap_StrictHostKeyCheckingThreeXReading(t *testing.T) {
-	tests := []struct {
-		value string
-		want  bool
+func TestConfig_StrictHostKeyCheckingStrictReading(t *testing.T) {
+	const variable = "DNSWEAVER_SSH_STRICT_HOST_KEY_CHECKING"
+	const invalid = "misplaced-sensitive-value"
+	t.Setenv("DNSWEAVER_SSH_HOST", "192.0.2.10")
+	t.Setenv("DNSWEAVER_SSH_USER", "fixture-user")
+	t.Setenv("DNSWEAVER_SSH_PASSWORD", "fixture-password")
+	for _, tt := range []struct {
+		raw     string
+		want    bool
+		wantErr bool
 	}{
-		{"", false},
-		{"true", true},
-		{"True", true},
-		{"1", false},
-		{"yes", false},
-		{"on", false},
-		{"ture", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.value, func(t *testing.T) {
-			cfg, err := LoadConfigFromMap(map[string]string{"HOST": "h", "USER": "u", "PASSWORD": "p", "STRICT_HOST_KEY_CHECKING": tt.value})
-			if err != nil {
-				t.Fatalf("LoadConfigFromMap() error = %v", err)
+		{"", false, false},
+		{"true", true, false},
+		{"  TrUE ", true, false},
+		{"1", true, false},
+		{"yes", true, false},
+		{" On ", true, false},
+		{"false", false, false},
+		{"0", false, false},
+		{"no", false, false},
+		{" Off ", false, false},
+		{invalid, false, true},
+	} {
+		t.Run(tt.raw, func(t *testing.T) {
+			t.Setenv(variable, tt.raw)
+			mapped := map[string]string{
+				"HOST":                     "192.0.2.10",
+				"USER":                     "fixture-user",
+				"PASSWORD":                 "fixture-password",
+				"STRICT_HOST_KEY_CHECKING": tt.raw,
 			}
-			if cfg.StrictHostKeyChecking != tt.want {
-				t.Errorf("StrictHostKeyChecking = %v for %q, want %v", cfg.StrictHostKeyChecking, tt.value, tt.want)
+			envCfg, envErr := LoadConfig("DNSWEAVER_SSH_")
+			mapCfg, mapErr := LoadConfigFromMap(mapped)
+
+			if tt.wantErr {
+				for _, result := range []struct {
+					err error
+					key string
+				}{{envErr, variable}, {mapErr, "STRICT_HOST_KEY_CHECKING"}} {
+					if result.err == nil || !strings.Contains(result.err.Error(), result.key+": invalid boolean") ||
+						strings.Contains(result.err.Error(), invalid) {
+						t.Errorf("expected redacted boolean error for %s", result.key)
+					}
+				}
+				return
+			}
+			if envErr != nil || mapErr != nil {
+				t.Fatalf("loader errors: environment = %v, map = %v", envErr, mapErr)
+			}
+			if envCfg.StrictHostKeyChecking != tt.want || mapCfg.StrictHostKeyChecking != tt.want {
+				t.Errorf("StrictHostKeyChecking: environment = %v, map = %v, want %v", envCfg.StrictHostKeyChecking, mapCfg.StrictHostKeyChecking, tt.want)
 			}
 		})
-	}
-}
-
-func TestLoadConfig_StrictHostKeyCheckingReadsTheEnvironmentLikeTheMap(t *testing.T) {
-	t.Setenv("DNSWEAVER_SSH_HOST", "h")
-	t.Setenv("DNSWEAVER_SSH_USER", "u")
-	t.Setenv("DNSWEAVER_SSH_PASSWORD", "p")
-	t.Setenv("DNSWEAVER_SSH_STRICT_HOST_KEY_CHECKING", "yes")
-
-	cfg, err := LoadConfig("DNSWEAVER_SSH_")
-
-	if err != nil {
-		t.Fatalf("LoadConfig() error = %v", err)
-	}
-	if cfg.StrictHostKeyChecking {
-		t.Error("StrictHostKeyChecking = true for \"yes\", want false (the 3.x reading)")
 	}
 }

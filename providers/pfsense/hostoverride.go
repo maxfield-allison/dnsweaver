@@ -14,7 +14,8 @@ import (
 type hostOverride struct {
 	// ID is pfSense's object identifier for the row (an index into the config
 	// array for the community pfrest backend). Empty on records we are about
-	// to create; populated on records returned by List.
+	// to create; populated on records returned by List. It is read, never
+	// written: no request names a row by it.
 	ID string
 	// Host is the short hostname (no domain). "web" in "web.example.com".
 	Host string

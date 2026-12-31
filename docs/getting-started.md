@@ -42,7 +42,7 @@ This guide walks you through installing dnsweaver and setting up your first DNS 
         `v3` follows the newest 3.x release and stays on 3.x after dnsweaver 4.0 ships, while
         `latest` moves to 4.0. For production, pin an exact version tag such as `v3.7.1`, or its
         digest, and update on purpose. To test a particular release
-        candidate, pull its exact tag, such as `v4.0.0-rc.1`. See
+        candidate, pull its exact tag, such as `v4.0.0-rc.2`. See
         [Pin the version](upgrading/4.0.md#pin-the-version).
 
 === "Kubernetes (Helm)"

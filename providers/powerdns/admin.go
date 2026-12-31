@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
 // The calls below read and prepare what a signed DNS UPDATE needs: the server's
@@ -20,14 +22,18 @@ const (
 	// metaTSIGAllowUpdate lists the TSIG key names allowed to update the zone.
 	metaTSIGAllowUpdate = "TSIG-ALLOW-DNSUPDATE"
 	// metaAllowUpdateFrom lists the source networks allowed to update the zone.
-	// PowerDNS checks it as well as the key, and its server-wide default is
-	// loopback only.
+	// PowerDNS requires it beside the key: the source has to match this list or
+	// the server-wide one.
 	metaAllowUpdateFrom = "ALLOW-DNSUPDATE-FROM"
 )
 
+// serverAllowUpdateFrom is the server-wide source list in pdns.conf. Its
+// default is loopback only.
+const serverAllowUpdateFrom = "allow-dnsupdate-from"
+
 // anySource lists every IPv4 and IPv6 address. It is set only on a zone that
-// has no source list, and only beside a TSIG key requirement, so the signature
-// is what decides who may update.
+// has no source list, while the server-wide list admits loopback only, and only
+// beside a TSIG key requirement, so the signature is what decides who may update.
 var anySource = []string{"0.0.0.0/0", "::/0"}
 
 // tsigKey is a TSIG key as the API returns it. Key is empty in list responses.
@@ -99,7 +105,8 @@ func (c *Client) CreateTSIGKey(ctx context.Context, name, algorithm, secret stri
 	}
 	body, err := c.doRequest(ctx, http.MethodPost, c.serverPath()+"/tsigkeys", bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		// The answer to a rejected create can repeat the secret that was sent.
+		return nil, httputil.RedactRequestError(err, secret)
 	}
 	var key tsigKey
 	if err := json.Unmarshal(body, &key); err != nil {

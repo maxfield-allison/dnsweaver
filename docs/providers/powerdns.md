@@ -125,8 +125,21 @@ gave it. When it starts it:
 1. looks for a TSIG key named `dnsweaver-<instance name>` (or your
    `..._DNSUPDATE_TSIG_KEY_NAME`) and creates it when it is missing;
 2. adds that key to the zone's `TSIG-ALLOW-DNSUPDATE` list, keeping any key already there;
-3. sets the zone's `ALLOW-DNSUPDATE-FROM` list to any address, but only when the zone has none.
-   A list you wrote is never widened. The key is what limits who may update.
+3. when the zone has no `ALLOW-DNSUPDATE-FROM` list and the server-wide `allow-dnsupdate-from`
+   holds only loopback addresses (the PowerDNS default), sets the zone's list to any address. The
+   key is then what limits who may update. A list you wrote is never changed.
+
+PowerDNS accepts the source of an update when either the zone's list or the server-wide
+`allow-dnsupdate-from` matches it. A custom loopback-only list works the same way as the default. If
+the server-wide list includes another network, is empty or can't be read through the API, dnsweaver
+leaves an empty zone list alone and logs why.
+The [startup check](#the-startup-check) then shows whether dnsweaver may update. If it is refused,
+add the address or network dnsweaver sends from to the zone's list, with every other source that
+may update the zone:
+
+```bash
+pdnsutil set-meta example.com ALLOW-DNSUPDATE-FROM 192.0.2.10/32
+```
 
 dnsweaver does not store the key's secret. After a restart it asks PowerDNS for the key by name,
 so a restart finds the same key and creates no second one. The secret is never logged.
@@ -138,11 +151,15 @@ create the key and the zone metadata with `pdnsutil`:
 ```bash
 pdnsutil generate-tsig-key dnsweaver hmac-sha256
 pdnsutil set-meta example.com TSIG-ALLOW-DNSUPDATE dnsweaver
-pdnsutil set-meta example.com ALLOW-DNSUPDATE-FROM 0.0.0.0/0 ::/0   # or your dnsweaver network
+pdnsutil set-meta example.com ALLOW-DNSUPDATE-FROM 192.0.2.10/32    # the address dnsweaver sends from
 ```
 
+You can skip the last command when the server-wide `allow-dnsupdate-from` already admits
+dnsweaver.
+
 With auto-provisioning off, dnsweaver makes no change to keys or zone metadata. It only reads
-them to tell you what is missing.
+them to tell you what is missing. A zone without a source list is not an error on its own: the
+signed test write shows whether PowerDNS admits dnsweaver.
 
 ## The startup check
 
@@ -163,8 +180,8 @@ Each failure names what is missing and how to fix it:
 | `PowerDNS has dnsupdate=no`, or `answered NOTIMP` | DNS UPDATE is switched off on the server. | Set `dnsupdate=yes` in `pdns.conf` and restart PowerDNS. |
 | `auto-provisioning failed while ...` | The API key may not manage TSIG keys or zone metadata. | Give the API key that right, or turn auto-provisioning off and create them with `pdnsutil`. |
 | `auto-provisioning is off ... and no TSIG secret is configured` | You turned it off and gave no key. | Set the key name and secret, or remove the opt-out. |
-| `the zone's update metadata is missing: ...` | The key or source list is not set on the zone. | Run the `pdnsutil` commands the message prints. |
-| `refused the update signed with key ... check whether the zone admits this host's address` | PowerDNS returned a verified refusal. The zone's `ALLOW-DNSUPDATE-FROM` list may leave this host out. | Check the zone's source list and confirm that the update server is the primary. |
+| `the zone's update metadata is missing: ...` | The zone does not list the key. Or PowerDNS refused the update, the zone has no source list and the server-wide list allows loopback only. | Run the `pdnsutil` commands the message prints. |
+| `refused the update signed with key ... admits this host's address` | PowerDNS returned a verified refusal. Neither the zone's `ALLOW-DNSUPDATE-FROM` list nor the server-wide `allow-dnsupdate-from` may admit this host. | Check both lists, add dnsweaver's address to one of them, and confirm that the update server is the primary. |
 | `could not verify the signed exchange with key ...` | dnsweaver could not authenticate the reply. Check for a wrong secret, an unknown key, or an update server that does not serve the zone as primary. | Check the key name and secret against `pdnsutil list-tsig-keys`. With auto-provisioning on, you can leave the secret unset and keep the key name so dnsweaver reads that key's secret from PowerDNS. Check that `DNSWEAVER_{NAME}_DNSUPDATE_SERVER` points to the primary. |
 | `answered NOTAUTH ...` | The server does not accept the key or signature, or the update server is not the primary that serves the zone. | Check the key name and secret against `pdnsutil list-tsig-keys`. With auto-provisioning on, you can leave the secret unset and keep the key name so dnsweaver reads that key's secret from PowerDNS. Check that `DNSWEAVER_{NAME}_DNSUPDATE_SERVER` points to the primary. |
 | `did not answer over TCP` | Port 53/TCP is closed, or the address is wrong. | Open the port or set `DNSWEAVER_{NAME}_DNSUPDATE_SERVER`. |

@@ -133,7 +133,7 @@ func (c *V6APIClient) authenticate(ctx context.Context) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth failed with status %d: %s", resp.StatusCode, string(respBody))
+		return httputil.RedactRequestError(fmt.Errorf("auth failed with status %d: %s", resp.StatusCode, respBody), c.password)
 	}
 
 	var session sessionResponse
@@ -146,7 +146,7 @@ func (c *V6APIClient) authenticate(ctx context.Context) error {
 		if msg == "" {
 			msg = "invalid credentials"
 		}
-		return fmt.Errorf("authentication failed: %s", msg)
+		return httputil.RedactRequestError(fmt.Errorf("authentication failed: %s", msg), c.password)
 	}
 
 	c.sid = session.Session.SID

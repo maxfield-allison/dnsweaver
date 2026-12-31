@@ -64,6 +64,9 @@ type fakeTechnitium struct {
 	// breakKeyWrite makes the next settings/set drop the first key it is given,
 	// as a concurrent writer replacing the list would.
 	breakKeyWrite bool
+	// echoKeyWrite makes settings/set fail with an answer that repeats the
+	// request, as a server or proxy that reports what it rejected would.
+	echoKeyWrite bool
 
 	// Observations.
 	httpWrites   []string // method and path of every HTTP call that changes state
@@ -304,6 +307,10 @@ func (f *fakeTechnitium) serveSettingsGet(w http.ResponseWriter) {
 func (f *fakeTechnitium) serveSettingsSet(w http.ResponseWriter, r *http.Request) {
 	if f.apiForbidden {
 		apiError(w, "Access was denied.")
+		return
+	}
+	if f.echoKeyWrite {
+		apiError(w, "rejected tsigKeys="+r.Form.Get("tsigKeys")+" token="+r.Form.Get("token"))
 		return
 	}
 	var keys []tsigKey

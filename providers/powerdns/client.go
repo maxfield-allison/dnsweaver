@@ -296,7 +296,10 @@ func (c *Client) zonePath(zone string) string {
 
 // doRequest performs an HTTP request and returns the 2xx body. Non-2xx and
 // transport errors are mapped to package/shared sentinels via mapError.
-func (c *Client) doRequest(ctx context.Context, method, path string, body io.Reader) ([]byte, error) {
+func (c *Client) doRequest(ctx context.Context, method, path string, body io.Reader) (result []byte, err error) {
+	// A server or proxy can repeat the key in its answer, and callers log it.
+	defer func() { err = httputil.RedactRequestError(err, c.apiKey) }()
+
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)

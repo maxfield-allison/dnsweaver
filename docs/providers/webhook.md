@@ -284,7 +284,7 @@ A pass shows a receiver that behaves under these checks. It doesn't prove the re
 
 ## Loopback Receiver Example
 
-The [reference receiver](https://github.com/maxfield-allison/dnsweaver/blob/v4.0.0-rc.1/examples/webhook/receiver.go) implements all five routes using only the Go standard library. It stores records in memory, so stopping the receiver clears the inventory. It demonstrates exact-member operations and authenticated requests without contacting a DNS service. `NewHandler` serves protocol 1. `NewHandlerV2` adds the handshake, idempotency keys and `GET /owned`, still accepts writes from 3.x, and holds its store under one lock so that concurrent writers get one `201`.
+The [reference receiver](https://github.com/maxfield-allison/dnsweaver/blob/v4.0.0-rc.2/examples/webhook/receiver.go) implements all five routes using only the Go standard library. It stores records in memory, so stopping the receiver clears the inventory. It demonstrates exact-member operations and authenticated requests without contacting a DNS service. `NewHandler` serves protocol 1. `NewHandlerV2` adds the handshake, idempotency keys and `GET /owned`, still accepts writes from 3.x, and holds its store under one lock so that concurrent writers get one `201`.
 
 To run it and check it with the conformance command:
 

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/miekg/dns"
 
@@ -226,10 +228,12 @@ func (p *Provider) manualKey(ctx context.Context) (keyMaterial, error) {
 			nil)
 	}
 	key := keyMaterial{Name: p.keyName, Key: p.tsigSecret, Algorithm: p.tsigAlgorithm}
-	if missing := p.metadataGaps(ctx, key.Name); len(missing) > 0 {
+	// A missing source list is no verdict on its own: dnsweaver may send from
+	// loopback, which the server-wide list admits. The signed probe decides.
+	if missing, noSources := p.metadataGaps(ctx, key.Name); len(missing) > 1 || (len(missing) == 1 && !noSources) {
 		return keyMaterial{}, p.check(
 			"the zone's update metadata is missing: "+strings.Join(missing, "; "),
-			p.metadataCommands(key.Name), nil)
+			p.metadataCommands(key.Name, noSources), nil)
 	}
 	return key, nil
 }
@@ -273,8 +277,10 @@ func (p *Provider) provisionKey(ctx context.Context) (keyMaterial, error) {
 	return keyMaterial{Name: p.keyName, Key: secret, Algorithm: created.Algorithm}, nil
 }
 
-// provisionZoneMetadata lets the key update the zone. It adds to the zone's
-// existing lists and never removes another key or source.
+// provisionZoneMetadata lets the key update the zone. It adds to the zone's key
+// list, never removes another key and never changes a source list. It opens a
+// zone without a source list to any address only when the server-wide list
+// admits loopback alone, so that no limit the operator set is lifted.
 func (p *Provider) provisionZoneMetadata(ctx context.Context, keyName string) error {
 	keys, err := p.client.GetZoneMetadata(ctx, p.zone, metaTSIGAllowUpdate)
 	if err != nil {
@@ -296,6 +302,19 @@ func (p *Provider) provisionZoneMetadata(ctx context.Context, keyName string) er
 		// probe is refused and the error says so.
 		return nil
 	}
+	switch setting, value := p.serverSources(ctx); setting {
+	case serverSourcesWider:
+		p.logger.Info("left the zone's update source list unset: the server-wide "+serverAllowUpdateFrom+
+			" is not limited to loopback, and allowing any address on the zone would lift that limit; the startup check shows whether this host may update",
+			slog.String("provider", p.name), slog.String("zone", p.zone), slog.String("allow_dnsupdate_from", value))
+		return nil
+	case serverSourcesUnknown:
+		p.logger.Info("left the zone's update source list unset: the server-wide "+serverAllowUpdateFrom+
+			" cannot be read, so allowing any address on the zone could lift a limit; the startup check shows whether this host may update",
+			slog.String("provider", p.name), slog.String("zone", p.zone))
+		return nil
+	case serverSourcesLoopback:
+	}
 	if err := p.client.SetZoneMetadata(ctx, p.zone, metaAllowUpdateFrom, anySource); err != nil {
 		return p.autoProvisionFailed("setting the zone's "+metaAllowUpdateFrom, err)
 	}
@@ -307,8 +326,8 @@ func (p *Provider) provisionZoneMetadata(ctx context.Context, keyName string) er
 func (p *Provider) autoProvisionFailed(step string, cause error) *StartupCheckError {
 	return p.check(
 		fmt.Sprintf("auto-provisioning failed while %s", step),
-		fmt.Sprintf("give the API key permission to manage TSIG keys and zone metadata, or set %s=false and create them yourself: %s",
-			p.settingName("DNSUPDATE_AUTOPROVISION"), p.metadataCommands(p.keyName)),
+		fmt.Sprintf("give the API key permission to manage TSIG keys and zone metadata, or set %s=false and create them yourself: %s. If PowerDNS does not admit this host's address, also run: %s",
+			p.settingName("DNSUPDATE_AUTOPROVISION"), p.metadataCommands(p.keyName, false), p.sourceCommand()),
 		cause)
 }
 
@@ -338,14 +357,15 @@ func (p *Provider) explainProbeFailure(ctx context.Context, key keyMaterial, pro
 		return p.check("PowerDNS answered NOTIMP, so DNS UPDATE is switched off",
 			"set dnsupdate=yes in pdns.conf (the API cannot change it) and restart PowerDNS", probeErr)
 	case errors.Is(probeErr, dnsupdate.ErrUpdateRefused):
-		if missing := p.metadataGaps(ctx, key.Name); len(missing) > 0 {
+		if missing, noSources := p.metadataGaps(ctx, key.Name); len(missing) > 0 {
 			return p.check("PowerDNS refused the update because the zone's update metadata is missing: "+strings.Join(missing, "; "),
-				p.metadataCommands(key.Name), probeErr)
+				p.metadataCommands(key.Name, noSources), probeErr)
 		}
 		// A verified REFUSED reply confirms the server declined the update.
-		return p.check(fmt.Sprintf("PowerDNS refused the update signed with key %q although the zone lists it: check whether the zone admits this host's address", key.Name),
-			fmt.Sprintf("check that the zone's %s admits this host's address and that %s reaches the primary",
-				metaAllowUpdateFrom, p.settingName("DNSUPDATE_SERVER")), probeErr)
+		return p.check(fmt.Sprintf("PowerDNS refused the update signed with key %q: check that the zone's %s list or the server-wide %s admits this host's address",
+			key.Name, metaAllowUpdateFrom, serverAllowUpdateFrom),
+			fmt.Sprintf("check that %s lists the key and that %s reaches the primary; to admit this host on the zone run: %s",
+				metaTSIGAllowUpdate, p.settingName("DNSUPDATE_SERVER"), p.sourceCommand()), probeErr)
 	case errors.Is(probeErr, dnsupdate.ErrUpdateNotAuthoritative):
 		return p.check(fmt.Sprintf("PowerDNS answered NOTAUTH to the update signed with key %q: it does not accept that key or signature, or the DNS update server is not the primary for the zone", key.Name),
 			fmt.Sprintf("make %s and %s match a key that PowerDNS holds (pdnsutil list-tsig-keys shows it) or remove them so dnsweaver reads the key from PowerDNS, and check that %s is the primary that serves the zone",
@@ -363,33 +383,108 @@ func (p *Provider) explainProbeFailure(ctx context.Context, key keyMaterial, pro
 	}
 }
 
-// metadataGaps lists what the zone's update metadata lacks for this key. It
-// returns nothing when the metadata cannot be read, so the caller falls back to
-// a general message.
-func (p *Provider) metadataGaps(ctx context.Context, keyName string) []string {
-	var missing []string
+// metadataGaps lists what the zone's update metadata lacks for this key, and
+// says whether the source list is among it. A missing source list is a gap only
+// when the server-wide list admits loopback alone; otherwise the signed probe
+// decides. It returns nothing when the metadata cannot be read, so the caller
+// falls back to a general message.
+func (p *Provider) metadataGaps(ctx context.Context, keyName string) (missing []string, noSources bool) {
 	keys, err := p.client.GetZoneMetadata(ctx, p.zone, metaTSIGAllowUpdate)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	if !containsName(keys, keyName) {
 		missing = append(missing, fmt.Sprintf("%s does not list %s", metaTSIGAllowUpdate, keyName))
 	}
 	sources, err := p.client.GetZoneMetadata(ctx, p.zone, metaAllowUpdateFrom)
-	if err != nil {
-		return missing
+	if err != nil || len(sources) > 0 {
+		return missing, false
 	}
-	if len(sources) == 0 {
-		missing = append(missing, metaAllowUpdateFrom+" is not set (the server default allows loopback only)")
+	if setting, _ := p.serverSources(ctx); setting != serverSourcesLoopback {
+		return missing, false
 	}
-	return missing
+	return append(missing, fmt.Sprintf("%s is not set and the server-wide %s allows loopback only", metaAllowUpdateFrom, serverAllowUpdateFrom)), true
 }
 
-// metadataCommands is the pdnsutil form of what auto-provisioning does.
-func (p *Provider) metadataCommands(keyName string) string {
+// serverSources is what the server-wide source list admits.
+type serverSources int
+
+const (
+	// serverSourcesUnknown: the API does not return or list the setting.
+	serverSourcesUnknown serverSources = iota
+	// serverSourcesLoopback: only loopback addresses, as by default.
+	serverSourcesLoopback
+	// serverSourcesWider: anything else, including an empty list.
+	serverSourcesWider
+)
+
+// serverSources classifies the server-wide source list and returns it as written.
+func (p *Provider) serverSources(ctx context.Context) (serverSources, string) {
+	value, found, err := p.client.ServerSetting(ctx, serverAllowUpdateFrom)
+	switch {
+	case err != nil || !found:
+		return serverSourcesUnknown, ""
+	case loopbackOnly(value):
+		return serverSourcesLoopback, value
+	default:
+		return serverSourcesWider, value
+	}
+}
+
+var (
+	loopbackV4 = netip.MustParsePrefix("127.0.0.0/8")
+	loopbackV6 = netip.MustParsePrefix("::1/128")
+)
+
+// loopbackOnly reports whether a PowerDNS source list admits something and
+// names loopback ranges alone. Entries are prefixes or bare addresses, split by
+// commas or spaces, and a leading "!" excludes one. An entry that does not
+// parse, or that names another range, excluded or not, makes the answer false.
+func loopbackOnly(value string) bool {
+	entries := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	admits := false
+	for _, entry := range entries {
+		source, excluded := strings.CutPrefix(entry, "!")
+		prefix, err := netip.ParsePrefix(source)
+		if err != nil {
+			addr, addrErr := netip.ParseAddr(source)
+			if addrErr != nil || addr.Zone() != "" {
+				return false
+			}
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		if !within(prefix, loopbackV4) && !within(prefix, loopbackV6) {
+			return false
+		}
+		admits = admits || !excluded
+	}
+	return admits
+}
+
+// within reports whether every address of inner is in outer.
+func within(inner, outer netip.Prefix) bool {
+	return inner.Bits() >= outer.Bits() && outer.Contains(inner.Addr())
+}
+
+// metadataCommands is the pdnsutil form of what auto-provisioning does. The
+// command that admits every address is included only when openSources says the
+// zone needs it; elsewhere it could lift a limit the operator set.
+func (p *Provider) metadataCommands(keyName string, openSources bool) string {
 	zone := strings.TrimSuffix(p.zone, ".")
-	return fmt.Sprintf("run: pdnsutil generate-tsig-key %s hmac-sha256; pdnsutil set-meta %s %s %s; pdnsutil set-meta %s %s 0.0.0.0/0 ::/0",
-		strings.TrimSuffix(keyName, "."), zone, metaTSIGAllowUpdate, strings.TrimSuffix(keyName, "."), zone, metaAllowUpdateFrom)
+	key := strings.TrimSuffix(keyName, ".")
+	commands := fmt.Sprintf("run: pdnsutil generate-tsig-key %s hmac-sha256; pdnsutil set-meta %s %s %s",
+		key, zone, metaTSIGAllowUpdate, key)
+	if openSources {
+		commands += fmt.Sprintf("; pdnsutil set-meta %s %s 0.0.0.0/0 ::/0", zone, metaAllowUpdateFrom)
+	}
+	return commands
+}
+
+// sourceCommand sets the zone's source list. set-meta replaces the list, so the
+// placeholder asks for every source that may update.
+func (p *Provider) sourceCommand() string {
+	return fmt.Sprintf("pdnsutil set-meta %s %s <every address or network that may update, including this host's>",
+		strings.TrimSuffix(p.zone, "."), metaAllowUpdateFrom)
 }
 
 // settingName is the full environment variable name of one of this instance's settings.

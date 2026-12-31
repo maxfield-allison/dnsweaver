@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,12 +27,13 @@ import (
 // fakePDNS stands in for a PowerDNS Authoritative server: one record store seen
 // through the HTTP API and through DNS, a TSIG key store, and zone metadata.
 // It follows PowerDNS where dnsweaver depends on it: an UPDATE is accepted only
-// when dnsupdate is on, the zone's source list is set and the signing key is
-// listed for the zone; an add keeps a disabled twin; a delete removes the
-// disabled rows of its RRset too (observed on PowerDNS 5.1.4).
+// when dnsupdate is on, the zone's source list is set or the server-wide one
+// admits the sender, and the signing key is listed for the zone; an add keeps a
+// disabled twin; a delete removes the disabled rows of its RRset too (observed
+// on PowerDNS 5.1.4).
 //
-// The fixture models an update from a non-loopback address, so it refuses
-// every update until the zone has a source list, as PowerDNS does by default.
+// The fixture models an update from a non-loopback address, so by default it
+// refuses every update until the zone has a source list, as PowerDNS does.
 type fakePDNS struct {
 	t    *testing.T
 	mu   sync.Mutex
@@ -47,6 +49,12 @@ type fakePDNS struct {
 	apiForbidden     bool   // key and metadata writes answer 403
 	apiKeyReadable   bool   // false: a key GET answers 403
 	notAuthoritative bool   // true: UPDATE is answered NOTAUTH, as for a zone this server does not serve
+	allowFrom        string // value of the server-wide allow-dnsupdate-from
+	allowFromHidden  bool   // true: the config endpoint does not list allow-dnsupdate-from
+	serverAdmits     bool   // true: the server-wide list admits the sender
+	// echoPath makes a request whose path ends with it fail with an answer that
+	// repeats the API key and the request body.
+	echoPath string
 
 	// Observations.
 	httpWrites   []string // method and path of every HTTP call that changes state
@@ -72,6 +80,7 @@ func newFakePDNSZone(t *testing.T, zone string) *fakePDNS {
 		t: t, zone: zone,
 		keys: map[string]string{}, meta: map[string][]string{},
 		dnsupdateSetting: "yes", updatesEnabled: true, apiKeyReadable: true,
+		allowFrom: "127.0.0.0/8,::1",
 	}
 	api := httptest.NewServer(http.HandlerFunc(f.serveHTTP))
 	t.Cleanup(api.Close)
@@ -200,6 +209,12 @@ func (f *fakePDNS) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		f.httpWrites = append(f.httpWrites, r.Method+" "+r.URL.Path)
 	}
+	if f.echoPath != "" && strings.HasSuffix(r.URL.Path, f.echoPath) {
+		body, _ := io.ReadAll(r.Body) // a short read only weakens the echo
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		writeJSON(w, apiErrorBody{Error: "rejected key " + r.Header.Get("X-API-Key") + " body " + string(body)})
+		return
+	}
 	const base = "/api/v1/servers"
 	path := strings.TrimPrefix(r.URL.Path, base)
 	switch {
@@ -210,7 +225,11 @@ func (f *fakePDNS) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		writeJSON(w, []map[string]string{{"name": "dnsupdate", "value": f.dnsupdateSetting}})
+		settings := []map[string]string{{"name": "dnsupdate", "value": f.dnsupdateSetting}}
+		if !f.allowFromHidden {
+			settings = append(settings, map[string]string{"name": "allow-dnsupdate-from", "value": f.allowFrom})
+		}
+		writeJSON(w, settings)
 	case path == "/localhost/tsigkeys":
 		f.createKey(w, r)
 	case strings.HasPrefix(path, "/localhost/tsigkeys/"):
@@ -407,7 +426,7 @@ func (f *fakePDNS) applyUpdate(w dns.ResponseWriter, request *dns.Msg) int {
 		// verify (observed against the real server).
 		return dns.RcodeRefused
 	}
-	if len(f.meta[metaAllowUpdateFrom]) == 0 {
+	if len(f.meta[metaAllowUpdateFrom]) == 0 && !f.serverAdmits {
 		return dns.RcodeRefused
 	}
 	if allowed := f.meta[metaTSIGAllowUpdate]; len(allowed) > 0 {

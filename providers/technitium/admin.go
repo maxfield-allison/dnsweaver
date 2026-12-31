@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
 // The calls below read and prepare what a signed DNS UPDATE needs: the server's
@@ -83,13 +85,16 @@ func (c *Client) GetSettings(ctx context.Context) (*serverSettings, error) {
 // that adds a key must send every key it read.
 func (c *Client) SetTSIGKeys(ctx context.Context, keys []tsigKey) error {
 	rows := make([]string, 0, len(keys)*3)
+	secrets := make([]string, 0, len(keys))
 	for _, key := range keys {
 		rows = append(rows, key.Name, key.SharedSecret, key.Algorithm)
+		secrets = append(secrets, key.SharedSecret)
 	}
 	params := url.Values{}
 	params.Set("tsigKeys", strings.Join(rows, "|"))
 	if _, err := c.doForm(ctx, "/api/settings/set", params); err != nil {
-		return fmt.Errorf("setting TSIG keys: %w", err)
+		// The answer to a rejected write can repeat the secrets that were sent.
+		return fmt.Errorf("setting TSIG keys: %w", httputil.RedactRequestError(err, secrets...))
 	}
 	return nil
 }

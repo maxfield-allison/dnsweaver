@@ -2,8 +2,8 @@ apiVersion: v2
 name: dnsweaver
 description: Automatic DNS records for containers, VMs and clusters
 type: application
-version: 4.0.0-rc.1
-appVersion: "v4.0.0-rc.1"
+version: 4.0.0-rc.2
+appVersion: "v4.0.0-rc.2"
 home: https://github.com/maxfield-allison/dnsweaver
 sources:
   - https://github.com/maxfield-allison/dnsweaver
@@ -44,17 +44,17 @@ annotations:
     - name: Changelog
       url: https://github.com/maxfield-allison/dnsweaver/blob/main/CHANGELOG.md
     - name: Release notes
-      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.1
+      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - name: support
       url: https://github.com/maxfield-allison/dnsweaver/issues
   artifacthub.io/images: |
     - name: dnsweaver
-      image: docker.io/maxamill/dnsweaver:v4.0.0-rc.1
+      image: docker.io/maxamill/dnsweaver:v4.0.0-rc.2
       platforms:
         - linux/amd64
         - linux/arm64
     - name: dnsweaver-ghcr
-      image: ghcr.io/maxfield-allison/dnsweaver:v4.0.0-rc.1
+      image: ghcr.io/maxfield-allison/dnsweaver:v4.0.0-rc.2
       platforms:
         - linux/amd64
         - linux/arm64
@@ -63,24 +63,24 @@ annotations:
       description: Review settings and Pi-hole API mode with the 4.0 upgrade guide before installing this release candidate.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.1
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - kind: added
       description: Select DNS providers explicitly and inspect the proposed route with the offline explain command.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.1
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - kind: added
       description: With mixed Docker discovery enabled, preview and explicitly bind eligible legacy ownership before enabling cleanup.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.1
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - kind: added
       description: Use certificate-verified TLS for RFC 2136 updates with a configured signed stream.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.1
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - kind: fixed
       description: Preserve verified records during incomplete discovery and uncertain ownership recovery.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.1
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2

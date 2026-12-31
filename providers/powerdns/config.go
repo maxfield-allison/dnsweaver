@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/maxfield-allison/dnsweaver/internal/settings"
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 )
 
 // DefaultTTL is the fallback TTL for created records when neither the record
@@ -83,6 +84,11 @@ func (c *Config) Validate() error {
 	}
 	if c.TSIGSecret != "" && c.TSIGKeyName == "" {
 		errs = append(errs, "DNSUPDATE_TSIG_KEY_NAME is required when DNSUPDATE_TSIG_SECRET is set")
+	}
+	// The secret reaches the server before anything signs with it, and a server
+	// may repeat a rejected value, so a mistyped one stops here.
+	if dnsupdate.ValidateTSIGSecret(c.TSIGSecret) != nil {
+		errs = append(errs, "DNSUPDATE_TSIG_SECRET is not valid base64")
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("powerdns config validation failed: %s", strings.Join(errs, "; "))

@@ -1,6 +1,11 @@
 package config
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -121,6 +126,35 @@ func TestValidateConfig_DuplicateProviderNames(t *testing.T) {
 	}
 }
 
+func TestValidateConfig_ReportsProviderBooleanErrorsWithoutLoad(t *testing.T) {
+	for _, tt := range []struct{ provider, key string }{
+		{"rfc2136", "USE_TLS"},
+		{"pihole", "UPGRADE_WRITERS_PAUSED"},
+		{"adguard", "UPGRADE_WRITERS_PAUSED"},
+	} {
+		t.Run(tt.provider, func(t *testing.T) {
+			const invalid = "misplaced-sensitive-value"
+			cfg := &Config{
+				Global: &GlobalConfig{LogLevel: "info", LogFormat: "text"},
+				ProviderInstances: []*ProviderInstanceConfig{{
+					Name: "dns", TypeName: tt.provider, RecordType: "A", Target: "192.0.2.1",
+					ProviderConfig: map[string]string{tt.key: invalid},
+				}},
+			}
+
+			errs := validateConfig(cfg)
+
+			if len(errs) != 1 || errs[0].Field != "providers[dns].config" ||
+				!strings.Contains(errs[0].Message, tt.key+": invalid boolean") {
+				t.Fatalf("expected one validation error for %s", tt.key)
+			}
+			if strings.Contains(errs[0].Message, invalid) {
+				t.Fatal("error exposed the rejected boolean value")
+			}
+		})
+	}
+}
+
 func TestValidationError_SingleError(t *testing.T) {
 	err := &ValidationError{Errors: []*ConfigError{configErr("test_field", "single error message")}}
 	got := err.Error()
@@ -154,31 +188,113 @@ func TestValidationError_MultipleErrors(t *testing.T) {
 	}
 }
 
-func TestValidateProviderType(t *testing.T) {
-	knownTypes := []string{"technitium", "cloudflare", "webhook"}
-
-	tests := []struct {
-		typeName string
-		wantErr  bool
+func TestLoad_RejectsMixedDomainPatternStyles(t *testing.T) {
+	const (
+		globInclude  = "domains: ['*.example.test']"
+		globExclude  = "exclude_domains: ['private.example.test']"
+		regexInclude = `domains_regex: ['^.*\.example\.test$']`
+		regexExclude = `exclude_domains_regex: ['^private\.']`
+	)
+	for _, tt := range []struct {
+		name  string
+		yaml  []string
+		env   map[string]string
+		wants []string
 	}{
-		{"technitium", false},
-		{"cloudflare", false},
-		{"webhook", false},
-		{"unknown", true},
-		{"route53", true},
+		{name: "matching globs", yaml: []string{globInclude, globExclude}},
+		{name: "matching regexes", yaml: []string{regexInclude, regexExclude}},
+		{name: "glob include with regex exclusion", yaml: []string{globInclude, regexExclude},
+			wants: []string{"DOMAINS and EXCLUDE_DOMAINS_REGEX"}},
+		{name: "regex include with glob exclusion", yaml: []string{regexInclude, globExclude},
+			wants: []string{"DOMAINS_REGEX and EXCLUDE_DOMAINS "}},
+		{name: "environment replaces the include style alone", yaml: []string{globInclude, globExclude},
+			env:   map[string]string{"DNSWEAVER_DNS_DOMAINS_REGEX": `^.*\.example\.test$`},
+			wants: []string{"DOMAINS_REGEX and EXCLUDE_DOMAINS "}},
+		{name: "environment replaces both styles", yaml: []string{globInclude, globExclude},
+			env: map[string]string{
+				"DNSWEAVER_DNS_DOMAINS_REGEX":         `^.*\.example\.test$`,
+				"DNSWEAVER_DNS_EXCLUDE_DOMAINS_REGEX": `^private\.`,
+			}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearAllEnv(t)
+			t.Cleanup(func() { clearAllEnv(t) })
+			for name, value := range tt.env {
+				t.Setenv(name, value)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "platform: none\nproviders:\n  - name: dns\n    type: webhook\n    target: 192.0.2.1\n    config: {url: 'http://192.0.2.2'}\n    " +
+				strings.Join(tt.yaml, "\n    ") + "\n"
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			_, loadErr := LoadAtPath(path)
+			_, routingErr := LoadRouting(path)
+
+			if len(tt.wants) == 0 {
+				if loadErr != nil || routingErr != nil {
+					t.Fatalf("matching styles rejected: load %v, routing %v", loadErr, routingErr)
+				}
+				return
+			}
+			var styleErr *DomainPatternStyleError
+			if !errors.As(routingErr, &styleErr) {
+				t.Fatalf("LoadRouting() error = %v, want a pattern style error", routingErr)
+			}
+			for _, err := range []error{loadErr, routingErr} {
+				if err == nil {
+					t.Fatal("mixed pattern styles were accepted")
+				}
+				for _, want := range append(tt.wants, `provider "dns"`) {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not name %q", err, want)
+					}
+				}
+				if strings.Contains(err.Error(), "private") {
+					t.Errorf("error %q repeats a configured pattern", err)
+				}
+			}
+		})
 	}
+}
 
-	for _, tc := range tests {
-		err := validateProviderType(tc.typeName, knownTypes)
+func TestLoad_RejectsMalformedTraefikFilePattern(t *testing.T) {
+	const setting = "DNSWEAVER_SOURCE_TRAEFIK_FILE_PATTERN"
+	for _, tt := range []struct {
+		name, paths, yamlPattern, envPattern string
+		wantErr                              bool
+	}{
+		{name: "valid list", paths: "[/rules]", yamlPattern: "*.yml, *.toml"},
+		{name: "malformed only pattern", paths: "[/rules]", yamlPattern: "[broken", wantErr: true},
+		{name: "malformed after a valid pattern", paths: "[/rules]", yamlPattern: "*.yml,[broken", wantErr: true},
+		{name: "malformed environment override", paths: "[/rules]", yamlPattern: "*.yml", envPattern: "[broken", wantErr: true},
+		{name: "environment repairs the file", paths: "[/rules]", yamlPattern: "[broken", envPattern: "*.yml"},
+		{name: "file discovery off", paths: "[]", yamlPattern: "[broken"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			providerEnv(t, "webhook")
+			t.Setenv("DNSWEAVER_DNS_URL", "http://192.0.2.2")
+			if tt.envPattern != "" {
+				t.Setenv(setting, tt.envPattern)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := fmt.Sprintf("platform: none\nsources:\n  - name: traefik\n    file_discovery:\n      paths: %s\n      pattern: %q\n", tt.paths, tt.yamlPattern)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
 
-		if tc.wantErr {
-			if err == nil {
-				t.Errorf("validateProviderType(%q) = nil, want error", tc.typeName)
+			_, err := LoadAtPath(path)
+
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("LoadAtPath() error = %v", err)
+				}
+				return
 			}
-		} else {
-			if err != nil {
-				t.Errorf("validateProviderType(%q) = %v, want nil", tc.typeName, err)
+			if err == nil || !strings.Contains(err.Error(), setting) {
+				t.Fatalf("LoadAtPath() error = %v, want an error naming %s", err, setting)
 			}
-		}
+		})
 	}
 }

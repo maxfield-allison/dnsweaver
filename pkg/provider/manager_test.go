@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -184,6 +185,89 @@ func TestManager_InitializeProvider_InvalidConfigFails(t *testing.T) {
 	err := manager.InitializeProvider(cfg)
 	if err == nil {
 		t.Fatal("expected error for invalid config, got nil")
+	}
+}
+
+func TestManager_UnsupportedVersionStopsInitialization(t *testing.T) {
+	registry := NewRegistry(nil)
+	registry.RegisterFactory("legacy", func(FactoryConfig) (Provider, error) {
+		return nil, fmt.Errorf("detecting incompatible server: %w", ErrUnsupportedAPIVersion)
+	})
+	m := NewManager(registry)
+	cfg := ProviderInstanceConfig{
+		Name: "legacy", TypeName: "legacy", RecordType: RecordTypeA, Target: "192.0.2.1", TTL: 300,
+		Domains: []string{"example.test"},
+	}
+
+	err := m.InitializeProvider(cfg)
+
+	if !errors.Is(err, ErrUnsupportedAPIVersion) || m.PendingCount() != 0 || m.ReconciliationAllowed() {
+		t.Fatalf("initialization error = %v, pending = %d, reconciliation allowed = %v", err, m.PendingCount(), m.ReconciliationAllowed())
+	}
+	if err := m.Start(t.Context()); !errors.Is(err, ErrUnsupportedAPIVersion) {
+		m.Stop()
+		t.Fatalf("Start() error = %v, want prior unsupported API version error", err)
+	}
+}
+
+func TestManager_RetryResolvesVersionGate(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		v5OnRetry bool
+	}{
+		{name: "unsupported version stops retries", v5OnRetry: true},
+		{name: "confirmed version permits reconciliation despite failed connectivity"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := NewRegistry(nil)
+			calls := 0
+			registry.RegisterFactory("auto", func(cfg FactoryConfig) (Provider, error) {
+				calls++
+				if calls == 1 || calls == 3 {
+					return nil, errors.New("version probe unavailable")
+				}
+				if tt.v5OnRetry {
+					return nil, ErrUnsupportedAPIVersion
+				}
+				return &managerTestProvider{name: cfg.Name, typeName: "auto", pingErr: errors.New("temporary v6 authentication failure")}, nil
+			})
+			cfg := DefaultManagerConfig()
+			cfg.RequiresVersionConfirmation = func(c ProviderInstanceConfig) bool { return c.TypeName == "auto" }
+			m := NewManager(registry, WithManagerConfig(cfg))
+			inst := ProviderInstanceConfig{
+				Name: "auto", TypeName: "auto", RecordType: RecordTypeA, Target: "192.0.2.1", TTL: 300,
+				Domains: []string{"example.test"},
+			}
+			if err := m.InitializeProvider(inst); err != nil || m.PendingCount() != 1 || m.ReconciliationAllowed() {
+				t.Fatalf("pending unconfirmed provider should prevent reconciliation, got err = %v", err)
+			}
+
+			pending := m.pending[inst.Name]
+			err := m.retryProvider(t.Context(), pending)
+
+			if tt.v5OnRetry {
+				if !errors.Is(err, ErrUnsupportedAPIVersion) || !errors.Is(m.InitializationError(), ErrUnsupportedAPIVersion) || m.PendingCount() != 0 || m.ReconciliationAllowed() {
+					t.Fatalf("unsupported API should stop retries and keep reconciliation blocked, got err = %v", err)
+				}
+				select {
+				case <-m.FatalInitialization():
+				default:
+					t.Fatal("fatal initialization was not signaled")
+				}
+				return
+			}
+			if err != nil || m.PendingCount() != 1 || !m.ReconciliationAllowed() {
+				t.Fatalf("confirmed v6 outage should stay pending without blocking reconciliation, got err = %v", err)
+			}
+			select {
+			case <-m.ReconciliationReady():
+			default:
+				t.Fatal("reconciliation was not released after version confirmation")
+			}
+			if err := m.retryProvider(t.Context(), pending); err != nil || !m.ReconciliationAllowed() {
+				t.Fatalf("a later probe outage should not erase confirmation, got err = %v", err)
+			}
+		})
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
@@ -43,6 +44,11 @@ type Provider struct {
 	// it; providers built directly with New resolve it on first use.
 	siteMu sync.Mutex
 	siteID string
+
+	// stateDir and instanceID locate the file of policy IDs this instance
+	// created (see owned.go). An empty stateDir means no ID is kept.
+	stateDir   string
+	instanceID string
 }
 
 // Compile-time check that Provider implements the required interfaces.
@@ -50,6 +56,9 @@ var (
 	_ provider.Provider     = (*Provider)(nil)
 	_ provider.Updater      = (*Provider)(nil)
 	_ provider.Identifiable = (*Provider)(nil)
+
+	_ provider.InsertionCapability = (*Provider)(nil)
+	_ provider.OwnedMemberLister   = (*Provider)(nil)
 )
 
 // ProviderOption is a functional option for configuring the Provider.
@@ -92,6 +101,9 @@ func New(name string, config *Config, opts ...ProviderOption) (*Provider, error)
 		ttl:    config.TTL,
 		logger: slog.Default(),
 		client: NewClient(config.URL, config.APIKey),
+
+		stateDir:   config.StateDir,
+		instanceID: config.InstanceID,
 	}
 
 	for _, opt := range opts {
@@ -169,6 +181,9 @@ func canonicalConsoleURL(raw string) string {
 
 	return scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
 }
+
+// FilteredStore returns the store and the zone that limits what List returns.
+func (p *Provider) FilteredStore() (store, zone string) { return p.Identity().Endpoint, p.zone }
 
 // Capabilities returns the provider's feature support.
 // The Integration API stores TXT records, so ownership tracking is available,
@@ -251,6 +266,10 @@ func (p *Provider) resolveSiteID(ctx context.Context) (string, error) {
 	return id, nil
 }
 
+// IdentifiesRows implements provider.RowIdentifier: the console gives every
+// policy an ID.
+func (p *Provider) IdentifiesRows() {}
+
 // List returns all managed records in the site.
 // Only enabled, user-defined A, AAAA, CNAME, TXT and SRV policies are returned.
 func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
@@ -291,40 +310,31 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
-// Create adds a new DNS record.
+// Create adds a new DNS record. A record the console already holds is
+// reported as provider.ErrConflict.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
-	siteID, err := p.resolveSiteID(ctx)
+	inserted, err := p.CreateWithOutcome(ctx, record)
 	if err != nil {
 		return err
 	}
-
-	pol, err := recordToPolicy(record, p.effectiveTTL(record))
-	if err != nil {
-		return fmt.Errorf("creating %s record: %w", record.Type, err)
+	if !inserted {
+		return fmt.Errorf("creating %s record: %w", record.Type, provider.ErrConflict)
 	}
-
-	if _, err := p.client.CreateDNSPolicy(ctx, siteID, pol); err != nil {
-		return fmt.Errorf("creating %s record: %w", record.Type, err)
-	}
-
-	p.logger.Info("created record",
-		slog.String("provider", p.name),
-		slog.String("hostname", record.Hostname),
-		slog.String("type", string(record.Type)),
-		slog.String("target", record.Target),
-	)
-
 	return nil
 }
 
 // Delete removes a DNS record. Deleting a record that is already gone is a no-op.
+// The console offers no conditional delete, so Delete reads the policy
+// immediately before and removes it by ID only while it still reads as the
+// record it was asked to remove; a policy someone changed in between is left
+// alone and reported as provider.ErrConflict.
 func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 	siteID, err := p.resolveSiteID(ctx)
 	if err != nil {
 		return err
 	}
 
-	policyID, err := p.policyIDFor(ctx, siteID, record)
+	policyID, err := p.verifiedPolicyIDFor(ctx, siteID, record)
 	if err != nil {
 		return fmt.Errorf("deleting %s record: %w", record.Type, err)
 	}
@@ -346,8 +356,8 @@ func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
 			slog.String("hostname", record.Hostname),
 			slog.String("type", string(record.Type)),
 		)
-		return nil
 	}
+	p.forgetPolicy(ctx, siteID, policyID)
 
 	p.logger.Info("deleted record",
 		slog.String("provider", p.name),
@@ -367,7 +377,7 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 		return err
 	}
 
-	policyID, err := p.policyIDFor(ctx, siteID, existing)
+	policyID, err := p.verifiedPolicyIDFor(ctx, siteID, existing)
 	if err != nil {
 		return fmt.Errorf("updating %s record: %w", desired.Type, err)
 	}
@@ -380,9 +390,11 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 		return fmt.Errorf("updating %s record: %w", desired.Type, err)
 	}
 
+	provider.ReportRow(ctx, desired, policyID)
 	if err := p.client.UpdateDNSPolicy(ctx, siteID, policyID, pol); err != nil {
 		return fmt.Errorf("updating %s record: %w", desired.Type, err)
 	}
+	p.refreshPolicy(ctx, siteID, policyID, desired)
 
 	p.logger.Info("updated record",
 		slog.String("provider", p.name),
@@ -395,33 +407,58 @@ func (p *Provider) Update(ctx context.Context, existing, desired provider.Record
 	return nil
 }
 
-// policyIDFor returns the policy id for a record. The id recorded by List is
-// used when present; otherwise the site's policies are searched for a member
-// matching the record. An empty id with a nil error means no policy matches.
-func (p *Provider) policyIDFor(ctx context.Context, siteID string, record provider.Record) (string, error) {
-	if record.ProviderID != "" {
-		return record.ProviderID, nil
+// verifiedPolicyIDFor returns the policy id for a record about to be updated or
+// deleted. The id recorded by List is used when present; otherwise the site's
+// policies are searched for a member matching the record, and an empty id with a
+// nil error means none does. The console offers no conditional write, so a
+// recorded id is accepted only while a fresh read shows the policy still reads
+// as the record: one that changed since is provider.ErrConflict and one that is
+// gone is no match.
+func (p *Provider) verifiedPolicyIDFor(ctx context.Context, siteID string, record provider.Record) (string, error) {
+	if record.ProviderID == "" {
+		return p.findPolicyID(ctx, siteID, record)
 	}
-
 	policies, err := p.client.ListDNSPolicies(ctx, siteID)
 	if err != nil {
 		return "", fmt.Errorf("looking up policy: %w", err)
 	}
-
 	for _, pol := range policies {
-		if !isManaged(pol) {
+		if pol.ID != record.ProviderID {
 			continue
 		}
-		candidate, ok := policyToRecord(pol, p.ttl)
-		if !ok {
-			continue
+		if !p.policyHolds(pol, record) {
+			return "", fmt.Errorf("policy %s no longer holds %s %s: %w", pol.ID, record.Type, record.Hostname, provider.ErrConflict)
 		}
-		if sameHostname(candidate.Hostname, record.Hostname) && provider.SameRecordMember(candidate, record) {
+		return pol.ID, nil
+	}
+	return "", nil
+}
+
+func (p *Provider) findPolicyID(ctx context.Context, siteID string, record provider.Record) (string, error) {
+	policies, err := p.client.ListDNSPolicies(ctx, siteID)
+	if err != nil {
+		return "", fmt.Errorf("looking up policy: %w", err)
+	}
+	for _, pol := range policies {
+		if p.policyHolds(pol, record) {
 			return pol.ID, nil
 		}
 	}
-
 	return "", nil
+}
+
+// policyHolds reports whether a policy is one dnsweaver manages and reads as
+// the record: the same owner name, type and target.
+func (p *Provider) policyHolds(pol dnsPolicy, record provider.Record) bool {
+	return isManaged(pol) && p.policyMatches(pol, record)
+}
+
+func (p *Provider) policyMatches(pol dnsPolicy, record provider.Record) bool {
+	candidate, ok := policyToRecord(pol, p.ttl)
+	if !ok {
+		return false
+	}
+	return sameHostname(candidate.Hostname, record.Hostname) && provider.SameRecordMember(candidate, record)
 }
 
 // effectiveTTL returns the record's TTL, falling back to the instance default.
@@ -528,6 +565,9 @@ func recordToPolicy(record provider.Record, ttl int) (dnsPolicy, error) {
 		pol.TargetDomain = record.Target
 		pol.TTLSeconds = &ttl
 	case provider.RecordTypeTXT:
+		if !utf8.ValidString(record.Target) {
+			return dnsPolicy{}, fmt.Errorf("the UniFi API cannot store a TXT value with invalid UTF-8 losslessly")
+		}
 		if isQuoted(record.Target) && strings.Contains(record.Target, ",") {
 			return dnsPolicy{}, fmt.Errorf("TXT value %q is both double-quoted and contains a comma, which the UniFi API cannot store losslessly; remove the surrounding quotes", record.Target)
 		}
@@ -628,3 +668,6 @@ func clampUint16(v *int) uint16 {
 	}
 	return uint16(min(max(0, *v), math.MaxUint16))
 }
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

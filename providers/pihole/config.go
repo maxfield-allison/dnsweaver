@@ -2,18 +2,22 @@
 package pihole
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
+	"github.com/maxfield-allison/dnsweaver/providers/dnsmasq"
 )
 
 // Mode defines how the provider interacts with Pi-hole.
 type Mode string
 
 const (
-	// ModeAPI uses Pi-hole's Admin API (default for Pi-hole v5+).
+	// ModeAPI uses Pi-hole's v6 REST API.
 	ModeAPI Mode = "api"
 
 	// ModeFile uses dnsmasq-style config files (for containerized Pi-hole).
@@ -24,23 +28,19 @@ const (
 // Note: Pi-hole doesn't use TTL for local records, but we track it for consistency.
 const DefaultTTL = 300
 
-// DefaultAPIPath is the default path for Pi-hole's admin API.
-const DefaultAPIPath = "/admin/api.php"
+// ErrV5APIRemoved is returned when the configuration or version probe identifies v5 API mode.
+var ErrV5APIRemoved = errors.New("dnsweaver 4.0 removed Pi-hole v5 API mode. Upgrade Pi-hole to v6 or use file mode")
 
 // DefaultConfigDir is the default directory for Pi-hole custom DNS files.
 const DefaultConfigDir = "/etc/pihole"
 
-// DefaultConfigFile is the default filename for dnsweaver-managed records.
-const DefaultConfigFile = "custom.list"
-
-// DefaultReloadCommand is the default command to reload Pi-hole DNS.
-const DefaultReloadCommand = "pihole restartdns reload-lists"
+// LegacyConfigFile is the file name dnsweaver 3.x used in file mode by default.
+// It is no longer the default: file mode writes a file of its own, named by
+// dnsmasq.OwnedFileName, and leaves a file by this name alone.
+const LegacyConfigFile = "custom.list"
 
 // Config holds Pi-hole-specific configuration.
 type Config struct {
-	// StateDir is the persistent directory for one-time upgrade evidence.
-	StateDir string
-
 	// Mode determines how to interact with Pi-hole: "api" or "file"
 	Mode Mode
 
@@ -48,19 +48,26 @@ type Config struct {
 	URL      string // Pi-hole admin URL (e.g., "http://pihole.local")
 	Password string // Admin password for authentication
 
-	// APIVersion allows forcing a specific API version (v5 or v6).
-	// If empty (default), the version is auto-detected by probing the Pi-hole instance.
-	// Valid values: "v5", "v6", "auto" (default), or empty (same as "auto")
+	// APIVersion selects "v6" or "auto" (the default). Auto probes for the v6 API.
 	APIVersion string
+
+	// Upgrade settings apply only to v6 API ownership migration.
+	UpgradeStateDir      string
+	UpgradeDNSAddress    string
+	UpgradeWritersPaused bool
 
 	// File mode settings (reuses dnsmasq-style config)
 	ConfigDir     string // Directory for config files (e.g., /etc/pihole)
-	ConfigFile    string // Filename for custom DNS records (e.g., custom.list)
-	ReloadCommand string // Command to reload Pi-hole (e.g., "pihole restartdns reload-lists")
+	ConfigFile    string // Filename for managed records; empty means the file this instance owns
+	ReloadCommand string // Operator-confirmed command to activate the managed file
 
 	// Common settings
 	Zone string // DNS zone for record filtering (optional)
 	TTL  int    // Record TTL (for consistency with other providers)
+
+	// InstanceID is the dnsweaver instance that owns the managed file in file
+	// mode. The provider factory sets it; it is not read from the environment.
+	InstanceID string
 }
 
 // Validate checks that all required configuration is present.
@@ -71,6 +78,9 @@ func (c *Config) Validate() error {
 	if c.Mode == "" {
 		c.Mode = ModeAPI
 	}
+	if err := ValidateAPIVersion(c.Mode, c.APIVersion); err != nil {
+		return fmt.Errorf("pihole config validation failed: %w", err)
+	}
 
 	switch c.Mode {
 	case ModeAPI:
@@ -80,7 +90,7 @@ func (c *Config) Validate() error {
 			// Validate URL format and scheme
 			parsed, err := url.Parse(c.URL)
 			if err != nil {
-				errs = append(errs, fmt.Sprintf("invalid URL: %v", err))
+				errs = append(errs, httputil.MalformedURL)
 			} else if parsed.Scheme != "http" && parsed.Scheme != "https" {
 				errs = append(errs, "URL must start with http:// or https://")
 			} else if parsed.User != nil {
@@ -90,27 +100,19 @@ func (c *Config) Validate() error {
 		if c.Password == "" {
 			errs = append(errs, "PASSWORD is required for API mode")
 		}
-		// Validate API version if specified
-		if c.APIVersion != "" && c.APIVersion != "auto" {
-			v := strings.ToLower(c.APIVersion)
-			if v != "v5" && v != "v6" {
-				errs = append(errs, fmt.Sprintf("invalid API_VERSION %q: must be 'v5', 'v6', or 'auto'", c.APIVersion))
-			}
-		}
 	case ModeFile:
 		if c.ConfigDir == "" {
 			errs = append(errs, "CONFIG_DIR is required for file mode")
-		}
-		if c.ConfigFile == "" {
-			errs = append(errs, "CONFIG_FILE is required for file mode")
-		}
-		if c.ReloadCommand == "" {
-			errs = append(errs, "RELOAD_COMMAND is required for file mode")
 		}
 	default:
 		errs = append(errs, fmt.Sprintf("invalid MODE %q: must be 'api' or 'file'", c.Mode))
 	}
 
+	if c.Mode == ModeAPI {
+		if err := c.validateUpgradeConfig(); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 	if c.TTL < 0 {
 		errs = append(errs, "TTL must be non-negative")
 	}
@@ -122,9 +124,38 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// ConfigFilePath returns the full path to the custom DNS file.
+// ValidateAPIVersion checks the configured API version without contacting Pi-hole.
+// File mode does not use API_VERSION.
+func ValidateAPIVersion(mode Mode, version string) error {
+	if mode != "" && !strings.EqualFold(string(mode), string(ModeAPI)) {
+		return nil
+	}
+	switch normalizedAPIVersion(version) {
+	case "", "auto", "v6":
+		return nil
+	case "v5":
+		return ErrV5APIRemoved
+	default:
+		return errors.New("invalid API_VERSION. Use v6 or auto")
+	}
+}
+
+func normalizedAPIVersion(version string) string {
+	return strings.ToLower(strings.TrimSpace(version))
+}
+
+// ManagedFile returns the file name file mode writes: CONFIG_FILE when it is
+// set, otherwise the file owned by this instance.
+func (c *Config) ManagedFile() string {
+	if c.ConfigFile != "" {
+		return c.ConfigFile
+	}
+	return dnsmasq.OwnedFileName(c.InstanceID)
+}
+
+// ConfigFilePath returns the full path to the managed DNS file.
 func (c *Config) ConfigFilePath() string {
-	return c.ConfigDir + "/" + c.ConfigFile
+	return c.ConfigDir + "/" + c.ManagedFile()
 }
 
 // LoadConfig loads Pi-hole configuration from environment variables.
@@ -142,8 +173,9 @@ func (c *Config) ConfigFilePath() string {
 //
 // File mode settings:
 //   - CONFIG_DIR: Directory for config files (default: /etc/pihole)
-//   - CONFIG_FILE: Filename for custom DNS (default: custom.list)
-//   - RELOAD_COMMAND: Command to reload Pi-hole (default: pihole restartdns reload-lists)
+//   - CONFIG_FILE: Filename for managed records (default: dnsweaver-<instance ID>.conf, or
+//     dnsweaver-default.conf when no instance ID is set)
+//   - RELOAD_COMMAND: Repeatable activation command (required for writes in file mode)
 //
 // Common settings:
 //   - ZONE: DNS zone for record filtering (optional)
@@ -159,16 +191,19 @@ func LoadConfig(instanceName string) (*Config, error) {
 	mode := Mode(strings.ToLower(modeStr))
 
 	config := &Config{
-		StateDir:      getEnv(prefix + "STATE_DIR"),
 		Mode:          mode,
 		URL:           getEnv(prefix + "URL"),
 		Password:      getEnvOrFile(prefix+"PASSWORD", prefix+"PASSWORD_FILE"),
 		APIVersion:    getEnvWithDefault(prefix+"API_VERSION", "auto"),
 		ConfigDir:     getEnvWithDefault(prefix+"CONFIG_DIR", DefaultConfigDir),
-		ConfigFile:    getEnvWithDefault(prefix+"CONFIG_FILE", DefaultConfigFile),
-		ReloadCommand: getEnvWithDefault(prefix+"RELOAD_COMMAND", DefaultReloadCommand),
+		ConfigFile:    getEnv(prefix + "CONFIG_FILE"),
+		ReloadCommand: strings.TrimSpace(getEnv(prefix + "RELOAD_COMMAND")),
 		Zone:          getEnv(prefix + "ZONE"),
 		TTL:           DefaultTTL,
+	}
+
+	if err := config.setUpgradeConfig(getEnv(prefix+"STATE_DIR"), getEnv(prefix+"UPGRADE_DNS_ADDRESS"), getEnv(prefix+"UPGRADE_WRITERS_PAUSED")); err != nil {
+		return nil, err
 	}
 
 	// Parse optional TTL
@@ -201,24 +236,20 @@ func LoadConfig(instanceName string) (*Config, error) {
 //   - zone: DNS zone
 //   - ttl: Record TTL
 func LoadConfigFromMap(name string, m map[string]string) (*Config, error) {
-	// ACCESS_MODE is the preferred key (v0.10.0+), fall back to deprecated MODE
-	modeStr := getMapValue(m, "access_mode")
-	if modeStr == "" {
-		modeStr = getMapValueWithDefault(m, "mode", string(ModeAPI))
-	}
-	mode := Mode(strings.ToLower(modeStr))
-
 	config := &Config{
-		StateDir:      getMapValue(m, "state_dir"),
-		Mode:          mode,
+		Mode:          accessModeFromMap(m),
 		URL:           getMapValue(m, "url"),
 		Password:      getMapValue(m, "password"),
 		APIVersion:    getMapValueWithDefault(m, "api_version", "auto"),
 		ConfigDir:     getMapValueWithDefault(m, "config_dir", DefaultConfigDir),
-		ConfigFile:    getMapValueWithDefault(m, "config_file", DefaultConfigFile),
-		ReloadCommand: getMapValueWithDefault(m, "reload_command", DefaultReloadCommand),
+		ConfigFile:    getMapValue(m, "config_file"),
+		ReloadCommand: strings.TrimSpace(getMapValue(m, "reload_command")),
 		Zone:          getMapValue(m, "zone"),
 		TTL:           DefaultTTL,
+	}
+
+	if err := config.setUpgradeConfig(getMapValue(m, "state_dir"), getMapValue(m, "upgrade_dns_address"), getMapValue(m, "upgrade_writers_paused")); err != nil {
+		return nil, err
 	}
 
 	// Parse optional TTL
@@ -235,6 +266,14 @@ func LoadConfigFromMap(name string, m map[string]string) (*Config, error) {
 	}
 
 	return config, nil
+}
+
+func accessModeFromMap(m map[string]string) Mode {
+	mode := getMapValue(m, "access_mode")
+	if mode == "" {
+		mode = getMapValueWithDefault(m, "mode", string(ModeAPI))
+	}
+	return Mode(strings.ToLower(mode))
 }
 
 // Helper functions for loading configuration

@@ -1,16 +1,18 @@
 ---
 title: Automatic DNS records for containers, VMs & clusters
-description: dnsweaver reads hostnames from seven sources (Traefik, Caddy, nginx-proxy, native labels, Kubernetes, Proxmox VE, Incus) and writes records to twelve DNS providers, with split-horizon out of the box.
+description: Configure hostname discovery, DNS providers and split-horizon routing in dnsweaver.
 ---
 
 # dnsweaver
 
 **Automatic DNS records for containers, VMs & clusters.**
 
-dnsweaver reads hostnames from seven sources and writes records to twelve DNS providers. A container starts with a Traefik label or a Proxmox VM boots, and the record appears; when they go away, so does it. Internal and external records come from the same labels, so **split-horizon** costs nothing extra.
+dnsweaver reads hostnames from eight source types, including separate Caddy label and API sources. A container label or a Proxmox VM can declare a DNS record. Its creation and cleanup depend on the provider’s write and ownership rules. The same labels can route a name to internal and external DNS for **split-horizon** deployments.
 
-![Seven sources feed dnsweaver, which writes to twelve DNS providers](assets/brand/flow-light.svg#only-light){ .dnsw-flow }
-![Seven sources feed dnsweaver, which writes to twelve DNS providers](assets/brand/flow-dark.svg#only-dark){ .dnsw-flow }
+![Hostnames from several sources flow through dnsweaver to DNS providers](assets/brand/flow-light.svg#only-light){ .dnsw-flow }
+![Hostnames from several sources flow through dnsweaver to DNS providers](assets/brand/flow-dark.svg#only-dark){ .dnsw-flow }
+
+[Route 53](providers/route53.md) is new in 4.0 and has not yet been tested against a live hosted zone.
 
 ---
 
@@ -22,7 +24,7 @@ dnsweaver reads hostnames from seven sources and writes records to twelve DNS pr
 
     ---
 
-    Route different domains to different DNS providers. Twelve providers: Technitium, Cloudflare, OVHcloud, AdGuard Home, RFC 2136, PowerDNS, OPNsense, pfSense, UniFi Network, Pi-hole, dnsmasq, and webhook.
+    Route different domains to different DNS providers. Twelve established providers: Technitium, Cloudflare, OVHcloud, AdGuard Home, RFC 2136, PowerDNS, OPNsense, pfSense, UniFi Network, Pi-hole, dnsmasq, and webhook. 4.0 adds [Route 53](providers/route53.md).
 
     [:octicons-arrow-right-24: Providers](providers/index.md)
 
@@ -34,11 +36,11 @@ dnsweaver reads hostnames from seven sources and writes records to twelve DNS pr
 
     [:octicons-arrow-right-24: Split-Horizon Guide](deployment/split-horizon.md)
 
--   :material-source-branch:{ .lg .middle } **Seven Sources**
+-   :material-source-branch:{ .lg .middle } **Eight Sources**
 
     ---
 
-    Traefik, Caddy, nginx-proxy, native labels, Kubernetes, Proxmox VE, and Incus. All peers. Enable any combination with `DNSWEAVER_SOURCES`.
+    Traefik, Caddy labels, the Caddy Admin API, nginx-proxy, native labels, Kubernetes, Proxmox VE, and Incus. Configure discovery with `DNSWEAVER_SOURCES`.
 
     [:octicons-arrow-right-24: Sources Overview](sources/index.md)
 
@@ -110,9 +112,9 @@ flowchart LR
 
     2. dnsweaver extracts the hostname and matches it against configured provider domain patterns
 
-    3. The matching provider creates the DNS record:
+    3. With the required write permissions and insertion support, the matching provider creates the record:
         - **A record**: `myapp.home.example.com → 192.0.2.100`
-        - **CNAME**: `myapp.example.com → proxy.example.com`
+        - **CNAME in a separate DNS view**: `myapp.home.example.com → proxy.example.com`
 
     4. When the container stops, the DNS record is automatically cleaned up
 
@@ -130,13 +132,13 @@ flowchart LR
             - host: myapp.home.example.com # (1)!
         ```
 
-        1. dnsweaver watches Ingress, IngressRoute (Traefik CRD), HTTPRoute (Gateway API), and Service resources
+        1. dnsweaver watches Ingress, IngressRoute (Traefik CRD), HTTPRoute (Gateway API) resources, and Services with `DNSWEAVER_K8S_WATCH_SERVICES=true` (off by default)
 
     2. dnsweaver extracts the hostname and matches it against configured provider domain patterns
 
-    3. The matching provider creates the DNS record:
+    3. With the required write permissions and insertion support, the matching provider creates the record:
         - **A record**: `myapp.home.example.com → 192.0.2.100`
-        - **CNAME**: `myapp.example.com → proxy.example.com`
+        - **CNAME in a separate DNS view**: `myapp.home.example.com → proxy.example.com`
 
     4. When the resource is deleted, the DNS record is automatically cleaned up
 
@@ -152,7 +154,7 @@ flowchart LR
 
     2. dnsweaver extracts the VM or LXC hostname and IP, then matches against configured provider domain patterns
 
-    3. The matching provider creates the DNS record:
+    3. With the required write permissions and insertion support, the matching provider creates the record:
         - **A record**: `myvm.home.example.com → 192.0.2.10`
 
     4. When the VM or LXC is stopped or deleted, the DNS record is automatically cleaned up
@@ -169,7 +171,7 @@ flowchart LR
 
     2. dnsweaver extracts the instance hostname and IP, then matches against configured provider domain patterns
 
-    3. The matching provider creates the DNS record:
+    3. With the required write permissions and insertion support, the matching provider creates the record:
         - **A record**: `myinstance.home.example.com → 192.0.2.20`
 
     4. When the instance is stopped or deleted, the DNS record is automatically cleaned up
@@ -181,7 +183,7 @@ flowchart LR
     ```yaml
     services:
       dnsweaver:
-        image: maxamill/dnsweaver:v3
+        image: ${DNSWEAVER_IMAGE:?Set the dnsweaver 4.0 image}
         environment:
           - DNSWEAVER_INSTANCES=internal-dns # (1)!
           - DNSWEAVER_INTERNAL_DNS_TYPE=technitium # (2)!
@@ -195,53 +197,71 @@ flowchart LR
           - /var/run/docker.sock:/var/run/docker.sock:ro
         secrets:
           - technitium_token
+    secrets:
+      technitium_token:
+        file: ./technitium_token.txt
     ```
 
     1. Comma-separated list of provider instance names
-    2. Provider type: `technitium`, `cloudflare`, `pihole`, `adguard`, `unifi`, `dnsmasq`, `rfc2136`, or `webhook`
+    2. Choose a [provider type](providers/index.md#provider-comparison) that can create the requested records.
     3. Target IP for A records (or CNAME target hostname)
     4. Domain patterns to match—wildcards supported
 
+    Configure [Technitium’s DNS UPDATE prerequisites](providers/technitium.md) before starting dnsweaver.
+
 === "Kubernetes (Helm)"
+
+    Save the example as `values.yaml`. Leave `image.tag` empty to use the image pinned by
+    the published chart.
+
+    ```yaml
+    config:
+      providers:
+        - name: internal-dns
+          type: technitium
+          record_type: A
+          target: 192.0.2.100
+          domains: ["*.home.example.com"]
+          config:
+            url: http://dns.internal:5380
+            zone: home.example.com
+    extraEnv:
+      - name: DNSWEAVER_INTERNAL_DNS_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: dnsweaver-credentials
+            key: technitium-token
+    ```
+
+    Create the namespace and Secret as shown in the [Kubernetes deployment guide](deployment/kubernetes.md#credentials), then install the published 3.7.1 chart.
 
     ```bash
     helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver \
-      --version 3.7.1 --namespace dnsweaver --create-namespace \
-      -f my-values.yaml
+      --version 3.7.1 --namespace dnsweaver -f values.yaml
     ```
 
-    !!! note "Chart availability"
-        The first planned OCI chart release is v3.7.1. Until it's published, check out `v3.6.1` and use `deploy/helm/dnsweaver/` as the chart path. Skip `v3.7.0` because that tag has no release image. The chart has no providers configured by default, so configure at least one in `my-values.yaml` and supply its credentials through a Kubernetes Secret. The [Kubernetes guide](deployment/kubernetes.md#helm) has a complete example.
+    To try a chart from a candidate checkout, follow [Test a release candidate](upgrading/4.0.md#test-a-release-candidate).
 
 === "Kubernetes (Kustomize)"
 
+    Create an overlay that uses
+    `https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base?ref=v3.7.1` and pin the image to
+    `maxamill/dnsweaver:v3.7.1`. Configure a provider in the ConfigMap and its credentials in a Secret
+    before applying the overlay.
+
     ```bash
-    kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
+    kubectl apply -k ./my-overlay
     ```
 
-    Then configure via ConfigMap and Secret. See the [Kubernetes deployment guide](deployment/kubernetes.md).
+    See the [Kubernetes deployment guide](deployment/kubernetes.md).
 
 [:octicons-arrow-right-24: Getting Started](getting-started.md){ .md-button .md-button--primary }
 [:octicons-arrow-right-24: Configuration](configuration/environment.md){ .md-button }
 
 ## Supported Providers
 
-<div class="grid" markdown>
-
-| Provider | Record Types | Notes |
-| :------- | :----------- | :---- |
-| [Technitium](providers/technitium.md) | A, AAAA, CNAME, SRV, TXT | Full-featured self-hosted DNS |
-| [Cloudflare](providers/cloudflare.md) | A, AAAA, CNAME, SRV, TXT | With optional proxy support |
-| [OVHcloud](providers/ovh.md) | A, AAAA, CNAME, SRV, TXT | Public DNS for OVH-hosted domains |
-| [RFC 2136](providers/rfc2136.md) | A, AAAA, CNAME, SRV, TXT | BIND, Windows DNS, PowerDNS, Knot |
-| [PowerDNS](providers/powerdns.md) | A, AAAA, CNAME, SRV, TXT | Native Authoritative HTTP API |
-| [Pi-hole](providers/pihole.md) | A, CNAME | API or file mode |
-| [AdGuard Home](providers/adguard.md) | A, AAAA, CNAME | DNS rewrite management |
-| [UniFi Network](providers/unifi.md) | A, AAAA, CNAME, SRV, TXT | Official Integration API (Network 10.6+, served by a UniFi gateway) |
-| [dnsmasq](providers/dnsmasq.md) | A, CNAME | File-based configuration |
-| [Webhook](providers/webhook.md) | A, AAAA, CNAME, TXT | Custom integrations |
-
-</div>
+See the [provider comparison](providers/index.md#provider-comparison) for write
+prerequisites and the workload record types each provider can create.
 
 ---
 

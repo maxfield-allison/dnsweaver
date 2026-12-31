@@ -61,7 +61,7 @@ func TestBuildHostKeyCallback_KnownHostsMatch(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	cb, err := c.buildHostKeyCallback()
+	cb, _, err := c.buildHostKeyCallback()
 	if err != nil {
 		t.Fatalf("buildHostKeyCallback() error = %v", err)
 	}
@@ -89,7 +89,7 @@ func TestBuildHostKeyCallback_KnownHostsMismatch(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	cb, err := c.buildHostKeyCallback()
+	cb, _, err := c.buildHostKeyCallback()
 	if err != nil {
 		t.Fatalf("buildHostKeyCallback() error = %v", err)
 	}
@@ -115,7 +115,7 @@ func TestBuildHostKeyCallback_UnknownHost(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	cb, err := c.buildHostKeyCallback()
+	cb, _, err := c.buildHostKeyCallback()
 	if err != nil {
 		t.Fatalf("buildHostKeyCallback() error = %v", err)
 	}
@@ -139,7 +139,7 @@ func TestBuildHostKeyCallback_StrictWithoutFile(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	if _, err := c.buildHostKeyCallback(); err == nil {
+	if _, _, err := c.buildHostKeyCallback(); err == nil {
 		t.Error("expected error when strict host key checking is enabled without a known_hosts file")
 	}
 }
@@ -157,7 +157,7 @@ func TestBuildHostKeyCallback_StrictWithIgnoreConflict(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	if _, err := c.buildHostKeyCallback(); err == nil {
+	if _, _, err := c.buildHostKeyCallback(); err == nil {
 		t.Error("expected error when strict checking is combined with HOST_KEY_CALLBACK=ignore")
 	}
 }
@@ -174,7 +174,7 @@ func TestBuildHostKeyCallback_MissingKnownHostsFile(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	if _, err := c.buildHostKeyCallback(); err == nil {
+	if _, _, err := c.buildHostKeyCallback(); err == nil {
 		t.Error("expected error when known_hosts file does not exist")
 	}
 }
@@ -190,7 +190,7 @@ func TestBuildHostKeyCallback_InsecureDefault(t *testing.T) {
 		logger: slog.Default(),
 	}
 
-	cb, err := c.buildHostKeyCallback()
+	cb, _, err := c.buildHostKeyCallback()
 	if err != nil {
 		t.Fatalf("buildHostKeyCallback() error = %v", err)
 	}

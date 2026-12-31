@@ -28,11 +28,19 @@ dnsweaver supports multiple DNS providers, each with different capabilities and 
 
     [:octicons-arrow-right-24: Configuration](ovh.md)
 
+-   :material-cloud-outline:{ .lg .middle } **Amazon Route 53**
+
+    ---
+
+    Public DNS in one hosted zone, new in 4.0. AWS API.
+
+    [:octicons-arrow-right-24: Configuration](route53.md)
+
 -   :material-dns:{ .lg .middle } **Technitium**
 
     ---
 
-    Self-hosted, full-featured DNS server. REST API.
+    Self-hosted DNS server. Reads through its REST API and writes as signed DNS UPDATE.
 
     [:octicons-arrow-right-24: Configuration](technitium.md)
 
@@ -64,7 +72,7 @@ dnsweaver supports multiple DNS providers, each with different capabilities and 
 
     ---
 
-    Industry-standard Dynamic DNS protocol. BIND, Windows DNS, PowerDNS, etc.
+    For new records, use shared-secret HMAC TSIG over TCP or verified TLS. Secure-only Active Directory DNS zones require GSS-TSIG, which dnsweaver does not implement.
 
     [:octicons-arrow-right-24: Configuration](rfc2136.md)
 
@@ -72,7 +80,7 @@ dnsweaver supports multiple DNS providers, each with different capabilities and 
 
     ---
 
-    PowerDNS Authoritative Server via its native HTTP API. REST API.
+    PowerDNS Authoritative Server. Reads through its HTTP API and writes as signed DNS UPDATE.
 
     [:octicons-arrow-right-24: Configuration](powerdns.md)
 
@@ -80,7 +88,7 @@ dnsweaver supports multiple DNS providers, each with different capabilities and 
 
     ---
 
-    Network-wide ad blocker with DNS rewrite management. REST API.
+    Network-wide ad blocker with a shared filter-list file and REST API activation.
 
     [:octicons-arrow-right-24: Configuration](adguard.md)
 
@@ -112,20 +120,27 @@ dnsweaver supports multiple DNS providers, each with different capabilities and 
 
 ## Provider Comparison
 
-| Provider | API Type | Record Types | Best For |
-| :------- | :------- | :----------- | :------- |
-| [Technitium](technitium.md) | REST API | A, AAAA, CNAME, SRV, TXT | Self-hosted, full-featured DNS |
-| [Cloudflare](cloudflare.md) | REST API | A, AAAA, CNAME, SRV, MX, NS, TXT | Public DNS with CDN/proxy |
-| [OVHcloud](ovh.md) | REST API | A, AAAA, CNAME, SRV, TXT | Public DNS for OVH-hosted domains |
-| [RFC 2136](rfc2136.md) | DNS Protocol | A, AAAA, CNAME, SRV, TXT | BIND, Windows DNS, PowerDNS, Knot |
-| [PowerDNS](powerdns.md) | REST API | A, AAAA, CNAME, SRV, TXT | PowerDNS via native HTTP API |
-| [Pi-hole](pihole.md) | REST API or File | A, CNAME | Existing Pi-hole setups |
-| [AdGuard Home](adguard.md) | REST API | A, AAAA, CNAME | Existing AdGuard Home setups |
-| [OPNsense](opnsense.md) | REST API | A, AAAA | Unbound or Dnsmasq host overrides on OPNsense |
-| [pfSense](pfsense.md) | REST API | A, AAAA | Unbound or Dnsmasq host overrides on pfSense |
-| [UniFi Network](unifi.md) | REST API | A, AAAA, CNAME, SRV, TXT | UniFi OS consoles and UniFi OS Server (Network 10.6+); records are served by a UniFi gateway |
-| [dnsmasq](dnsmasq.md) | File | A, CNAME | Simple file-based DNS |
-| [Webhook](webhook.md) | HTTP Callback | Any | Custom integrations |
+The table lists new workload records that reconciliation can create with the provider's
+write prerequisites in place. Additional types may be readable through a provider's
+API or used for ownership metadata.
+
+| Provider | Interface | New workload records in 4.0 | Write prerequisites |
+| :------- | :-------- | :-------------------------- | :------------------ |
+| [Technitium](technitium.md) | REST API + DNS UPDATE | A, AAAA, CNAME, SRV, TXT | Signed DNS UPDATE |
+| [Cloudflare](cloudflare.md) | REST API | A, AAAA, CNAME, MX, NS, SRV, TXT | API token with DNS edit permission |
+| [OVHcloud](ovh.md) | REST API | A, AAAA, CNAME, SRV, TXT | Persistent ID file |
+| [Amazon Route 53](route53.md) | AWS API | A, AAAA, CNAME | Managed mode, TXT ownership in legacy storage, `DNSWEAVER_INSTANCE_ID`, adoption off |
+| [RFC 2136](rfc2136.md) | DNS UPDATE | A, AAAA, CNAME, SRV, TXT | Shared-secret TSIG over TCP or verified TLS |
+| [PowerDNS](powerdns.md) | REST API + DNS UPDATE | A, AAAA, CNAME, SRV, TXT | Signed DNS UPDATE |
+| [Pi-hole](pihole.md) | REST API or file | A, CNAME; AAAA in API mode | Pi-hole v6 API or an included, activated file |
+| [AdGuard Home](adguard.md) | REST API + filter file | A, AAAA, CNAME | A shared filter-list directory |
+| [OPNsense](opnsense.md) | REST API | A, AAAA | Unbound or Dnsmasq host overrides |
+| [pfSense](pfsense.md) | REST API | A, AAAA | Unbound or Dnsmasq host overrides |
+| [UniFi Network](unifi.md) | REST API | A, AAAA, CNAME, SRV, TXT | Persistent ID file, Network 10.6+, and a UniFi gateway serving the policies |
+| [dnsmasq](dnsmasq.md) | File | A, CNAME | An included, activated file |
+| [Webhook](webhook.md) | HTTP callback | A, AAAA, CNAME, SRV, TXT | A protocol 2 receiver that passes its probe |
+
+[Amazon Route 53](route53.md) is new in 4.0 and has not been tried against a live AWS account.
 
 ## Multi-Provider Architecture
 
@@ -135,28 +150,9 @@ dnsweaver is designed to manage **multiple providers simultaneously**. This enab
 - **Redundancy**: Records in multiple DNS providers for failover
 - **Migration**: Gradual transition between DNS providers
 
-### Example: Split-Horizon Setup
-
-```bash
-DNSWEAVER_INSTANCES=internal,external
-
-# Internal: Technitium for LAN resolution
-DNSWEAVER_INTERNAL_TYPE=technitium
-DNSWEAVER_INTERNAL_RECORD_TYPE=A
-DNSWEAVER_INTERNAL_TARGET=192.0.2.100
-DNSWEAVER_INTERNAL_DOMAINS=*.example.com
-
-# External: Cloudflare for public resolution
-DNSWEAVER_EXTERNAL_TYPE=cloudflare
-DNSWEAVER_EXTERNAL_RECORD_TYPE=CNAME
-DNSWEAVER_EXTERNAL_TARGET=proxy.example.com
-DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-```
-
-With this configuration, when a container with label `Host(`app.example.com`)` starts, or a Kubernetes Ingress with host `app.example.com` is created:
-
-1. Technitium gets: `app.example.com → A → 192.0.2.100`
-2. Cloudflare gets: `app.example.com → CNAME → proxy.example.com`
+See the [split-horizon guide](../deployment/split-horizon.md) for routing patterns and the
+[Cloudflare example](cloudflare.md#split-horizon-with-cloudflare) for a setup that publishes
+the same names internally and publicly.
 
 ## Provider Selection
 
@@ -165,12 +161,12 @@ When a hostname is extracted from a container, dnsweaver checks it against each 
 ```
 Container: app.home.example.com
 
-Provider A (domains: *.home.example.com) → ✅ Match → Create record
-Provider B (domains: *.example.com)      → ✅ Match → Create record
+Provider A (domains: *.home.example.com) → ✅ Match → Check eligibility
+Provider B (domains: *.example.com)      → ✅ Match → Check eligibility
 Provider C (domains: *.other.com)        → ❌ No match → Skip
 ```
 
-Use `EXCLUDE_DOMAINS` to prevent overlapping matches when needed.
+Use `EXCLUDE_DOMAINS` to prevent overlapping matches when needed. Selection, entrypoints and the provider’s write prerequisites still apply.
 
 ## Common Settings
 
@@ -179,22 +175,22 @@ All providers share these configuration options:
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `TYPE` | Yes | Provider type |
-| `RECORD_TYPE` | Yes | `A`, `AAAA`, `CNAME`, or `SRV` |
-| `TARGET` | Yes | Record value (IP or hostname) |
-| `DOMAINS` | Yes | Glob patterns to match |
+| `RECORD_TYPE` | No | `A` (default), `AAAA`, or `CNAME`. Supported choices depend on the provider. |
+| `TARGET` | Yes, unless `TARGET_MODE` is set | Record value (IP or hostname) |
+| `DOMAINS` | Yes, or `DOMAINS_REGEX` | Glob patterns to match |
 | `EXCLUDE_DOMAINS` | No | Patterns to exclude |
 | `TTL` | No | Record TTL in seconds |
 
 ## Ownership Tracking
 
-By default, dnsweaver creates TXT records alongside DNS records to track ownership:
+On providers that use per-member TXT ownership, an A record and its ownership marker can look like this:
 
 ```
 app.example.com         A      192.0.2.100
-_dnsweaver.app.example.com  TXT    "owner=dnsweaver,source=docker,id=abc123"
+_dnsweaver.app.example.com  TXT    "heritage=dnsweaver,instance=example,record-target=MTkyLjAuMi4xMDA,record-type=A,record-version=2"
 ```
 
-This prevents dnsweaver from modifying records it didn't create. Disable with:
+Other providers store ownership in rows, files, or a zone's shared ownership record. See [Ownership Storage](../configuration/ownership.md) for the storage and reconciliation rules. To disable TXT ownership tracking:
 
 ```bash
 DNSWEAVER_OWNERSHIP_TRACKING=false

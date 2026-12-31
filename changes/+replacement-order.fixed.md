@@ -1,0 +1,1 @@
+Before removing an answer to change its type or replace a CNAME, dnsweaver checks whether it can create the replacement. AdGuard Home also checks the new target first. If the replacement fails, dnsweaver tries to restore the previous answer and its ownership, reports any result it cannot confirm and leaves an answer added by another writer alone.

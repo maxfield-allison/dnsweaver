@@ -1,9 +1,9 @@
 package rfc2136
 
 import (
+	"errors"
 	"log/slog"
 
-	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
@@ -17,30 +17,27 @@ func Factory() provider.Factory {
 			return nil, err
 		}
 
+		// Registry callers supply the same policy in both places. Direct
+		// factory callers may supply only the shared TLS settings.
+		if cfg.HTTP.TLSSkipVerify {
+			return nil, errors.New("RFC 2136 requires certificate verification")
+		}
+		if shared := cfg.HTTP.TLS; shared != nil && !shared.IsZero() {
+			if !providerCfg.TLS.IsZero() && providerCfg.TLS != *shared {
+				return nil, errors.New("conflicting RFC 2136 TLS settings")
+			}
+			providerCfg.TLS = *shared
+		}
+
 		// Use logger from HTTP config (even though we don't use HTTP, it's our config source)
 		logger := cfg.HTTP.Logger
 		if logger == nil {
 			logger = slog.Default()
 		}
 
-		// Create the dnsupdate client
-		client, err := dnsupdate.NewClient(providerCfg.ToDNSUpdateConfig(), dnsupdate.WithLogger(logger))
+		p, err := New(cfg.Name, providerCfg, WithProviderLogger(logger))
 		if err != nil {
 			return nil, err
-		}
-
-		// Create the catalog for hostname enumeration
-		catalog := dnsupdate.NewCatalog(client, providerCfg.Zone, logger)
-
-		// Create the provider
-		p := &Provider{
-			name:    cfg.Name,
-			server:  providerCfg.Server,
-			zone:    providerCfg.Zone,
-			ttl:     providerCfg.TTL,
-			client:  client,
-			catalog: catalog,
-			logger:  logger,
 		}
 
 		logger.Info("RFC 2136 provider created",
@@ -48,7 +45,7 @@ func Factory() provider.Factory {
 			slog.String("server", providerCfg.Server),
 			slog.String("zone", providerCfg.Zone),
 			slog.Bool("tsig", providerCfg.TSIGKeyName != ""),
-			slog.Bool("tcp", providerCfg.UseTCP),
+			slog.String("transport", p.client.Transport()),
 			slog.Bool("catalog_enabled", true),
 		)
 

@@ -81,18 +81,20 @@ labels:
 | `dnsweaver.hostnames` | - | Comma-separated list of hostnames |
 | `dnsweaver.instances` | all matching providers | Comma-separated provider instance names for all hostnames on the workload, including other sources. See [workload selection](../configuration/multi-instance.md#workload-provider-selection). |
 | `dnsweaver.enabled` | `true` | Enable/disable processing |
-| `dnsweaver.ttl` | - | Override TTL for this container |
-| `dnsweaver.proxied` | provider default | Cloudflare proxy (orange-cloud) override — `true` or `false`. Applies to every hostname on the container. Ignored by non-Cloudflare providers. |
+| `dnsweaver.ttl` | - | TTL override for hostnames declared by `dnsweaver.hostname` or `dnsweaver.hostnames` |
+| `dnsweaver.proxied` | provider default | Cloudflare proxy (orange-cloud) override — `true` or `false`. Applies to hostnames declared by `dnsweaver.hostname` or `dnsweaver.hostnames`. Ignored by non-Cloudflare providers. |
 | `dnsweaver.adopt` | provider/global policy | Enable or disable existing-record adoption for every hostname discovered from this workload, including hostnames found by Traefik. Enabling requires the matching provider's `ADOPT_EXISTING_ALLOW_OVERRIDES` gate. Disabling is always honored. |
 
 ### Named Record Labels
 
-For advanced use cases, use the named record format: `dnsweaver.records.<name>.<field>`
+For advanced use cases, use the named record format `dnsweaver.records.<name>.<field>`.
+Set TTL and proxy overrides on each named record. Omitted TTL and proxy
+options use the matching provider instance's defaults.
 
 | Label Pattern | Default | Description |
 |---------------|---------|-------------|
 | `dnsweaver.records.<name>.hostname` | - | Hostname for this record (required) |
-| `dnsweaver.records.<name>.type` | `A` | Record type: `A`, `AAAA`, `CNAME`, `SRV`, `MX`, `NS`, `TXT` |
+| `dnsweaver.records.<name>.type` | provider record type | Record type: `A`, `AAAA`, `CNAME`, `SRV`, `MX`, `NS`, `TXT` |
 | `dnsweaver.records.<name>.target` | - | Override target (IP or hostname) |
 | `dnsweaver.records.<name>.provider` | - | Override the workload selection for this record; the instance must still match the configured domain and workload filters |
 | `dnsweaver.records.<name>.ttl` | - | TTL for this specific record |
@@ -171,6 +173,7 @@ services:
     labels:
       - "dnsweaver.records.mc.hostname=_minecraft._tcp.mc.example.com"
       - "dnsweaver.records.mc.type=SRV"
+      - "dnsweaver.records.mc.target=mc.example.com"
       - "dnsweaver.records.mc.port=25565"
       - "dnsweaver.records.mc.priority=10"
       - "dnsweaver.records.mc.weight=100"
@@ -215,7 +218,7 @@ the `proxied` label overrides that provider's `PROXIED` default on a per-host
 basis. This is the typical "most services proxied, a few DNS-only" pattern —
 keep the provider default proxied and flip individual hosts off.
 
-Simple hostname form (applies to every hostname on the container):
+Simple hostname form (also applies to each hostname in `dnsweaver.hostnames`):
 
 ```yaml
 labels:
@@ -283,31 +286,36 @@ services:
       - DNSWEAVER_INTERNAL_DOMAINS=*.example.com
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+    secrets:
+      - dns_token
 
   my-service:
     image: nginx
     labels:
       - "dnsweaver.hostname=my-service.example.com"
+
+secrets:
+  dns_token:
+    file: ./secrets/dns_token.txt
 ```
 
 ## Priority and Conflicts
 
-When a container has both Traefik and dnsweaver labels:
-
-1. Both sources are processed independently
-2. Duplicate hostnames are deduplicated
-3. No conflict - same hostname from multiple sources creates one record
+When Traefik and dnsweaver labels on a workload declare the same
+hostname, a declaration with record options takes precedence over a bare
+hostname. The merged claim can still carry Traefik entrypoint metadata
+for provider matching. See [how hostname claims are combined](index.md#source-priority).
 
 ## Swarm Mode
 
-For Swarm, labels go on the service (same as Traefik):
+For a Swarm service, put native labels under `deploy.labels`:
 
 ```yaml
 services:
   myapp:
     image: myapp:latest
-    labels:  # Service labels (not deploy labels)
-      - "dnsweaver.hostname=myapp.example.com"
     deploy:
       replicas: 3
+      labels:
+        - "dnsweaver.hostname=myapp.example.com"
 ```

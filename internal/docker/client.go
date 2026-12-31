@@ -1,11 +1,10 @@
 // Package docker provides a client for interacting with Docker in both standalone and Swarm modes.
 //
-// The client abstracts away the differences between Docker Swarm services and standalone
-// containers, providing a unified Workload type that the reconciler can use without
-// knowing which mode Docker is running in.
+// The client exposes Docker Swarm services and standalone containers through a
+// unified Workload type.
 //
 // Mode Detection:
-//   - ModeAuto: Auto-detect based on Docker daemon state (default)
+//   - ModeAuto: Discover local standalone containers and, on a manager, Swarm services (default)
 //   - ModeSwarm: Force Swarm mode (fails if not in Swarm)
 //   - ModeStandalone: Force standalone mode
 //
@@ -28,6 +27,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/moby/moby/api/types/swarm"
@@ -38,7 +39,7 @@ import (
 type Mode string
 
 const (
-	// ModeAuto auto-detects whether Docker is in Swarm or standalone mode.
+	// ModeAuto discovers workload kinds according to the Docker daemon's role.
 	ModeAuto Mode = "auto"
 	// ModeSwarm forces Swarm mode operation.
 	ModeSwarm Mode = "swarm"
@@ -52,7 +53,7 @@ func (m Mode) String() string {
 }
 
 var (
-	// ErrNotSwarmMode is returned when a Swarm-only operation is attempted in standalone mode.
+	// ErrNotSwarmMode is returned when a Swarm-only operation is outside the discovery scope.
 	ErrNotSwarmMode = errors.New("operation requires Docker Swarm mode")
 	// ErrNotStandaloneMode is returned when a standalone-only operation is attempted in Swarm mode.
 	ErrNotStandaloneMode = errors.New("operation requires Docker standalone mode")
@@ -60,17 +61,23 @@ var (
 	ErrNotManager = errors.New("swarm mode detected but this node is not a manager")
 	// ErrSwarmNotActive is returned when Swarm mode is forced but Swarm is not active.
 	ErrSwarmNotActive = errors.New("swarm mode forced but swarm is not active")
+	// ErrWorkloadTypeRequired is returned for ID-only lookup on a mixed endpoint.
+	ErrWorkloadTypeRequired = errors.New("workload type is required when discovering Docker containers and services")
+	// ErrSwarmTaskContainer identifies a task container excluded from auto discovery.
+	ErrSwarmTaskContainer = errors.New("task container is excluded from automatic Docker discovery")
+	// ErrWorkloadNotFound indicates that a typed auto lookup received a 404 within the verified scope.
+	ErrWorkloadNotFound = errors.New("workload not found within Docker discovery scope")
 )
 
 // Client wraps the Docker SDK client with DNSWeaver-specific functionality.
 //
-// The client automatically detects whether Docker is running in Swarm or
-// standalone mode and provides appropriate methods for each. Use ListWorkloads()
-// for mode-agnostic workload listing.
+// Use ListWorkloads for a complete inventory across the configured scope.
 type Client struct {
 	docker         *client.Client
 	mode           Mode
 	detectedMode   Mode
+	legacyAuto     bool
+	scope          DiscoveryScope
 	logger         *slog.Logger
 	host           string
 	cleanupOnStop  bool          // If true, only list running containers; if false, include stopped
@@ -81,7 +88,7 @@ type Client struct {
 //
 // By default, the client:
 //   - Uses DOCKER_HOST environment variable or the default socket
-//   - Auto-detects Swarm vs standalone mode
+//   - Discovers supported workload kinds based on the daemon role
 //   - Uses slog.Default() for logging
 //
 // Options can be provided to customize behavior:
@@ -108,6 +115,9 @@ func NewClient(ctx context.Context, opts ...Option) (*Client, error) {
 	// API version negotiation is on by default in the moby client; a fixed
 	// DOCKER_API_VERSION from FromEnv still disables it.
 	dockerOpts = append(dockerOpts, client.FromEnv)
+	if c.mode == ModeAuto {
+		dockerOpts = append(dockerOpts, client.WithHTTPResponseHook(observeDockerResponse))
+	}
 
 	if c.host != "" {
 		dockerOpts = append(dockerOpts, client.WithHost(c.host))
@@ -116,6 +126,9 @@ func NewClient(ctx context.Context, opts ...Option) (*Client, error) {
 	// Create Docker client
 	dockerClient, err := client.New(dockerOpts...)
 	if err != nil {
+		if c.mode == ModeAuto {
+			return nil, dockerAutoRequestError("creating Docker client in auto mode (check the Docker connection configuration)", 0, err)
+		}
 		return nil, fmt.Errorf("creating docker client: %w", err)
 	}
 	c.docker = dockerClient
@@ -133,7 +146,13 @@ func NewClient(ctx context.Context, opts ...Option) (*Client, error) {
 	c.logger.Info("docker client initialized",
 		slog.String("mode", c.detectedMode.String()),
 		slog.String("configured_mode", c.mode.String()),
+		slog.String("swarm_role", string(c.scope.Role)),
+		slog.Bool("local_containers", c.scope.DiscoversContainers()),
+		slog.Bool("cluster_services", c.scope.DiscoversServices()),
 	)
+	if c.mode == ModeAuto && c.scope.Role == SwarmWorker {
+		c.logger.Info("discovering local standalone containers on Docker Swarm worker; cluster services require a manager endpoint")
+	}
 
 	return c, nil
 }
@@ -167,7 +186,7 @@ func (c *Client) connectWithRetry(ctx context.Context) error {
 		}
 
 		c.logger.Info("waiting for docker endpoint to become available",
-			slog.String("host", c.host),
+			slog.String("configured_mode", c.mode.String()),
 			slog.String("error", err.Error()),
 			slog.Duration("retry_in", wait),
 		)
@@ -205,6 +224,22 @@ func isTerminalModeErr(err error) bool {
 
 // initializeMode detects or verifies the Docker mode based on configuration.
 func (c *Client) initializeMode(ctx context.Context) error {
+	if c.mode == ModeAuto {
+		scope, err := c.readAutoScope(ctx)
+		if err != nil {
+			return err
+		}
+		if scope.legacyAuto && scope.Role == SwarmWorker {
+			return ErrNotManager
+		}
+		c.scope = scope
+		c.detectedMode = ModeStandalone
+		if scope.DiscoversServices() {
+			c.detectedMode = ModeSwarm
+		}
+		return nil
+	}
+
 	// Standalone needs nothing from /info, which a locked-down socket proxy
 	// (e.g. docker-socket-proxy with INFO=0) refuses: a ping proves the daemon is there.
 	if c.mode == ModeStandalone {
@@ -212,6 +247,7 @@ func (c *Client) initializeMode(ctx context.Context) error {
 			return fmt.Errorf("pinging docker: %w", err)
 		}
 		c.detectedMode = ModeStandalone
+		c.scope = DiscoveryScope{ConfiguredMode: ModeStandalone}
 		return nil
 	}
 
@@ -221,51 +257,47 @@ func (c *Client) initializeMode(ctx context.Context) error {
 	}
 	info := infoResult.Info
 
-	isSwarmActive := info.Swarm.LocalNodeState == swarm.LocalNodeStateActive
-	isManager := info.Swarm.ControlAvailable
-
-	c.logger.Debug("docker info retrieved",
-		slog.String("swarm_state", string(info.Swarm.LocalNodeState)),
-		slog.Bool("control_available", isManager),
-		slog.String("node_id", info.Swarm.NodeID),
-	)
-
-	switch c.mode {
-	case ModeAuto:
-		if isSwarmActive {
-			if !isManager {
-				return ErrNotManager
-			}
-			c.detectedMode = ModeSwarm
-		} else {
-			c.detectedMode = ModeStandalone
-		}
-
-	case ModeSwarm:
-		if !isSwarmActive {
+	if c.mode == ModeSwarm {
+		if info.Swarm.LocalNodeState != swarm.LocalNodeStateActive {
 			return ErrSwarmNotActive
 		}
-		if !isManager {
+		if !info.Swarm.ControlAvailable {
 			return ErrNotManager
 		}
 		c.detectedMode = ModeSwarm
-
-	case ModeStandalone:
-		c.detectedMode = ModeStandalone
+		c.scope = DiscoveryScope{
+			ConfiguredMode: ModeSwarm,
+			Role:           SwarmManager,
+			DaemonID:       info.ID,
+			NodeID:         info.Swarm.NodeID,
+		}
+		if info.Swarm.Cluster != nil {
+			c.scope.ClusterID = info.Swarm.Cluster.ID
+		}
 	}
 
 	return nil
 }
 
-// Mode returns the detected Docker mode.
-// This reflects the actual operating mode after initialization.
+// Mode returns the legacy projection of the startup scope. See Scope for the
+// enabled workload kinds, including local containers on an automatic manager.
 func (c *Client) Mode() Mode {
 	return c.detectedMode
 }
 
-// IsSwarm returns true if the client is operating in Swarm mode.
+// IsSwarm reports whether the startup scope includes Swarm service discovery.
 func (c *Client) IsSwarm() bool {
+	if c.mode == ModeAuto {
+		return c.scope.DiscoversServices()
+	}
 	return c.detectedMode == ModeSwarm
+}
+
+func (c *Client) discoversContainers() bool {
+	if c.mode == ModeAuto {
+		return c.scope.DiscoversContainers()
+	}
+	return c.detectedMode == ModeStandalone
 }
 
 // Close closes the underlying Docker client connection.
@@ -308,17 +340,41 @@ type Container struct {
 // ListServices returns all Swarm services with their labels.
 // Returns ErrNotSwarmMode if not in Swarm mode.
 func (c *Client) ListServices(ctx context.Context) ([]Service, error) {
-	if c.detectedMode != ModeSwarm {
+	if !c.IsSwarm() {
 		return nil, ErrNotSwarmMode
 	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
+	services, err := c.listServices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
+	return services, nil
+}
 
+func (c *Client) listServices(ctx context.Context) ([]Service, error) {
+	ctx, response := c.observeDiscoveryResponse(ctx)
 	services, err := c.docker.ServiceList(ctx, client.ServiceListOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("listing services: %w", err)
+		return nil, c.apiError(ctx, "listing services", response.status(), err)
+	}
+	if partialErr := response.err(); partialErr != nil {
+		return nil, fmt.Errorf("listing services: %w", partialErr)
 	}
 
+	ids, err := c.inventoryIDs(ctx, services.Items == nil, len(services.Items), "services")
+	if err != nil {
+		return nil, err
+	}
 	result := make([]Service, 0, len(services.Items))
 	for _, svc := range services.Items {
+		if err := validateInventoryItem(ids, "service", svc.ID, svc.Spec.Name); err != nil {
+			return nil, err
+		}
 		result = append(result, Service{
 			ID:     svc.ID,
 			Name:   svc.Spec.Name,
@@ -337,25 +393,51 @@ func (c *Client) ListServices(ctx context.Context) ([]Service, error) {
 // If cleanupOnStop is true (default), only running containers are returned.
 // If cleanupOnStop is false, both running and stopped containers are returned,
 // allowing DNS records to persist through stop/restart cycles.
-// Returns ErrNotStandaloneMode if in Swarm mode.
+// Explicit Swarm returns ErrNotStandaloneMode. Auto excludes Swarm task containers.
 func (c *Client) ListContainers(ctx context.Context) ([]Container, error) {
-	if c.detectedMode != ModeStandalone {
+	if !c.discoversContainers() {
 		return nil, ErrNotStandaloneMode
 	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
+	containers, err := c.listContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
+	return containers, nil
+}
 
+func (c *Client) listContainers(ctx context.Context) ([]Container, error) {
 	// Docker's running set includes paused and restarting containers. A status
 	// allow-list would narrow that set and miss new states in removal-only mode.
 	listOpts := client.ContainerListOptions{All: !c.cleanupOnStop}
 
+	ctx, response := c.observeDiscoveryResponse(ctx)
 	containers, err := c.docker.ContainerList(ctx, listOpts)
 	if err != nil {
-		return nil, fmt.Errorf("listing containers: %w", err)
+		return nil, c.apiError(ctx, "listing containers", response.status(), err)
+	}
+	if partialErr := response.err(); partialErr != nil {
+		return nil, fmt.Errorf("listing containers: %w", partialErr)
 	}
 
+	ids, err := c.inventoryIDs(ctx, containers.Items == nil, len(containers.Items), "containers")
+	if err != nil {
+		return nil, err
+	}
 	result := make([]Container, 0, len(containers.Items))
 	for _, ctr := range containers.Items {
 		name := normalizeContainerName(ctr.Names)
-
+		if err := validateInventoryItem(ids, "container", ctr.ID, name); err != nil {
+			return nil, err
+		}
+		if c.mode == ModeAuto && !c.legacyAuto && IsSwarmTask(ctr.Labels) {
+			continue
+		}
 		result = append(result, Container{
 			ID:     ctr.ID,
 			Name:   name,
@@ -369,6 +451,40 @@ func (c *Client) ListContainers(ctx context.Context) ([]Container, error) {
 	)
 
 	return result, nil
+}
+
+func (c *Client) inventoryIDs(ctx context.Context, nullList bool, size int, kind string) (map[string]struct{}, error) {
+	if c.mode != ModeAuto {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if nullList {
+		return nil, fmt.Errorf("listing %s: expected an array, got null", kind)
+	}
+	return make(map[string]struct{}, size), nil
+}
+
+func validateInventoryItem(ids map[string]struct{}, kind, id, name string) error {
+	if ids == nil {
+		return nil // Explicit modes retain their existing list response handling.
+	}
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(name) == "" {
+		return fmt.Errorf("invalid Docker %s listing: item is missing an ID or name", kind)
+	}
+	if _, exists := ids[id]; exists {
+		return fmt.Errorf("invalid Docker %s listing: duplicate ID", kind)
+	}
+	ids[id] = struct{}{}
+	return nil
+}
+
+// IsSwarmTask reports whether Docker labels or event attributes identify a Swarm task.
+func IsSwarmTask(labels map[string]string) bool {
+	_, taskMarker := labels["com.docker.swarm.task"]
+	_, taskID := labels["com.docker.swarm.task.id"]
+	return taskMarker || taskID
 }
 
 // normalizeContainerName extracts a clean container name from Docker's name list.
@@ -386,13 +502,23 @@ func normalizeContainerName(names []string) string {
 
 // GetServiceLabels returns the labels for a specific Swarm service by ID.
 func (c *Client) GetServiceLabels(ctx context.Context, serviceID string) (map[string]string, error) {
-	if c.detectedMode != ModeSwarm {
+	if !c.IsSwarm() {
 		return nil, ErrNotSwarmMode
 	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
 
-	svc, err := c.docker.ServiceInspect(ctx, serviceID, client.ServiceInspectOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("inspecting service %s: %w", serviceID, err)
+	requestCtx, response := c.observeDiscoveryResponse(ctx)
+	svc, err := c.docker.ServiceInspect(requestCtx, serviceID, client.ServiceInspectOptions{})
+	if partialErr := response.err(); partialErr != nil {
+		return nil, fmt.Errorf("inspecting service: %w", partialErr)
+	}
+	if finishErr := c.finishLabelRead(ctx, "service", serviceID, response.status(), err); finishErr != nil {
+		return nil, finishErr
+	}
+	if c.mode == ModeAuto && (strings.TrimSpace(svc.Service.ID) == "" || strings.TrimSpace(svc.Service.Spec.Name) == "") {
+		return nil, errors.New("invalid Docker service inspection: missing ID or name")
 	}
 
 	return svc.Service.Spec.Labels, nil
@@ -400,45 +526,81 @@ func (c *Client) GetServiceLabels(ctx context.Context, serviceID string) (map[st
 
 // GetContainerLabels returns the labels for a specific container by ID.
 func (c *Client) GetContainerLabels(ctx context.Context, containerID string) (map[string]string, error) {
-	if c.detectedMode != ModeStandalone {
+	if !c.discoversContainers() {
 		return nil, ErrNotStandaloneMode
 	}
-
-	ctr, err := c.docker.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("inspecting container %s: %w", containerID, err)
-	}
-
-	return ctr.Container.Config.Labels, nil
-}
-
-// ListWorkloads returns all workloads (services in Swarm mode, containers in standalone).
-// This provides a unified interface regardless of Docker mode.
-func (c *Client) ListWorkloads(ctx context.Context) ([]Workload, error) {
-	if c.detectedMode == ModeSwarm {
-		services, err := c.ListServices(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		workloads := make([]Workload, 0, len(services))
-		for _, svc := range services {
-			workloads = append(workloads, Workload{
-				ID:     svc.ID,
-				Name:   svc.Name,
-				Labels: svc.Labels,
-				Type:   WorkloadTypeService,
-			})
-		}
-		return workloads, nil
-	}
-
-	containers, err := c.ListContainers(ctx)
-	if err != nil {
+	if err := c.verifyAutoScope(ctx); err != nil {
 		return nil, err
 	}
 
-	workloads := make([]Workload, 0, len(containers))
+	requestCtx, response := c.observeDiscoveryResponse(ctx)
+	ctr, err := c.docker.ContainerInspect(requestCtx, containerID, client.ContainerInspectOptions{})
+	if partialErr := response.err(); partialErr != nil {
+		return nil, fmt.Errorf("inspecting container: %w", partialErr)
+	}
+	if finishErr := c.finishLabelRead(ctx, "container", containerID, response.status(), err); finishErr != nil {
+		return nil, finishErr
+	}
+	if ctr.Container.Config == nil || c.mode == ModeAuto && strings.TrimSpace(ctr.Container.ID) == "" {
+		return nil, errors.New("invalid Docker container inspection: missing ID or config")
+	}
+
+	labels := ctr.Container.Config.Labels
+	if c.mode == ModeAuto && !c.legacyAuto && IsSwarmTask(labels) {
+		return nil, ErrSwarmTaskContainer
+	}
+	return labels, nil
+}
+
+func (c *Client) finishLabelRead(ctx context.Context, kind, id string, status int, inspectErr error) error {
+	if c.mode == ModeAuto && (inspectErr == nil || status == http.StatusNotFound) {
+		// A 404 is evidence of absence only while the original scope still answers.
+		if err := c.verifyAutoScope(ctx); err != nil {
+			return err
+		}
+		if status == http.StatusNotFound {
+			return fmt.Errorf("inspecting %s: %w", kind, ErrWorkloadNotFound)
+		}
+	}
+	if inspectErr != nil {
+		if c.mode == ModeAuto {
+			return c.apiError(ctx, "inspecting "+kind, status, inspectErr)
+		}
+		return fmt.Errorf("inspecting %s %s: %w", kind, id, inspectErr)
+	}
+	return nil
+}
+
+// ListWorkloads returns a complete inventory of every enabled workload kind.
+// Auto validates the startup scope before and after listing.
+func (c *Client) ListWorkloads(ctx context.Context) ([]Workload, error) {
+	localContainers, swarmServices := c.discoversContainers(), c.IsSwarm()
+	if !localContainers && !swarmServices {
+		return nil, ErrNotStandaloneMode
+	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
+	var containers []Container
+	var services []Service
+	var err error
+	if localContainers {
+		containers, err = c.listContainers(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if swarmServices {
+		services, err = c.listServices(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := c.verifyAutoScope(ctx); err != nil {
+		return nil, err
+	}
+
+	workloads := make([]Workload, 0, len(containers)+len(services))
 	for _, ctr := range containers {
 		workloads = append(workloads, Workload{
 			ID:     ctr.ID,
@@ -447,14 +609,37 @@ func (c *Client) ListWorkloads(ctx context.Context) ([]Workload, error) {
 			Type:   WorkloadTypeContainer,
 		})
 	}
+	for _, svc := range services {
+		workloads = append(workloads, Workload{
+			ID:     svc.ID,
+			Name:   svc.Name,
+			Labels: svc.Labels,
+			Type:   WorkloadTypeService,
+		})
+	}
 	return workloads, nil
 }
 
-// GetWorkloadLabels returns the labels for a specific workload by ID.
-// Automatically uses the correct method based on current mode.
+// GetWorkloadLabels looks up an ID within a single-kind scope. Use
+// GetWorkloadLabelsByType when both workload kinds are enabled.
 func (c *Client) GetWorkloadLabels(ctx context.Context, workloadID string) (map[string]string, error) {
-	if c.detectedMode == ModeSwarm {
+	if c.IsSwarm() {
+		if c.discoversContainers() {
+			return nil, ErrWorkloadTypeRequired
+		}
 		return c.GetServiceLabels(ctx, workloadID)
 	}
 	return c.GetContainerLabels(ctx, workloadID)
+}
+
+// GetWorkloadLabelsByType retrieves labels through the endpoint for the given kind.
+func (c *Client) GetWorkloadLabelsByType(ctx context.Context, kind WorkloadType, id string) (map[string]string, error) {
+	switch kind {
+	case WorkloadTypeContainer:
+		return c.GetContainerLabels(ctx, id)
+	case WorkloadTypeService:
+		return c.GetServiceLabels(ctx, id)
+	default:
+		return nil, errors.New("unsupported Docker workload type")
+	}
 }

@@ -42,6 +42,35 @@ func newTestProvider(t *testing.T, serverURL string) *Provider {
 	return p
 }
 
+func TestOwnershipMigrationListsPaginatedAliasesAlongsideTXT(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		var body string
+		switch query.Get("type") + ":" + query.Get("page") {
+		case "TXT:1":
+			body = `{"success":true,"result":[]}`
+		case "CNAME:1":
+			body = `{"success":true,"result":[{"id":"first","name":"app.example.com","type":"CNAME","content":"host.example.com"}],"result_info":{"page":1,"total_pages":2}}`
+		case "CNAME:2":
+			body = `{"success":true,"result":[{"id":"second","name":"reserved.example.com","type":"CNAME","content":"host.example.com"}],"result_info":{"page":2,"total_pages":2}}`
+		default:
+			t.Errorf("unexpected records request: %s", r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	p := newTestProvider(t, server.URL)
+	records, err := p.ListOwnershipMigrationState(t.Context())
+	if err != nil || len(records) != 2 || records[1].Type != provider.RecordTypeCNAME || records[1].Hostname != "reserved.example.com" {
+		t.Fatalf("migration did not see a CNAME on the final page: %+v, %v", records, err)
+	}
+}
+
 func TestProvider_Name(t *testing.T) {
 	config := &Config{
 		Token:  "token",

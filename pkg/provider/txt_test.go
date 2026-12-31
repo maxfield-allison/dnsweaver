@@ -92,6 +92,29 @@ func TestDeclaredTXT(t *testing.T) {
 	}
 }
 
+func TestMapMemberOwnershipTXTTargetPreservesMalformedDockerScope(t *testing.T) {
+	const original = "heritage=dnsweaver,instance=x,record-version=2,record-type=TXT,record-target=ImNvbXBvc2UgcGF5bG9hZCI"
+	const presented = "heritage=dnsweaver,instance=x,record-version=2,record-type=TXT,record-target=IlwiY29tcG9zZSBwYXlsb2FkXCIi"
+	t.Run("duplicate scope on presentation", func(t *testing.T) {
+		const suffix = ",docker-scope=manager,docker-scope=none"
+		if got := MapMemberOwnershipTXTTarget(original+suffix, TXTPresentation); got != presented+suffix {
+			t.Errorf("converted marker = %q, want %q", got, presented+suffix)
+		}
+	})
+	t.Run("bare IDs on payload conversion", func(t *testing.T) {
+		const suffix = ",docker-scope=manager,docker-ids"
+		if got := MapMemberOwnershipTXTTarget(presented+suffix, TXTPayload); got != original+suffix {
+			t.Errorf("converted marker = %q, want %q", got, original+suffix)
+		}
+	})
+	t.Run("unassigned IDs keep the truncated marker unchanged", func(t *testing.T) {
+		const suffix = ",docker-ids"
+		if got := MapMemberOwnershipTXTTarget(presented+suffix, TXTPayload); got != presented+suffix {
+			t.Errorf("converted marker = %q, want the original truncated marker", got)
+		}
+	})
+}
+
 type presentationProvider struct{ Provider }
 
 func (presentationProvider) TXTPresentationText() {}

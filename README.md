@@ -12,13 +12,13 @@
 
 **Automatic DNS records for containers, VMs & clusters.**
 
-dnsweaver reads hostnames from seven sources and writes records to twelve DNS providers. A container starts with a Traefik label or a Proxmox VM boots, and the record appears; when they go away, so does it. Internal and external records come from the same labels, so split-horizon costs nothing extra.
+dnsweaver reads hostnames from eight sources and writes records to twelve DNS providers. A container starts with a Traefik label or a Proxmox VM boots, and the record appears; when they go away, so does it. Internal and external records come from the same labels, so split-horizon costs nothing extra.
 
 📚 **[Full Documentation](https://maxfield-allison.github.io/dnsweaver/)**
 
 [How dnsweaver works](https://workshop.probablyfine.dev/dnsweaver.html)
 
-> **Upgrading to 4.0?** Before upgrading to 4.0.0, run `dnsweaver config check` on 3.7.1 to find affected true/false values in your environment, `.env` files and Compose files. If you use a dnsweaver YAML file, run `dnsweaver --config PATH --validate` with the same file and environment as the service. Then check the startup log. 3.7.1 warns about each DNS provider that needs setup before 4.0, and about any Pi-hole instance using v5 API mode. See the [upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/).
+> **Upgrading to 4.0?** Before upgrading to 4.0.0, run `dnsweaver config check` on 3.7.1 to find affected true/false values in your environment, `.env` files and Compose files. If you use a dnsweaver YAML file, run `dnsweaver --config PATH --validate` with the same file and environment as the service. Check the startup log for providers that need setup before 4.0 and for any Pi-hole instance using v5 API mode. See the [upgrade guide](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/).
 
 ## Why dnsweaver?
 
@@ -34,12 +34,12 @@ If you manage a homelab with Traefik, Proxmox, and a self-hosted resolver and yo
 
 ## Features
 
-- 🔀 **Multi-Provider Support** — Route domains to matching providers, with optional [workload instance selection](docs/configuration/multi-instance.md#workload-provider-selection) in the unreleased source
+- 🔀 **Multi-Provider Support** — Route domains to matching providers, with optional [workload instance selection](docs/configuration/multi-instance.md#workload-provider-selection)
 - 🌐 **Split-Horizon DNS** — Internal and external records from the same container labels
-- 🧩 **Seven Sources** — Traefik, Caddy, nginx-proxy, native labels, Kubernetes, Proxmox VE, and Incus, in one binary. See [Supported Sources](#supported-sources)
+- 🧩 **Eight Sources** — Traefik, Caddy labels, the Caddy Admin API, nginx-proxy, native labels, Kubernetes, Proxmox VE, and Incus, in one binary. See [Supported Sources](#supported-sources)
 - 🏗️ **Separate ownership namespaces** — Use distinct instance IDs and non-conflicting record scopes for multiple dnsweaver processes; this does not provide leader election or active-active HA
 - 🔒 **Socket Proxy Compatible** — Connect via TCP to a Docker socket proxy for improved security
-- 🛡️ **Hardened TLS** — Unified per-instance TLS controls (custom CA, mTLS client certs, SNI override, configurable min version; TLS 1.2 floor by default) for every HTTP-based provider and the Proxmox and Incus sources
+- 🛡️ **Hardened TLS** — Unified per-instance TLS controls (custom CA, mTLS client certs, SNI override, configurable min version; TLS 1.2 floor by default) for every HTTP-based provider except Route 53, and the Proxmox and Incus sources
 - 📊 **Observable** — Prometheus metrics, health endpoints, structured logging
 - 🔑 **Secrets Support** — Docker secrets and Kubernetes Secrets via `_FILE` suffix variables
 
@@ -51,6 +51,7 @@ Sources are where hostnames come from. Enable any combination with `DNSWEAVER_SO
 |--------|-------|-----------|
 | [`traefik`](https://maxfield-allison.github.io/dnsweaver/sources/docker/) | `traefik.http.routers.*.rule` labels, plus Traefik dynamic config files | Docker, Swarm, Incus |
 | [`caddy`](https://maxfield-allison.github.io/dnsweaver/sources/caddy/) | `caddy` / `caddy_<n>` labels from [caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy) | Docker, Swarm, Incus |
+| [`caddy-api`](https://maxfield-allison.github.io/dnsweaver/sources/caddy-api/) | `host` matchers from a running Caddy server's admin API | Caddy Admin API |
 | [`nginx-proxy`](https://maxfield-allison.github.io/dnsweaver/sources/nginx-proxy/) | `VIRTUAL_HOST` labels from [jwilder/nginx-proxy](https://github.com/nginx-proxy/nginx-proxy) | Docker, Swarm, Incus |
 | [`dnsweaver`](https://maxfield-allison.github.io/dnsweaver/sources/native-labels/) | Native `dnsweaver.*` labels for explicit record configuration | Docker, Swarm, Incus |
 | [`kubernetes`](https://maxfield-allison.github.io/dnsweaver/sources/kubernetes/) | Ingress, IngressRoute, HTTPRoute, and Service resources | Kubernetes |
@@ -61,20 +62,22 @@ Sources are where hostnames come from. Enable any combination with `DNSWEAVER_SO
 
 Providers are where records get written. Run several at once to split internal and external DNS.
 
-| Provider | Record Types | Notes |
+| Provider | New workload records in 4.0 | Notes |
 |----------|--------------|-------|
 | [Technitium](https://maxfield-allison.github.io/dnsweaver/providers/technitium/) | A, AAAA, CNAME, SRV, TXT | Full-featured self-hosted DNS |
-| [Cloudflare](https://maxfield-allison.github.io/dnsweaver/providers/cloudflare/) | A, AAAA, CNAME, SRV, TXT | With optional proxy support |
-| [OVHcloud](https://maxfield-allison.github.io/dnsweaver/providers/ovh/) | A, AAAA, CNAME, SRV, TXT | Public DNS for OVH-hosted domains |
+| [Cloudflare](https://maxfield-allison.github.io/dnsweaver/providers/cloudflare/) | A, AAAA, CNAME, MX, NS, SRV, TXT | With optional proxy support |
+| [OVHcloud](https://maxfield-allison.github.io/dnsweaver/providers/ovh/) | A, AAAA, CNAME, SRV, TXT | Public DNS for OVH-hosted domains; needs a persistent state directory |
 | [RFC 2136](https://maxfield-allison.github.io/dnsweaver/providers/rfc2136/) | A, AAAA, CNAME, SRV, TXT | HMAC-TSIG-compatible BIND, PowerDNS, Knot, Technitium; Windows secure updates are not supported |
-| [PowerDNS](https://maxfield-allison.github.io/dnsweaver/providers/powerdns/) | A, AAAA, CNAME, SRV, TXT | Native Authoritative HTTP API |
-| [Pi-hole](https://maxfield-allison.github.io/dnsweaver/providers/pihole/) | A, CNAME | API or file mode |
-| [AdGuard Home](https://maxfield-allison.github.io/dnsweaver/providers/adguard/) | A, AAAA, CNAME | DNS rewrite management |
+| [PowerDNS](https://maxfield-allison.github.io/dnsweaver/providers/powerdns/) | A, AAAA, CNAME, SRV, TXT | HTTP API for reads, signed DNS UPDATE for writes |
+| [Pi-hole](https://maxfield-allison.github.io/dnsweaver/providers/pihole/) | A, AAAA, CNAME | API or file mode (AAAA in API mode only) |
+| [AdGuard Home](https://maxfield-allison.github.io/dnsweaver/providers/adguard/) | A, AAAA, CNAME | Publishes its own filter list |
 | [OPNsense](https://maxfield-allison.github.io/dnsweaver/providers/opnsense/) | A, AAAA | Unbound or Dnsmasq host overrides via REST API |
 | [pfSense](https://maxfield-allison.github.io/dnsweaver/providers/pfsense/) | A, AAAA | Unbound or Dnsmasq host overrides via REST API (community pfSense-pkg-RESTAPI) |
-| [UniFi Network](https://maxfield-allison.github.io/dnsweaver/providers/unifi/) | A, AAAA, CNAME, SRV, TXT | DNS policies via the official Integration API (Network 10.6+, served by a UniFi gateway) |
+| [UniFi Network](https://maxfield-allison.github.io/dnsweaver/providers/unifi/) | A, AAAA, CNAME, SRV, TXT | DNS policies via the official Integration API (Network 10.6+, served by a UniFi gateway); needs a persistent state directory |
 | [dnsmasq](https://maxfield-allison.github.io/dnsweaver/providers/dnsmasq/) | A, CNAME | File-based configuration |
-| [Webhook](https://maxfield-allison.github.io/dnsweaver/providers/webhook/) | Any | Custom integrations |
+| [Webhook](https://maxfield-allison.github.io/dnsweaver/providers/webhook/) | A, AAAA, CNAME, SRV, TXT | Custom integrations; the receiver must support protocol 2 |
+
+4.0 adds a [native Route 53 provider](docs/providers/route53.md). It has not been tried against a live AWS account.
 
 ## Quick Start
 
@@ -92,9 +95,12 @@ docker pull maxamill/dnsweaver:v3
 
 # GitHub Container Registry
 docker pull ghcr.io/maxfield-allison/dnsweaver:v3
+
+# Homebrew, for macOS and Linux
+brew install dnsweaver
 ```
 
-**Pinning.** `v3` follows the newest stable 3.x release and stays on 3.x after 4.0 ships. `latest` moves to 4.0 when it is released. For production, pin an exact version tag such as `v3.7.1`, or its digest, and update on purpose. To test a particular release candidate, pull its exact tag. See [Pin the version](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/#pin-the-version).
+**Pinning.** `v3` follows the newest stable 3.x release and stays on 3.x after 4.0 ships. `latest` moves to 4.0 when it is released. For production, pin an exact version tag such as `v3.7.1`, or its digest, and update on purpose. With Homebrew, `brew upgrade` installs the newest version, also across major versions; `brew pin dnsweaver` keeps the one you have. To test a particular release candidate, pull its exact tag. See [Pin the version](https://maxfield-allison.github.io/dnsweaver/upgrading/4.0/#pin-the-version).
 
 ### Basic Example
 
@@ -121,16 +127,19 @@ services:
 
 secrets:
   technitium_token:
-    external: true
+    file: ./technitium_token.txt
 ```
+
+With dnsweaver 4.0, configure [Technitium's DNS UPDATE prerequisites](docs/providers/technitium.md) before you start it.
 
 ### How It Works
 
 ```mermaid
 flowchart LR
-    subgraph sources["7 sources"]
+    subgraph sources["8 sources"]
         direction TB
         A["traefik · caddy · nginx-proxy · dnsweaver<br/>labels on Docker, Swarm, Incus"]
+        C["caddy-api<br/>Caddy Admin API"]
         D["kubernetes<br/>Ingress · IngressRoute · HTTPRoute · Service"]
         P["proxmox · incus<br/>API: VMs · LXC · system containers"]
     end
@@ -147,6 +156,7 @@ flowchart LR
     end
 
     A --> W
+    C --> W
     D --> W
     P --> W
     R -->|create / update / delete| INT
@@ -174,7 +184,7 @@ flowchart LR
 | [Getting Started](https://maxfield-allison.github.io/dnsweaver/getting-started/) | Installation and first configuration |
 | [Configuration](https://maxfield-allison.github.io/dnsweaver/configuration/environment/) | Environment variables reference |
 | [Providers](https://maxfield-allison.github.io/dnsweaver/providers/) | Provider-specific setup guides |
-| [Sources](https://maxfield-allison.github.io/dnsweaver/sources/) | All seven sources, what each reads, and the capability matrix |
+| [Sources](https://maxfield-allison.github.io/dnsweaver/sources/) | All eight sources, what each reads, and the capability matrix |
 | [Kubernetes](https://maxfield-allison.github.io/dnsweaver/deployment/kubernetes/) | Kubernetes deployment with Helm/Kustomize |
 | [Proxmox VE](https://maxfield-allison.github.io/dnsweaver/sources/proxmox/) | Auto-DNS for VMs and LXC containers |
 | [Proxmox VE LXC](https://maxfield-allison.github.io/dnsweaver/deployment/proxmox-lxc/) | Standalone Linux binary under systemd, without a container runtime |
@@ -186,7 +196,7 @@ flowchart LR
 
 ### TLS Configuration
 
-Every HTTP-based provider (Technitium, AdGuard Home, Cloudflare, OVHcloud, PowerDNS, Pi-hole, OPNsense, pfSense, Webhook) and the Proxmox and Incus sources share a single TLS configuration surface:
+Every HTTP-based provider except Route 53 (Technitium, AdGuard Home, Cloudflare, OVHcloud, PowerDNS, Pi-hole, OPNsense, pfSense, UniFi Network, Webhook) and the Proxmox and Incus sources share a single TLS configuration surface:
 
 | Env key (per instance) | Purpose |
 |------------------------|---------|
@@ -196,28 +206,37 @@ Every HTTP-based provider (Technitium, AdGuard Home, Cloudflare, OVHcloud, Power
 | `DNSWEAVER_<NAME>_TLS_SKIP_VERIFY` | Disable verification (development only) |
 | `DNSWEAVER_<NAME>_TLS_MIN_VERSION` | `1.2` (default) or `1.3` |
 
-The Proxmox and Incus sources use the same keys under `DNSWEAVER_PROXMOX_TLS_*` and `DNSWEAVER_INCUS_TLS_*` (Incus adds `DNSWEAVER_INCUS_TLS_PIN_SHA` for certificate pinning). The legacy `*_INSECURE_SKIP_VERIFY` and `DNSWEAVER_PROXMOX_VERIFY_TLS` variables are still accepted but emit a deprecation warning at startup — migrate to the unified `TLS_SKIP_VERIFY` keys. See the [Environment Reference](https://maxfield-allison.github.io/dnsweaver/configuration/environment/) and [SECURITY.md](SECURITY.md) for full details and recipes.
+The Proxmox and Incus sources use the same keys under `DNSWEAVER_PROXMOX_TLS_*` and `DNSWEAVER_INCUS_TLS_*` (Incus adds `DNSWEAVER_INCUS_TLS_PIN_SHA256` for certificate pinning). The legacy `*_INSECURE_SKIP_VERIFY` and `DNSWEAVER_PROXMOX_VERIFY_TLS` variables are still accepted but emit a deprecation warning at startup — migrate to the unified `TLS_SKIP_VERIFY` keys. See the [Environment Reference](https://maxfield-allison.github.io/dnsweaver/configuration/environment/) and [SECURITY.md](SECURITY.md) for full details and recipes.
 
 > **Mounting certs?** The container drops privileges to uid/gid `1000`, so cert/key files must be readable by that user — a `root:root 0600` key yields `permission denied`. See [TLS Certificate File Permissions](https://maxfield-allison.github.io/dnsweaver/configuration/environment/#tls-certificate-file-permissions).
 
 
 ## Kubernetes Quick Start
 
-Deploy dnsweaver to watch Kubernetes resources for DNS management:
+Deploy dnsweaver to watch Kubernetes resources for DNS management. These examples pin the published 3.7.1 manifests and Helm chart. Configure a provider and its Secret before installing. See the [Kubernetes deployment guide](https://maxfield-allison.github.io/dnsweaver/deployment/kubernetes/) for complete examples.
 
 ```bash
-# Using Kustomize (add ?ref=v3.7.1 to the URL to pin the manifests)
-kubectl apply -k https://github.com/maxfield-allison/dnsweaver/deploy/kustomize/base
+# Kustomize overlay base: github.com/maxfield-allison/dnsweaver/deploy/kustomize/base?ref=v3.7.1
+# Pin the overlay image to maxamill/dnsweaver:v3.7.1 as well.
+kubectl apply -k ./my-overlay
 
-# Using Helm
-helm install dnsweaver deploy/helm/dnsweaver/ \
-  --namespace dnsweaver --create-namespace \
+# Helm: leave image.tag empty in my-values.yaml to use the chart's pinned image.
+helm install dnsweaver oci://ghcr.io/maxfield-allison/charts/dnsweaver \
+  --version 3.7.1 --namespace dnsweaver --create-namespace \
   -f my-values.yaml
 ```
 
-The chart has no providers configured by default. Set at least one in `my-values.yaml`; the [Kubernetes deployment guide](https://maxfield-allison.github.io/dnsweaver/deployment/kubernetes/#helm) has a complete example.
+**Testing the Helm chart from this checkout?** The local chart takes its default image tag from `appVersion`, which can select a release candidate with DNS writes enabled by default. Render it first with test values that set `DNSWEAVER_DRY_RUN` to `"true"` in `extraEnv`.
 
-dnsweaver automatically detects hostnames from Ingress, IngressRoute (Traefik), HTTPRoute (Gateway API), and Service resources. Use `dnsweaver.dev/*` annotations for per-resource overrides:
+```bash
+helm template dnsweaver-rc deploy/helm/dnsweaver/ \
+  --namespace dnsweaver-test -f test-values.yaml \
+  --set config.reconciler.dryRun=true
+```
+
+Check the image, mounted configuration, environment and RBAC before installing. See [Test a release candidate](docs/upgrading/4.0.md#test-a-release-candidate) for the isolation and startup checks.
+
+dnsweaver detects hostnames from Ingress, IngressRoute (Traefik) and HTTPRoute (Gateway API) resources. To watch Services as well, set `DNSWEAVER_K8S_WATCH_SERVICES=true`, or both `config.kubernetes.watchServices` and `rbac.watchServices` with Helm. Use `dnsweaver.dev/*` annotations for per-resource overrides:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -236,7 +255,7 @@ See the [Kubernetes deployment guide](https://maxfield-allison.github.io/dnsweav
 
 ## Split-Horizon DNS Example
 
-Manage internal and external DNS from the same container labels:
+Manage internal and external DNS from the same container labels. This shows only the routing settings. Technitium also needs its URL, token and zone, and Cloudflare its token and zone name or ID:
 
 ```yaml
 environment:

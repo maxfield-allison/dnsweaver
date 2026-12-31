@@ -26,6 +26,8 @@ func Factory() provider.Factory {
 			Logger:    cfg.HTTP.Logger,
 		})
 
+		providerCfg.InstanceID = cfg.InstanceID
+
 		return New(cfg.Name, providerCfg,
 			WithProviderHTTPClient(httpClient),
 			WithProviderLogger(cfg.HTTP.Logger),

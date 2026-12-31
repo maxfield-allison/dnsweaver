@@ -41,6 +41,7 @@ services:
       update_config:
         parallelism: 1
         delay: 10s
+        order: stop-first
     secrets:
       - dns_token
 
@@ -68,92 +69,9 @@ echo "your-api-token" | docker secret create dns_token -
 docker secret ls
 ```
 
-## Production Stack with Socket Proxy
+## Socket Proxy
 
-Recommended secure setup:
-
-```yaml
-version: "3.8"
-
-services:
-  socket-proxy:
-    image: tecnativa/docker-socket-proxy
-    environment:
-      - CONTAINERS=1
-      - INFO=1  # dnsweaver reads /info at startup to detect Swarm mode
-      - SERVICES=1
-      - TASKS=1
-      - NETWORKS=1
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      - socket-proxy
-    deploy:
-      mode: global
-      placement:
-        constraints:
-          - node.role == manager
-      resources:
-        limits:
-          cpus: '0.25'
-          memory: 64M
-
-  dnsweaver:
-    image: maxamill/dnsweaver:v3
-    environment:
-      - DNSWEAVER_DOCKER_HOST=tcp://socket-proxy:2375
-      - DNSWEAVER_LOG_LEVEL=info
-      - DNSWEAVER_RECONCILE_INTERVAL=60s
-
-      - DNSWEAVER_INSTANCES=internal
-      - DNSWEAVER_INTERNAL_TYPE=technitium
-      - DNSWEAVER_INTERNAL_URL=http://dns-server:5380
-      - DNSWEAVER_INTERNAL_TOKEN_FILE=/run/secrets/dns_token
-      - DNSWEAVER_INTERNAL_ZONE=home.example.com
-      - DNSWEAVER_INTERNAL_RECORD_TYPE=A
-      - DNSWEAVER_INTERNAL_TARGET=192.0.2.100
-      - DNSWEAVER_INTERNAL_DOMAINS=*.home.example.com
-    networks:
-      - socket-proxy
-      - internal
-    deploy:
-      mode: replicated
-      replicas: 1
-      placement:
-        constraints:
-          - node.role == manager
-      restart_policy:
-        condition: any
-      update_config:
-        parallelism: 1
-        order: start-first
-      resources:
-        limits:
-          cpus: '0.5'
-          memory: 128M
-        reservations:
-          cpus: '0.1'
-          memory: 64M
-    secrets:
-      - dns_token
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/dnsweaver", "--healthcheck"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-secrets:
-  dns_token:
-    external: true
-
-networks:
-  socket-proxy:
-    driver: overlay
-    attachable: false
-  internal:
-    external: true
-```
+If you already operate a Docker socket proxy, set `DNSWEAVER_DOCKER_HOST` to its reachable address and attach dnsweaver to the same private network. See [Socket Proxy](../sources/docker.md#socket-proxy-recommended-for-security) for the Docker API access that discovery requires. Swarm needs a manager endpoint for service discovery. Keep the proxy on a private network, without a published port.
 
 ## Deployment Commands
 
@@ -176,51 +94,7 @@ docker stack rm dnsweaver
 
 ## Multi-Provider Swarm Stack
 
-For split-horizon DNS in Swarm:
-
-```yaml
-version: "3.8"
-
-services:
-  dnsweaver:
-    image: maxamill/dnsweaver:v3
-    environment:
-      - DNSWEAVER_DOCKER_HOST=tcp://socket-proxy:2375
-      - DNSWEAVER_INSTANCES=internal,external
-
-      # Internal DNS
-      - DNSWEAVER_INTERNAL_TYPE=technitium
-      - DNSWEAVER_INTERNAL_URL=http://dns:5380
-      - DNSWEAVER_INTERNAL_TOKEN_FILE=/run/secrets/technitium_token
-      - DNSWEAVER_INTERNAL_ZONE=example.com
-      - DNSWEAVER_INTERNAL_RECORD_TYPE=A
-      - DNSWEAVER_INTERNAL_TARGET=192.0.2.100
-      - DNSWEAVER_INTERNAL_DOMAINS=*.example.com
-
-      # External DNS
-      - DNSWEAVER_EXTERNAL_TYPE=cloudflare
-      - DNSWEAVER_EXTERNAL_TOKEN_FILE=/run/secrets/cloudflare_token
-      - DNSWEAVER_EXTERNAL_ZONE=example.com
-      - DNSWEAVER_EXTERNAL_RECORD_TYPE=CNAME
-      - DNSWEAVER_EXTERNAL_TARGET=tunnel.example.com
-      - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-      - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=*.internal.example.com
-    deploy:
-      mode: replicated
-      replicas: 1
-      placement:
-        constraints:
-          - node.role == manager
-    secrets:
-      - technitium_token
-      - cloudflare_token
-
-secrets:
-  technitium_token:
-    external: true
-  cloudflare_token:
-    external: true
-```
+Extend the basic stack with the provider environment variables from the [split-horizon guide](split-horizon.md). Add each provider's required external secret to the service and top-level `secrets` lists.
 
 ## High Availability Considerations
 
@@ -228,7 +102,7 @@ dnsweaver should run as a **single replica** to avoid race conditions:
 
 - Multiple instances might create duplicate records
 - Cleanup could race between instances
-- Use `replicas: 1` with restart policies for HA
+- Use `replicas: 1` with a restart policy and `order: stop-first` for updates
 
 The Swarm scheduler will automatically reschedule if the node fails.
 

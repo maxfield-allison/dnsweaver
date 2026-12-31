@@ -2,10 +2,14 @@ package webhook
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
 // DefaultTimeout is the default HTTP client timeout for webhook requests.
@@ -17,6 +21,11 @@ const DefaultRetries = 3
 // DefaultRetryDelay is the base delay between retry attempts.
 const DefaultRetryDelay = time.Second
 
+// DefaultProbeName is the hostname the protocol 2 startup probe writes. The
+// .invalid top-level name (RFC 6761) can never resolve, so a receiver that
+// publishes it to real DNS leaks nothing resolvable.
+const DefaultProbeName = "_dnsweaver-probe.invalid"
+
 // Config holds webhook-specific configuration.
 type Config struct {
 	URL        string        // Base URL for the webhook endpoint (required)
@@ -25,6 +34,11 @@ type Config struct {
 	AuthToken  string        // Authentication token value (optional)
 	Retries    int           // Number of retry attempts (default: 3)
 	RetryDelay time.Duration // Base delay between retries (default: 1s)
+	ProbeName  string        // Hostname of the protocol 2 startup probe (default: DefaultProbeName)
+
+	// InstanceID is the dnsweaver instance that owns what this provider
+	// creates. A protocol 2 receiver files records under it. The factory sets it.
+	InstanceID string
 }
 
 // Validate checks that all required configuration is present.
@@ -33,11 +47,10 @@ func (c *Config) Validate() error {
 
 	if c.URL == "" {
 		errs = append(errs, "URL is required")
-	} else {
-		// Basic URL validation
-		if !strings.HasPrefix(c.URL, "http://") && !strings.HasPrefix(c.URL, "https://") {
-			errs = append(errs, "URL must start with http:// or https://")
-		}
+	} else if !strings.HasPrefix(c.URL, "http://") && !strings.HasPrefix(c.URL, "https://") {
+		errs = append(errs, "URL must start with http:// or https://")
+	} else if u, err := url.Parse(c.URL); err != nil || u.Host == "" {
+		errs = append(errs, httputil.MalformedURL)
 	}
 
 	// AuthHeader requires AuthToken
@@ -55,6 +68,10 @@ func (c *Config) Validate() error {
 
 	if c.RetryDelay < 0 {
 		errs = append(errs, "RETRY_DELAY must be non-negative")
+	}
+
+	if c.ProbeName != "" && (len(c.ProbeName) > 253 || strings.ContainsFunc(c.ProbeName, unicode.IsSpace)) {
+		errs = append(errs, "PROBE_NAME must be a hostname of at most 253 characters without spaces")
 	}
 
 	if len(errs) > 0 {
@@ -77,6 +94,7 @@ func (c *Config) Validate() error {
 //   - AUTH_TOKEN: Auth token value (required if AUTH_HEADER set, supports _FILE)
 //   - RETRIES: Number of retry attempts (optional, default: 3)
 //   - RETRY_DELAY: Base delay between retries (optional, default: 1s)
+//   - PROBE_NAME: Hostname the protocol 2 startup probe writes (optional)
 func LoadConfig(instanceName string) (*Config, error) {
 	prefix := envPrefix(instanceName)
 
@@ -87,6 +105,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 		AuthToken:  getEnvOrFile(prefix+"AUTH_TOKEN", prefix+"AUTH_TOKEN_FILE"),
 		Retries:    DefaultRetries,
 		RetryDelay: DefaultRetryDelay,
+		ProbeName:  getEnv(prefix + "PROBE_NAME"),
 	}
 
 	// Parse optional TIMEOUT
@@ -154,6 +173,25 @@ func getEnvOrFile(directKey, fileKey string) string {
 	return os.Getenv(directKey)
 }
 
+// unreadableSettings names the settings in config whose value does not parse.
+// LoadConfigFromMap keeps the default for them, as 3.x does.
+func unreadableSettings(config map[string]string) []string {
+	var names []string
+	for _, name := range []string{"RETRY_DELAY", "TIMEOUT"} {
+		if value := config[name]; value != "" {
+			if _, err := parseDuration(value); err != nil {
+				names = append(names, name)
+			}
+		}
+	}
+	if value := config["RETRIES"]; value != "" {
+		if _, err := strconv.Atoi(value); err != nil {
+			names = append(names, "RETRIES")
+		}
+	}
+	return names
+}
+
 // LoadConfigFromMap creates a Config from a configuration map.
 // This is used by the Factory to parse provider-specific configuration.
 func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, error) {
@@ -164,6 +202,7 @@ func LoadConfigFromMap(instanceName string, config map[string]string) (*Config, 
 		AuthToken:  config["AUTH_TOKEN"],
 		Retries:    DefaultRetries,
 		RetryDelay: DefaultRetryDelay,
+		ProbeName:  config["PROBE_NAME"],
 	}
 
 	// Parse TIMEOUT if provided

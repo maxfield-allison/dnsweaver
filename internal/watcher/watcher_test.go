@@ -3,13 +3,17 @@ package watcher
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/client"
+
+	"github.com/maxfield-allison/dnsweaver/internal/docker"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -194,76 +198,59 @@ func TestWatcher_Debounce_SingleEvent(t *testing.T) {
 // TestWatcher_Debounce_RapidEvents verifies that multiple rapid events only
 // trigger ONE reconciliation (debounce timer resets on each event).
 func TestWatcher_Debounce_RapidEvents(t *testing.T) {
-	var reconcileCalled int32
-	onReconcile := func() {
-		atomic.AddInt32(&reconcileCalled, 1)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const debounceInterval = 100 * time.Millisecond
+		var calls atomic.Int32
+		w := New(nil, func() { calls.Add(1) }, WithConfig(Config{
+			DebounceInterval:  debounceInterval,
+			ReconnectInterval: 100 * time.Millisecond,
+		}))
 
-	w := New(nil, onReconcile, WithConfig(Config{
-		DebounceInterval:  100 * time.Millisecond,
-		ReconnectInterval: 100 * time.Millisecond,
-	}))
+		w.handleEvent(createTestEvent("container", "start", "container-a"))
+		for _, name := range []string{"container-b", "container-c", "container-d", "container-e"} {
+			time.Sleep(20 * time.Millisecond)
+			w.handleEvent(createTestEvent("container", "start", name))
+		}
 
-	// Simulate 5 rapid events, each 20ms apart
-	// Total time: 80ms < debounce interval (100ms)
-	for i := 0; i < 5; i++ {
-		w.handleEvent(createTestEvent("container", "start", "container-"+string(rune('a'+i))))
-		time.Sleep(20 * time.Millisecond)
-	}
+		// All earlier deadlines pass before the final event's deadline.
+		time.Sleep(debounceInterval - time.Nanosecond)
+		synctest.Wait()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("expected no reconcile calls before the last deadline, got %d", got)
+		}
 
-	// At this point, last event was at ~80ms, debounce timer will fire at ~180ms
-	// Wait until 130ms from start — still before debounce fires
-	time.Sleep(30 * time.Millisecond) // Now at ~110ms total
-
-	if atomic.LoadInt32(&reconcileCalled) != 0 {
-		t.Error("reconcile should not be called during debounce period")
-	}
-
-	// Wait for debounce to complete (need ~70ms more from the last event)
-	time.Sleep(100 * time.Millisecond)
-
-	if atomic.LoadInt32(&reconcileCalled) != 1 {
-		t.Errorf("expected exactly 1 reconcile call after debounce, got %d", reconcileCalled)
-	}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected exactly one reconcile call at the last deadline, got %d", got)
+		}
+	})
 }
 
 // TestWatcher_Debounce_RespectsInterval verifies debounce uses configured interval.
 func TestWatcher_Debounce_RespectsInterval(t *testing.T) {
-	var reconcileTime time.Time
-	var reconcileCalled int32
-	var eventTime time.Time
+	synctest.Test(t, func(t *testing.T) {
+		const debounceInterval = 100 * time.Millisecond
+		var calls atomic.Int32
+		w := New(nil, func() { calls.Add(1) }, WithConfig(Config{
+			DebounceInterval:  debounceInterval,
+			ReconnectInterval: 100 * time.Millisecond,
+		}))
 
-	onReconcile := func() {
-		reconcileTime = time.Now()
-		atomic.AddInt32(&reconcileCalled, 1)
-	}
+		w.handleEvent(createTestEvent("container", "start", "test"))
 
-	debounceInterval := 100 * time.Millisecond
-	w := New(nil, onReconcile, WithConfig(Config{
-		DebounceInterval:  debounceInterval,
-		ReconnectInterval: 100 * time.Millisecond,
-	}))
+		time.Sleep(debounceInterval - time.Nanosecond)
+		synctest.Wait()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("expected no reconcile calls before the configured deadline, got %d", got)
+		}
 
-	// Fire event and record time
-	eventTime = time.Now()
-	w.handleEvent(createTestEvent("container", "start", "test"))
-
-	// Wait for reconcile
-	time.Sleep(150 * time.Millisecond)
-
-	if atomic.LoadInt32(&reconcileCalled) != 1 {
-		t.Fatalf("expected reconcile to be called, got %d calls", reconcileCalled)
-	}
-
-	// Verify timing — reconcile should happen ~debounceInterval after event
-	elapsed := reconcileTime.Sub(eventTime)
-	if elapsed < debounceInterval {
-		t.Errorf("reconcile happened too early: %v < %v", elapsed, debounceInterval)
-	}
-	// Allow some slack for timing
-	if elapsed > debounceInterval+50*time.Millisecond {
-		t.Errorf("reconcile happened too late: %v > %v", elapsed, debounceInterval+50*time.Millisecond)
-	}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected exactly one reconcile call at the configured deadline, got %d", got)
+		}
+	})
 }
 
 // ============================================================================
@@ -387,53 +374,43 @@ func filterValues(f client.Filters, term string) []string {
 	return values
 }
 
-// TestWatcher_BuildEventFilters_SwarmMode verifies correct filters for Swarm.
-func TestWatcher_BuildEventFilters_SwarmMode(t *testing.T) {
-	w := New(nil, func() {})
-
-	filters := w.buildEventFilters(true) // isSwarm = true
-
-	// Should filter for service events
-	typeFilters := filterValues(filters, "type")
-	if len(typeFilters) != 1 || typeFilters[0] != "service" {
-		t.Errorf("expected type filter 'service', got %v", typeFilters)
-	}
-
-	// Should include create, update, remove actions
-	eventFilters := filterValues(filters, "event")
-	expectedEvents := map[string]bool{"create": true, "update": true, "remove": true}
-	if len(eventFilters) != 3 {
-		t.Errorf("expected 3 event filters, got %d: %v", len(eventFilters), eventFilters)
-	}
-	for _, e := range eventFilters {
-		if !expectedEvents[e] {
-			t.Errorf("unexpected event filter: %s", e)
-		}
-	}
-}
-
-// TestWatcher_BuildEventFilters_StandaloneMode verifies correct filters for standalone.
-func TestWatcher_BuildEventFilters_StandaloneMode(t *testing.T) {
-	w := New(nil, func() {})
-
-	filters := w.buildEventFilters(false) // isSwarm = false
-
-	// Should filter for container events
-	typeFilters := filterValues(filters, "type")
-	if len(typeFilters) != 1 || typeFilters[0] != "container" {
-		t.Errorf("expected type filter 'container', got %v", typeFilters)
-	}
-
-	// Every state transition that can change the discovery result must wake reconciliation.
-	eventFilters := filterValues(filters, "event")
-	expectedEvents := map[string]bool{"create": true, "start": true, "restart": true, "pause": true, "unpause": true, "stop": true, "die": true, "destroy": true}
-	if len(eventFilters) != len(expectedEvents) {
-		t.Errorf("expected %d event filters, got %d: %v", len(expectedEvents), len(eventFilters), eventFilters)
-	}
-	for _, e := range eventFilters {
-		if !expectedEvents[e] {
-			t.Errorf("unexpected event filter: %s", e)
-		}
+func TestEventSubscriptions(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		scope                       docker.DiscoveryScope
+		containers, services, tasks bool
+	}{
+		{"manager", docker.DiscoveryScope{ConfiguredMode: docker.ModeAuto, Role: docker.SwarmManager}, true, true, false},
+		{"worker", docker.DiscoveryScope{ConfiguredMode: docker.ModeAuto, Role: docker.SwarmWorker}, true, false, false},
+		{"inactive", docker.DiscoveryScope{ConfiguredMode: docker.ModeAuto, Role: docker.SwarmInactive}, true, false, false},
+		{"swarm", docker.DiscoveryScope{ConfiguredMode: docker.ModeSwarm}, false, true, false},
+		{"standalone", docker.DiscoveryScope{ConfiguredMode: docker.ModeStandalone}, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filters := eventFilters(tc.scope)
+			kinds := filterValues(filters, "type")
+			if slices.Contains(kinds, "service") != tc.services || slices.Contains(kinds, "container") != tc.containers || len(filterValues(filters, "event")) != 0 {
+				t.Fatalf("unexpected filters %v", filters)
+			}
+			for _, action := range []events.Action{"create", "update", "remove"} {
+				if relevantEvent(tc.scope, events.Message{Type: events.ServiceEventType, Action: action}) != tc.services {
+					t.Errorf("service %s", action)
+				}
+			}
+			for _, action := range []events.Action{"create", "start", "restart", "pause", "unpause", "stop", "die", "destroy", "rename"} {
+				event := events.Message{Type: events.ContainerEventType, Action: action}
+				if relevantEvent(tc.scope, event) != tc.containers {
+					t.Errorf("container %s", action)
+				}
+				event.Actor.Attributes = map[string]string{"com.docker.swarm.task": ""}
+				if relevantEvent(tc.scope, event) != tc.tasks {
+					t.Errorf("task %s", action)
+				}
+			}
+			if relevantEvent(tc.scope, events.Message{Type: events.ServiceEventType, Action: events.ActionStart}) || relevantEvent(tc.scope, events.Message{Type: events.ContainerEventType, Action: events.ActionRemove}) {
+				t.Error("cross-kind action accepted")
+			}
+		})
 	}
 }
 

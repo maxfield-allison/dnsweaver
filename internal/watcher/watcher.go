@@ -13,6 +13,7 @@ package watcher
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"sync"
 	"time"
@@ -162,7 +163,7 @@ func (w *Watcher) watchLoop(ctx context.Context) {
 					return
 				}
 				w.logger.Warn("event stream error, reconnecting",
-					slog.String("error", err.Error()),
+					slog.String("operation", "Docker event subscription"),
 					slog.Duration("retry_in", w.config.ReconnectInterval),
 				)
 				metrics.DockerWatcherReconnects.Inc()
@@ -178,58 +179,79 @@ func (w *Watcher) watchLoop(ctx context.Context) {
 }
 
 func (w *Watcher) watch(ctx context.Context) error {
-	rawClient := w.dockerClient.RawClient()
-	isSwarm := w.dockerClient.IsSwarm()
+	scope := w.dockerClient.Scope()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream := w.dockerClient.RawClient().Events(ctx, client.EventsListOptions{Filters: eventFilters(scope)})
+	return w.consume(ctx, scope, stream)
+}
 
-	// Build event filters based on mode
-	filterArgs := w.buildEventFilters(isSwarm)
-
-	w.logger.Debug("subscribing to docker events",
-		slog.Bool("swarm_mode", isSwarm),
-		slog.Any("filters", filterArgs),
-	)
-
-	stream := rawClient.Events(ctx, client.EventsListOptions{
-		Filters: filterArgs,
-	})
-
+// Moby returns after receiving the stream headers or failing the request.
+// Reconcile after subscribing so changes during a disconnect are visible
+// even when the operator has disabled periodic scans.
+func (w *Watcher) consume(ctx context.Context, scope docker.DiscoveryScope, stream client.EventsResult) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-stream.Err:
+		return streamError(err)
+	default:
+	}
+	w.TriggerNow()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-
 		case err := <-stream.Err:
-			return err
-
-		case event := <-stream.Messages:
-			w.handleEvent(event)
+			return streamError(err)
+		case event, ok := <-stream.Messages:
+			if !ok {
+				return io.EOF
+			}
+			if relevantEvent(scope, event) {
+				w.handleEvent(event)
+			}
 		}
 	}
 }
 
-func (w *Watcher) buildEventFilters(isSwarm bool) client.Filters {
-	filterArgs := make(client.Filters)
-
-	if isSwarm {
-		// Swarm mode: watch service events
-		filterArgs.Add("type", string(events.ServiceEventType))
-		filterArgs.Add("event", "create")
-		filterArgs.Add("event", "update")
-		filterArgs.Add("event", "remove")
-	} else {
-		// Standalone mode: watch container events
-		filterArgs.Add("type", string(events.ContainerEventType))
-		filterArgs.Add("event", "create")
-		filterArgs.Add("event", "start")
-		filterArgs.Add("event", "restart")
-		filterArgs.Add("event", "pause")
-		filterArgs.Add("event", "unpause")
-		filterArgs.Add("event", "stop")
-		filterArgs.Add("event", "die")
-		filterArgs.Add("event", "destroy")
+func streamError(err error) error {
+	if err == nil {
+		return io.EOF
 	}
+	return err
+}
 
-	return filterArgs
+// Type and action filters are independent sets in Docker. Filter by type
+// on the daemon and check valid type/action pairs here.
+func eventFilters(scope docker.DiscoveryScope) client.Filters {
+	filters := make(client.Filters)
+	if scope.DiscoversServices() {
+		filters.Add("type", string(events.ServiceEventType))
+	}
+	if scope.DiscoversContainers() {
+		filters.Add("type", string(events.ContainerEventType))
+	}
+	return filters
+}
+
+func relevantEvent(scope docker.DiscoveryScope, event events.Message) bool {
+	switch event.Type {
+	case events.ServiceEventType:
+		return scope.DiscoversServices() && (event.Action == events.ActionCreate || event.Action == events.ActionUpdate || event.Action == events.ActionRemove)
+	case events.ContainerEventType:
+		if !scope.DiscoversContainers() || (scope.ConfiguredMode == docker.ModeAuto && docker.IsSwarmTask(event.Actor.Attributes)) {
+			return false
+		}
+		switch event.Action {
+		case events.ActionCreate, events.ActionStart, events.ActionRestart, events.ActionPause, events.ActionUnPause, events.ActionStop, events.ActionDie, events.ActionDestroy, events.ActionRename:
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 func (w *Watcher) handleEvent(event events.Message) {
@@ -237,7 +259,6 @@ func (w *Watcher) handleEvent(event events.Message) {
 		slog.String("type", string(event.Type)),
 		slog.String("action", string(event.Action)),
 		slog.String("actor_id", event.Actor.ID),
-		slog.Any("attributes", event.Actor.Attributes),
 	)
 	metrics.DockerEventsProcessed.WithLabelValues(string(event.Type) + "_" + string(event.Action)).Inc()
 

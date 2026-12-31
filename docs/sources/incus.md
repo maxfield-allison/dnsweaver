@@ -115,7 +115,7 @@ DNSWEAVER_INCUS_DOMAIN_SUFFIX=home.example.com
 | :------- | :------- | :------ | :---------- |
 | `DNSWEAVER_INCUS_URL` | Alt | — | Remote Incus API base URL, e.g. `https://incus-host:8443`. Mutually exclusive with `DNSWEAVER_INCUS_SOCKET_PATH`. |
 | `DNSWEAVER_INCUS_SOCKET_PATH` | Alt | — | Path to the local Incus Unix socket, e.g. `/var/lib/incus/unix.socket`. Mutually exclusive with `DNSWEAVER_INCUS_URL`. |
-| `DNSWEAVER_INCUS_PROJECT` | No | _(all / default)_ | Restrict discovery to a single Incus project |
+| `DNSWEAVER_INCUS_PROJECT` | No | `default` | Restrict discovery to a single Incus project |
 | `DNSWEAVER_INCUS_PROJECTS` | No | — | Comma-separated list of Incus projects to watch, e.g. `team-a,team-b`. Use `*` or `all` as a shorthand for all projects. See [Multiple Projects](#multiple-projects). |
 | `DNSWEAVER_INCUS_ALL_PROJECTS` | No | `false` | Watch **every** Incus project via the API's all-projects mode. Requires server-wide (unrestricted) credentials. See [Multiple Projects](#multiple-projects). |
 | `DNSWEAVER_INCUS_STATE_FILTER` | No | `running` | Instance status filter (`running`, `stopped`, etc.) |
@@ -162,7 +162,7 @@ The source determines the DNS hostname for each instance using this logic, in or
 
 !!! warning "Domain suffix is strongly recommended"
     Without a domain suffix, only instances whose names already contain a dot (or
-    that set `user.dnsweaver.hostname`) will produce DNS records. Set
+    that set a hostname override) will produce DNS records. Set
     `DNSWEAVER_INCUS_DOMAIN_SUFFIX` to ensure all instances are registered.
 
 ## incus-compose Labels
@@ -230,10 +230,22 @@ The resolver reads each instance's live network state (`InstanceState.Network`) 
 4. Skipping non-routable addresses (link-local, etc.)
 
 !!! note "Tailscale / CGNAT addresses are kept"
-    Addresses in the `100.64.0.0/10` CGNAT range (used by Tailscale) are treated
-    as valid targets, so Tailscale-connected instances resolve to their tailnet IP.
+    Addresses in the `100.64.0.0/10` CGNAT range (used by Tailscale) are valid
+    targets. An instance resolves to its tailnet IP when that is the first usable
+    IPv4 address in the sorted interfaces.
 
-Instances with no resolvable IP are skipped in **both** target modes — the IP existence acts as a liveness gate.
+The Incus source skips instances with no resolvable IP in **both** target modes — the IP existence acts as a liveness gate.
+
+### Instance inventory is incomplete
+
+An instance with an `Error`, `Unknown`, or blank status or with the Incus
+error status code makes the inventory incomplete even when a state filter is
+set. The reconciliation cycle ends. Existing records
+stay in DNS, and all configured sources in the same dnsweaver instance pause
+DNS creates, updates, and cleanup for that cycle.
+
+Use the instance name, project, and cluster member from the log, when reported,
+to check the instance status and member availability in Incus.
 
 ## Target Mode
 
@@ -252,6 +264,7 @@ every Incus instance that matches its `DOMAINS` filter.
 ### Example: CNAME everything to a reverse proxy
 
 ```bash
+DNSWEAVER_PLATFORM=none
 DNSWEAVER_SOURCES=incus
 DNSWEAVER_INCUS_SOCKET_PATH=/var/lib/incus/unix.socket
 DNSWEAVER_INCUS_DOMAIN_SUFFIX=home.example.com
@@ -259,6 +272,7 @@ DNSWEAVER_INCUS_TARGET_MODE=instance         # opt in
 
 DNSWEAVER_INSTANCES=npmplus
 DNSWEAVER_NPMPLUS_TYPE=technitium
+DNSWEAVER_NPMPLUS_ZONE=home.example.com
 DNSWEAVER_NPMPLUS_RECORD_TYPE=CNAME
 DNSWEAVER_NPMPLUS_TARGET=npmplus.home.example.com   # all instances point here
 DNSWEAVER_NPMPLUS_DOMAINS=*.home.example.com
@@ -377,7 +391,7 @@ Behavior:
   fingerprint; the (now-consumed) token is ignored. Enrollment is idempotent.
 - **Restricted to projects:** when `DNSWEAVER_INCUS_PROJECTS` is set, the
   certificate is registered restricted to those projects.
-- **Fallback:** if no token is set, dnsweaver uses
+- **Fallback:** if no token is set and the cert store holds no keypair, dnsweaver uses
   `DNSWEAVER_INCUS_TLS_CERT_FILE` / `DNSWEAVER_INCUS_TLS_KEY_FILE` as before.
 
 !!! warning "The cert store must be persistent"
@@ -394,7 +408,7 @@ Each Incus instance is mapped to a workload with the following metadata:
 | `Platform` | `incus` |
 | `Kind` | `incus-container` or `incus-vm` |
 | `ID` / `Router` | `<project>/<instance-name>` |
-| Labels | The instance's `config` keys, verbatim (e.g. `user.dnsweaver.hostname`) |
+| Labels | The instance's `config` keys (e.g. `user.dnsweaver.hostname`), plus each `user.label.<key>` as `<key>` |
 
 ## Example: Docker Compose (local socket)
 
@@ -402,13 +416,32 @@ Each Incus instance is mapped to a workload with the following metadata:
 services:
   dnsweaver:
     image: ghcr.io/maxfield-allison/dnsweaver:v3
+    # The image's unprivileged user cannot open the Incus socket by default.
+    # Run as uid 1000 with the socket's group: stat -c %g /var/lib/incus/unix.socket
+    user: "1000:${INCUS_SOCKET_GID}"
     environment:
+      DNSWEAVER_PLATFORM: none
       DNSWEAVER_SOURCES: incus
+      DNSWEAVER_INCUS_TARGET_MODE: instance
       DNSWEAVER_INCUS_SOCKET_PATH: /var/lib/incus/unix.socket
       DNSWEAVER_INCUS_DOMAIN_SUFFIX: home.example.com
+      DNSWEAVER_INSTANCES: npmplus
+      DNSWEAVER_NPMPLUS_TYPE: technitium
+      DNSWEAVER_NPMPLUS_ZONE: home.example.com
+      DNSWEAVER_NPMPLUS_URL: https://technitium.home.example.com
+      DNSWEAVER_NPMPLUS_TOKEN_FILE: /run/secrets/technitium_token
+      DNSWEAVER_NPMPLUS_DOMAINS: "*.home.example.com"
+      DNSWEAVER_NPMPLUS_RECORD_TYPE: CNAME
+      DNSWEAVER_NPMPLUS_TARGET: npmplus.home.example.com
+    secrets:
+      - technitium_token
     volumes:
       # Mount the host's Incus socket read-only
       - /var/lib/incus/unix.socket:/var/lib/incus/unix.socket:ro
+
+secrets:
+  technitium_token:
+    file: ./secrets/technitium_token.txt
 ```
 
 ## Example: Docker Compose (remote HTTPS)
@@ -418,18 +451,31 @@ services:
   dnsweaver:
     image: ghcr.io/maxfield-allison/dnsweaver:v3
     environment:
+      DNSWEAVER_PLATFORM: none
       DNSWEAVER_SOURCES: incus
+      DNSWEAVER_INCUS_TARGET_MODE: instance
       DNSWEAVER_INCUS_URL: https://incus-host.home.example.com:8443
       DNSWEAVER_INCUS_TLS_CERT_FILE: /run/secrets/incus_client_cert
       DNSWEAVER_INCUS_TLS_KEY_FILE: /run/secrets/incus_client_key
       DNSWEAVER_INCUS_TLS_CA_FILE: /run/secrets/incus_server_ca
       DNSWEAVER_INCUS_DOMAIN_SUFFIX: home.example.com
+      DNSWEAVER_INSTANCES: npmplus
+      DNSWEAVER_NPMPLUS_TYPE: technitium
+      DNSWEAVER_NPMPLUS_ZONE: home.example.com
+      DNSWEAVER_NPMPLUS_URL: https://technitium.home.example.com
+      DNSWEAVER_NPMPLUS_TOKEN_FILE: /run/secrets/technitium_token
+      DNSWEAVER_NPMPLUS_DOMAINS: "*.home.example.com"
+      DNSWEAVER_NPMPLUS_RECORD_TYPE: CNAME
+      DNSWEAVER_NPMPLUS_TARGET: npmplus.home.example.com
     secrets:
+      - technitium_token
       - incus_client_cert
       - incus_client_key
       - incus_server_ca
 
 secrets:
+  technitium_token:
+    file: ./secrets/technitium_token.txt
   incus_client_cert:
     file: ./secrets/incus_client.crt
   incus_client_key:
@@ -439,6 +485,8 @@ secrets:
 ```
 
 ## Example: Kubernetes Secret (remote HTTPS)
+
+Add the following Secret and pod template settings to an existing dnsweaver Deployment with a configured DNS provider. These settings are for a dedicated Incus deployment without Docker or Kubernetes discovery.
 
 ```yaml
 apiVersion: v1
@@ -469,6 +517,8 @@ spec:
       containers:
         - name: dnsweaver
           env:
+            - name: DNSWEAVER_PLATFORM
+              value: none
             - name: DNSWEAVER_SOURCES
               value: incus
             - name: DNSWEAVER_INCUS_URL

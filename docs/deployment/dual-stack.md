@@ -48,53 +48,55 @@ environment:
 ### YAML Config File
 
 ```yaml
-global:
-  log_level: info
-  platform: docker
+platform: docker
 
 providers:
-  dns-v4:
+  - name: dns-v4
     type: technitium
-    url: http://dns-server:5380
-    token_file: /run/secrets/dns_token
-    zone: example.com
     record_type: A
-    target: 192.0.2.100
+    target: "192.0.2.100"
     domains:
       - "*.example.com"
+    config:
+      url: http://dns-server:5380
+      zone: example.com
 
-  dns-v6:
+  - name: dns-v6
     type: technitium
-    url: http://dns-server:5380
-    token_file: /run/secrets/dns_token
-    zone: example.com
     record_type: AAAA
     target: "fd00::100"
     domains:
       - "*.example.com"
+    config:
+      url: http://dns-server:5380
+      zone: example.com
 ```
 
-Both instances use the same DNS server, zone, and domain patterns — only the record type and target differ.
+Mount the token file and set `DNSWEAVER_DNS_V4_TOKEN_FILE=/run/secrets/dns_token` and `DNSWEAVER_DNS_V6_TOKEN_FILE=/run/secrets/dns_token` on the dnsweaver service.
 
 ## Per-Container Overrides
 
-For services that need different IPv6 targets, use native dnsweaver labels:
+Enable native labels with `DNSWEAVER_SOURCES=traefik,dnsweaver` or add `- name: dnsweaver` to the YAML `sources` list. When specifying a custom IPv6 target, declare both records and route each to its corresponding provider instance:
 
 ```yaml
 services:
   special-app:
     image: myapp:latest
     labels:
-      - "traefik.http.routers.app.rule=Host(`app.example.com`)"
-      # Override IPv6 target for this specific service
+      - "dnsweaver.records.ipv4.hostname=app.example.com"
+      - "dnsweaver.records.ipv4.type=A"
+      - "dnsweaver.records.ipv4.provider=dns-v4"
       - "dnsweaver.records.ipv6.hostname=app.example.com"
       - "dnsweaver.records.ipv6.type=AAAA"
       - "dnsweaver.records.ipv6.target=fd00::200"
+      - "dnsweaver.records.ipv6.provider=dns-v6"
 ```
+
+The A record uses the IPv4 instance's default target. In Swarm, place these labels under `deploy.labels`.
 
 ## Combining with Split-Horizon
 
-Dual-stack works alongside [split-horizon DNS](split-horizon.md). Use four instances for full coverage:
+Dual-stack works alongside [split-horizon DNS](split-horizon.md). These four instances route the two address families separately. The two external ones publish [Cloudflare](../providers/cloudflare.md) records for every matching name.
 
 ```yaml
 environment:

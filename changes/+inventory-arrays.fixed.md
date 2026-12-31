@@ -1,0 +1,1 @@
+Pi-hole and OVHcloud now report invalid inventory arrays as errors. Pi-hole rejects null entries in host and CNAME lists, and OVHcloud rejects a null list or null record ID. Empty arrays still report no records.

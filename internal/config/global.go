@@ -156,12 +156,8 @@ type GlobalConfig struct {
 	IncusCertStore  string
 
 	// Multi-instance coordination
-	InstanceID string // Unique identifier for this dnsweaver instance (for shared zone management)
-
-	// SettingFindings lists the boolean values from the environment that
-	// dnsweaver 4.0 will read differently or refuse. Startup logs one warning
-	// for each.
-	SettingFindings []settings.Finding
+	InstanceID           string // Unique identifier for this dnsweaver instance (for shared zone management)
+	ClaimUntaggedRecords bool
 }
 
 // normalizePlatform lowercases the platform value and maps recognized aliases
@@ -189,15 +185,8 @@ func loadGlobalConfig() (*GlobalConfig, []*ConfigError) {
 func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	var errs []*ConfigError
 
-	// readBool resolves a boolean setting from its variable. An unset or empty
-	// variable returns current. Values that dnsweaver 4.0 will read differently
-	// are collected as findings; values the setting rejects are config errors.
-	var findings []settings.Finding
 	readBool := func(spec *settings.Spec, raw string, current bool) bool {
-		if f := spec.Audit(spec.Name, raw, current); f != nil {
-			findings = append(findings, *f)
-		}
-		value, err := boolSetting(spec, spec.Name, raw, current)
+		value, err := globalBoolSetting(spec, raw, current)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -416,6 +405,12 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 		}
 	}
 
+	setBool(&cfg.ClaimUntaggedRecords, settings.ClaimUntaggedRecords)
+	if cfg.ClaimUntaggedRecords && (cfg.InstanceID == "" || validateInstanceID(cfg.InstanceID) != nil) {
+		errs = append(errs, configErrFull(settings.ClaimUntaggedRecords.Name, "requires a valid DNSWEAVER_INSTANCE_ID",
+			"Set an instance ID before claiming untagged records", "DNSWEAVER_INSTANCE_ID=prod-01"))
+	}
+
 	// Parse Kubernetes settings (only relevant when platform includes kubernetes)
 	if value := getEnv("DNSWEAVER_K8S_KUBECONFIG"); value != "" {
 		cfg.K8sKubeconfig = value
@@ -493,16 +488,16 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 
 	skipNew, hasNew := os.LookupEnv(settings.ProxmoxTLSSkipVerify.Name)
 	verifyLegacy, hasLegacy := os.LookupEnv(settings.ProxmoxVerifyTLS.Name)
-	switch {
-	case hasNew && hasLegacy:
+	if hasNew && hasLegacy {
 		slog.Warn("both DNSWEAVER_PROXMOX_VERIFY_TLS (deprecated) and DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY are set; the new TLS_SKIP_VERIFY value wins. Remove VERIFY_TLS — it will be removed in a future major release.")
-		cfg.ProxmoxTLSSkipVerify = readBool(settings.ProxmoxTLSSkipVerify, skipNew, false)
+	}
+	switch {
 	case hasNew:
-		cfg.ProxmoxTLSSkipVerify = readBool(settings.ProxmoxTLSSkipVerify, skipNew, false)
+		cfg.ProxmoxTLSSkipVerify = readBool(settings.ProxmoxTLSSkipVerify, skipNew, cfg.ProxmoxTLSSkipVerify)
 	case hasLegacy:
 		slog.Warn("DNSWEAVER_PROXMOX_VERIFY_TLS is deprecated; use DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY instead (legacy alias will be removed in a future major release)")
 		// Only an explicit false value disables verification.
-		cfg.ProxmoxTLSSkipVerify = !readBool(settings.ProxmoxVerifyTLS, verifyLegacy, true)
+		cfg.ProxmoxTLSSkipVerify = !readBool(settings.ProxmoxVerifyTLS, verifyLegacy, !cfg.ProxmoxTLSSkipVerify)
 	}
 
 	// Caddy admin API source settings
@@ -513,7 +508,7 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.IncusSocketPath = getEnv("DNSWEAVER_INCUS_SOCKET_PATH")
 	cfg.IncusProject = getEnv("DNSWEAVER_INCUS_PROJECT")
 	cfg.IncusProjects = splitCommaList(getEnv("DNSWEAVER_INCUS_PROJECTS"))
-	cfg.IncusAllProjects = readBool(settings.IncusAllProjects, getEnv(settings.IncusAllProjects.Name), false)
+	setBool(&cfg.IncusAllProjects, settings.IncusAllProjects)
 	cfg.IncusStateFilter = getEnv("DNSWEAVER_INCUS_STATE_FILTER")
 	cfg.IncusDomainSuffix = getEnv("DNSWEAVER_INCUS_DOMAIN_SUFFIX")
 	cfg.IncusTargetMode = getEnv("DNSWEAVER_INCUS_TARGET_MODE")
@@ -553,7 +548,6 @@ func applyGlobalEnv(cfg *GlobalConfig) []*ConfigError {
 	cfg.IncusTrustToken = getEnv("DNSWEAVER_INCUS_TRUST_TOKEN")
 	cfg.IncusCertStore = getEnv("DNSWEAVER_INCUS_CERT_STORE")
 
-	cfg.SettingFindings = findings
 	return errs
 }
 
@@ -565,18 +559,9 @@ func healthListenerFromEnvironment(fallbackAddress string, fallbackAllowNetwork 
 	if configured := strings.TrimSpace(getEnv("DNSWEAVER_HEALTH_ADDRESS")); configured != "" {
 		address = configured
 	}
-	if configured := getEnv(settings.HealthAllowNetwork.Name); configured != "" {
-		parsed, err := settings.HealthAllowNetwork.Read(settings.HealthAllowNetwork.Name, configured, allowNetwork)
-		if err != nil {
-			errs = append(errs, configErrFull(
-				"DNSWEAVER_HEALTH_ALLOW_NETWORK",
-				"invalid boolean",
-				"Use true only when a non-loopback listener is required and network access is separately restricted",
-				"DNSWEAVER_HEALTH_ALLOW_NETWORK=false",
-			))
-		} else {
-			allowNetwork = parsed
-		}
+	allowNetwork, boolErr := globalBoolSetting(settings.HealthAllowNetwork, getEnv(settings.HealthAllowNetwork.Name), allowNetwork)
+	if boolErr != nil {
+		errs = append(errs, boolErr)
 	}
 
 	if err := validateHealthListener(address, allowNetwork); err != nil {

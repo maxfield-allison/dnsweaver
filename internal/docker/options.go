@@ -25,7 +25,7 @@ func WithHost(host string) Option {
 // WithMode sets the Docker operation mode.
 //
 // Modes:
-//   - ModeAuto: Auto-detect based on Docker daemon state (default)
+//   - ModeAuto: Discover local standalone containers and, on a manager, Swarm services (default)
 //   - ModeSwarm: Force Swarm mode (fails if Swarm is not active or node is not a manager)
 //   - ModeStandalone: Force standalone mode (ignores Swarm state)
 //
@@ -35,6 +35,12 @@ func WithMode(mode Mode) Option {
 	return func(c *Client) {
 		c.mode = mode
 	}
+}
+
+// WithLegacyAuto retains the 3.x workload-kind selection in auto mode for this connection.
+// Automatic scans still verify the endpoint identity and completeness.
+func WithLegacyAuto(enabled bool) Option {
+	return func(c *Client) { c.legacyAuto = enabled }
 }
 
 // WithLogger sets a custom slog.Logger for the client.

@@ -1,6 +1,10 @@
 package provider
 
-import "testing"
+import (
+	"maps"
+	"strings"
+	"testing"
+)
 
 func TestRecordEquals(t *testing.T) {
 	tests := []struct {
@@ -561,6 +565,13 @@ func TestParseOwnershipValue(t *testing.T) {
 			wantMetadata:   nil,
 		},
 		{
+			name:           "explicit empty instance is ambiguous",
+			value:          "heritage=dnsweaver,instance=",
+			wantOwned:      false,
+			wantInstanceID: "",
+			wantMetadata:   nil,
+		},
+		{
 			name:           "with complex instance ID",
 			value:          "heritage=dnsweaver,instance=k8s-node_01.prod",
 			wantOwned:      true,
@@ -676,6 +687,12 @@ func TestMatchesOwnership(t *testing.T) {
 		{
 			name:          "instance record does NOT match empty instance ID",
 			value:         "heritage=dnsweaver,instance=pi5-dns",
+			ourInstanceID: "",
+			expected:      false,
+		},
+		{
+			name:          "explicit empty instance does NOT match legacy owner",
+			value:         "heritage=dnsweaver,instance=",
 			ourInstanceID: "",
 			expected:      false,
 		},
@@ -878,6 +895,64 @@ func TestMatchesMemberOwnership(t *testing.T) {
 	}
 }
 
+func TestDuplicateInstanceFieldsNeverAuthorizeOwnership(t *testing.T) {
+	record := Record{Type: RecordTypeA, Target: "192.0.2.10"}
+	for _, additional := range []string{"instance-a", "instance-b", ""} {
+		value := MakeMemberOwnershipValue("instance-a", record, nil) + ",instance=" + additional
+		owned, _, member, _ := ParseMemberOwnershipValue(value)
+		if !IsDnsweaverOwned(value) || !owned || member != nil {
+			t.Fatalf("duplicate owner fields should be recognizable but ambiguous: %q", value)
+		}
+		for _, instance := range []string{"instance-a", "instance-b", ""} {
+			if MatchesOwnership(value, instance) || MatchesMemberOwnership(value, instance, record) {
+				t.Errorf("duplicate owner field granted ownership to %q", instance)
+			}
+		}
+	}
+	legacy := "heritage=dnsweaver,instance=instance-a,instance=instance-b"
+	if MatchesLegacyOwnership(legacy, "instance-b") || MatchesOwnership(legacy, "instance-b") {
+		t.Fatal("duplicate owner fields granted legacy ownership")
+	}
+}
+
+func TestDuplicateMemberIdentityFieldsNeverAuthorizeOwnership(t *testing.T) {
+	address := Record{Type: RecordTypeA, Target: "192.0.2.10"}
+	service := Record{Type: RecordTypeSRV, Target: "srv.example", SRV: &SRVData{Priority: 10, Weight: 20, Port: 443}}
+	https := Record{Type: RecordTypeHTTPS, Target: ".", HTTPS: &HTTPSData{Priority: 10, TargetName: "https.example", ALPN: "h2"}}
+	mail := Record{Type: RecordTypeMX, Target: "mx.example", MX: &MXData{Preference: 10}}
+	for _, tc := range []struct {
+		key, same, different string
+		record               Record
+	}{
+		{keyRecordVersion, "2", "3", address},
+		{keyRecordType, "A", "AAAA", address},
+		{keyRecordTarget, encodeOwnershipField(address.Target), encodeOwnershipField("192.0.2.11"), address},
+		{keyRecordSRVPriority, "10", "11", service},
+		{keyRecordSRVWeight, "20", "21", service},
+		{keyRecordSRVPort, "443", "444", service},
+		{keyRecordHTTPSPriority, "10", "11", https},
+		{keyRecordHTTPSTargetName, encodeOwnershipField("https.example"), encodeOwnershipField("other.example"), https},
+		{keyRecordHTTPSALPN, encodeOwnershipField("h2"), encodeOwnershipField("h3"), https},
+		{keyRecordMXPreference, "10", "11", mail},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			base := MakeMemberOwnershipValue("instance-a", tc.record, nil)
+			conflicting := strings.Replace(base, tc.key+"="+tc.same, tc.key+"="+tc.different, 1)
+			for _, value := range []string{
+				base + "," + tc.key + "=" + tc.same,
+				conflicting + "," + tc.key + "=" + tc.same,
+			} {
+				owned, _, member, _ := ParseMemberOwnershipValue(value)
+				if !IsDnsweaverOwned(value) || !owned || member != nil ||
+					MatchesOwnership(value, "instance-a") || MatchesMemberOwnership(value, "instance-a", tc.record) ||
+					MatchesLegacyOwnership(value, "instance-a") {
+					t.Fatalf("duplicate identity must not authorize ownership: %q", value)
+				}
+			}
+		})
+	}
+}
+
 func TestMatchesLegacyOwnershipRejectsVersionedMarkers(t *testing.T) {
 	if !MatchesLegacyOwnership("heritage=dnsweaver,instance=instance-a", "instance-a") {
 		t.Fatal("legacy marker did not match")
@@ -945,5 +1020,75 @@ func TestMemberOwnershipRecord(t *testing.T) {
 	}
 	if !MatchesMemberOwnership(ownership.Target, "instance-a", member) {
 		t.Fatalf("ownership target does not identify member: %q", ownership.Target)
+	}
+}
+
+// A marker that lost its end must not pass for an old one, which would give
+// dnsweaver every answer at the name.
+func TestACutMarkerIsNotAnOldOne(t *testing.T) {
+	member := Record{Hostname: "app.example.com", Type: RecordTypeA, Target: "192.0.2.10"}
+	full := MakeMemberOwnershipValue("writer", member, map[string]string{"proxied": "true"})
+	whole := MakeOwnershipValue("writer", nil)
+	if !strings.HasPrefix(full, whole+",") {
+		t.Fatalf("the marker %q does not start with %q", full, whole)
+	}
+	for end := len(whole) + 1; end < len(full); end++ {
+		value := full[:end]
+		if last := value[strings.LastIndex(value, ",")+1:]; strings.HasPrefix(last, "proxied=") {
+			continue // Extra settings do not decide what a marker covers.
+		}
+		if MatchesLegacyOwnership(value, "writer") {
+			t.Errorf("%q passes for an old marker", value)
+		}
+	}
+	if !MatchesLegacyOwnership(whole, "writer") || !MatchesMemberOwnership(full, "writer", member) {
+		t.Error("a complete marker is not recognized")
+	}
+}
+
+// A paired write needs a marker that reads back as the settings that went in.
+func TestAPairedClaimTakesASettingWithAComma(t *testing.T) {
+	member := Record{Hostname: "app.example.com", Type: RecordTypeA, Target: "192.0.2.10"}
+	instance := &ProviderInstance{InstanceID: "writer", TTL: 300}
+	for note, accepted := range map[string]bool{"blue": true, "blue,green": true, "blue,x=y": false, "blue,p=y": false, "blue,instance=other": false, "blue\ngreen": false} {
+		claim, err := instance.OwnedMemberClaim(member, map[string]string{"note": note})
+		if (err == nil) != accepted {
+			t.Errorf("a claim with the note %q: %v", note, err)
+		}
+		if _, _, _, got := ParseMemberOwnershipValue(claim.Target); accepted && got["note"] != note {
+			t.Errorf("%q reads back as %q", note, got["note"])
+		}
+	}
+}
+
+// Only a setting can hold a comma. dnsweaver writes none in the other fields.
+func TestAStrayPartIsNoPartOfAnotherField(t *testing.T) {
+	for _, marker := range []string{"heritage=dnsweaver,stray", "instance=writer,stray", keyRecordType + "=A,stray"} {
+		if got := OwnershipFields(marker); len(got) != 2 || got[1].Assigned || got[1].Name != "stray" {
+			t.Errorf("%q reads as %+v", marker, got)
+		}
+	}
+}
+
+// 3.x writes a record setting as it is, so its value can contain a comma.
+func TestASettingWithACommaDoesNotDamageAMarker(t *testing.T) {
+	member := Record{Hostname: "app.example.com", Type: RecordTypeA, Target: "192.0.2.10"}
+	for _, settings := range []map[string]string{{"note": "blue,green"}, {"zone": "blue,green"}, {"note": "blue,,green,", "proxied": "true"}} {
+		full, whole := MakeMemberOwnershipValue("writer", member, settings), MakeOwnershipValue("writer", settings)
+		_, _, parsed, got := ParseMemberOwnershipValue(full)
+		if parsed == nil || !maps.Equal(got, settings) {
+			t.Errorf("%q names the record %v with the settings %v", full, parsed, got)
+		}
+		if err := validateOwnershipEntry(OwnershipEntry{Name: OwnershipRecordName(member.Hostname), Value: full}, "writer"); err != nil {
+			t.Errorf("compact storage refuses %q: %v", full, err)
+		}
+		if settings["note"] != "blue,,green," && !MatchesLegacyOwnership(whole, "writer") {
+			t.Errorf("%q is not recognized as an old marker", whole)
+		}
+		for end := strings.Index(full, ",record-") + 1; end > 0 && end < strings.Index(full, "record-version=")+len("record-version="); end++ {
+			if MatchesLegacyOwnership(full[:end], "writer") {
+				t.Errorf("%q passes for an old marker", full[:end])
+			}
+		}
 	}
 }

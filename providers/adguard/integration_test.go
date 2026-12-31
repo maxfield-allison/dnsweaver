@@ -18,6 +18,10 @@ import (
 //   - ADGUARD_TEST_URL (default: http://localhost:3000)
 //   - ADGUARD_TEST_USERNAME (default: admin)
 //   - ADGUARD_TEST_PASSWORD (default: testpass123)
+//   - ADGUARD_TEST_FILTER_DIR: where the test writes the filter list; AdGuard Home
+//     must read the same directory (default: AdGuard Home's userfilters directory)
+//   - ADGUARD_TEST_ADGUARD_DIR: that directory as AdGuard Home sees it, when the
+//     paths differ (default: the same directory)
 func TestIntegration_FullCRUD(t *testing.T) {
 	url := envOr("ADGUARD_TEST_URL", "http://localhost:3000")
 	username := envOr("ADGUARD_TEST_USERNAME", "admin")
@@ -28,6 +32,10 @@ func TestIntegration_FullCRUD(t *testing.T) {
 		Username: username,
 		Password: password,
 		TTL:      300,
+
+		InstanceID: "integration-test",
+		FilterDir:  os.Getenv("ADGUARD_TEST_FILTER_DIR"),
+		AdGuardDir: os.Getenv("ADGUARD_TEST_ADGUARD_DIR"),
 	}
 
 	p, err := New("integration-test", cfg)
@@ -48,7 +56,7 @@ func TestIntegration_FullCRUD(t *testing.T) {
 	testRecords := []provider.Record{
 		{Hostname: "inttest-a.dnsweaver.local", Type: provider.RecordTypeA, Target: "10.99.99.1"},
 		{Hostname: "inttest-aaaa.dnsweaver.local", Type: provider.RecordTypeAAAA, Target: "2001:db8:99::1"},
-		{Hostname: "inttest-cname.dnsweaver.local", Type: provider.RecordTypeCNAME, Target: "inttest-a.dnsweaver.local"},
+		{Hostname: "inttest-cname.dnsweaver.local", Type: provider.RecordTypeCNAME, Target: "upstream.dnsweaver.local"},
 	}
 
 	t.Run("Create", func(t *testing.T) {

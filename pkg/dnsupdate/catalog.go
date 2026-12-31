@@ -3,11 +3,16 @@ package dnsupdate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -38,9 +43,15 @@ const (
 	// CatalogTTL is the TTL for catalog records.
 	CatalogTTL = 300
 
-	// Reserve one lookup after the last writable chunk to verify catalog end.
-	catalogMaxChunks       = 1023
-	catalogChunkQueryLimit = catalogMaxChunks + 1
+	// Include the final absence check in the budget. Unsigned wildcard TXT
+	// answers can otherwise make even empty chunks appear to exist forever.
+	catalogQueryLimit  = 1024
+	catalogLoadTimeout = 30 * time.Second
+	// Bound contention independently of the initial read and write deadlines.
+	catalogWriteAttempts = 12
+	catalogRetryPause    = 15 * time.Millisecond
+	catalogRetryTimeout  = 2 * time.Second
+	catalogUDPSize       = 4096
 )
 
 // Catalog provides hostname enumeration for RFC 2136 zones.
@@ -54,7 +65,8 @@ const (
 //	...
 //
 // The catalog is self-describing: chunks are discovered by querying
-// sequentially until an owner has no catalog TXT record.
+// sequentially until the first owner without a catalog TXT record or the
+// last owner that fits in a DNS wire name.
 type Catalog struct {
 	mu     sync.Mutex
 	client *Client
@@ -62,9 +74,11 @@ type Catalog struct {
 	logger *slog.Logger
 
 	// Cached state (loaded on demand)
-	chunks    [][]string     // chunks[chunkIndex] = []hostname
-	hostnames map[string]int // hostname -> chunkIndex (for O(1) lookup)
-	loaded    bool
+	chunks       [][]string       // physical membership, deduplicated within each chunk
+	chunkRecords [][]dns.RR       // exact TXT RRsets for RFC 2136 prerequisites
+	hostnames    map[string]int   // hostname -> first chunk index
+	repeatedIn   map[string][]int // hostname -> any additional chunk indices
+	loaded       bool
 }
 
 // NewCatalog creates a new Catalog for the given zone.
@@ -86,6 +100,44 @@ func (c *Catalog) chunkRecordName(chunkIndex int) string {
 	return fmt.Sprintf("%s%d.%s", CatalogPrefix, chunkIndex, c.zone)
 }
 
+// IsRecordName reports whether the TXT decoder treats name as catalog data.
+func (c *Catalog) IsRecordName(name string) bool {
+	return catalogRecordName(AbsoluteName(c.zone, name))
+}
+
+// catalogRecordName reports whether the first label of name is that of a chunk.
+func catalogRecordName(name string) bool {
+	label, _, _ := strings.Cut(strings.ToLower(name), ".")
+	index, prefixed := strings.CutPrefix(label, CatalogPrefix)
+	return prefixed && index != "" && strings.Trim(index, "0123456789") == ""
+}
+
+// catalogChunkScanLimit bounds the scan by both query count and owner name size.
+func catalogChunkScanLimit(zone string) (int, error) {
+	var wireName [255]byte
+	zoneLength, err := dns.PackDomainName(dns.Fqdn(zone), wireName[:], 0, nil, false)
+	if err != nil {
+		return 0, fmt.Errorf("encoding catalog zone: %w", err)
+	}
+	// The encoded zone includes the root octet. The catalog label adds its
+	// length octet, prefix, and decimal index, whose width never decreases.
+	indexBudget := len(wireName) - zoneLength - 1 - len(CatalogPrefix)
+	limit := sort.Search(catalogQueryLimit, func(chunk int) bool {
+		return len(strconv.Itoa(chunk)) > indexBudget
+	})
+	if limit == 0 {
+		return 0, fmt.Errorf("catalog has no representable owner name")
+	}
+	return limit, nil
+}
+
+func catalogChunkWriteLimit(zone string) (int, error) {
+	limit, err := catalogChunkScanLimit(zone)
+	// Reserve an absence query when the query budget, rather than the DNS
+	// wire name size, limits how many owners a reader can scan.
+	return min(limit, catalogQueryLimit-1), err
+}
+
 // Load reads all catalog chunks from DNS and populates the cache.
 // This should be called before any read operations.
 // Safe to call multiple times; subsequent calls refresh the cache.
@@ -97,98 +149,131 @@ func (c *Catalog) Load(ctx context.Context) error {
 
 // loadLocked is the internal implementation of Load. Caller must hold c.mu.
 func (c *Catalog) loadLocked(ctx context.Context) error {
-	c.chunks = nil
-	c.hostnames = make(map[string]int)
-	c.loaded = false
+	c.invalidateLocked()
 
-	c.logger.Debug("loading catalog from DNS",
-		slog.String("zone", c.zone),
-	)
-
-	if err := c.checkApexWildcardTXT(ctx); err != nil {
+	limit, err := catalogChunkScanLimit(c.zone)
+	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, catalogLoadTimeout)
+	defer cancel()
+
+	c.logger.Debug("loading catalog from DNS", slog.String("zone", c.zone))
 
 	var chunks [][]string
+	var chunkRecords [][]dns.RR
 	hostnames := make(map[string]int)
-	// Query chunks sequentially until an owner has no catalog TXT record.
-	for chunkIndex := range catalogChunkQueryLimit {
-		name := dns.Fqdn(c.chunkRecordName(chunkIndex))
-		records, err := c.client.Query(ctx, name, dns.TypeTXT)
+	repeatedIn := make(map[string][]int)
+	proofs := make(catalogChunkProofs)
+	for chunkIndex := range limit {
+		owner := dns.Fqdn(c.chunkRecordName(chunkIndex))
+		reply, err := c.client.queryMessage(ctx, owner, dns.TypeTXT)
 		if err != nil {
 			return fmt.Errorf("querying catalog chunk %d: %w", chunkIndex, err)
 		}
-
-		// Empty result means no more chunks (NXDOMAIN or no records)
+		records, err := exactTXTAnswer(reply, owner)
+		if err != nil {
+			return fmt.Errorf("reading catalog chunk %d: %w", chunkIndex, err)
+		}
 		if len(records) == 0 {
 			break
 		}
-
-		var chunkHostnames []string
-		var hasTXT, hasAlias bool
-		for _, r := range records {
-			if !strings.EqualFold(r.Name, name) {
-				continue
-			}
-			switch r.Type {
-			case dns.TypeTXT:
-				hasTXT = true
-				chunkHostnames = append(chunkHostnames, parseTXTHostnames(r.RData)...)
-			case dns.TypeCNAME:
-				hasAlias = true
-			}
+		// A wildcard TXT answers for every chunk that does not exist.
+		exists, err := c.client.NameExists(ctx, owner)
+		if err != nil {
+			return fmt.Errorf("reading catalog chunk %d: %w", chunkIndex, err)
 		}
-
-		// A wildcard can synthesize a CNAME at the first missing chunk.
-		// Any TXT records from its target belong to a different owner.
-		if hasAlias && !hasTXT {
+		if !exists {
 			break
 		}
-		if hasAlias || !hasTXT {
-			return fmt.Errorf("unexpected DNS answer for catalog chunk %d", chunkIndex)
+		chunk, err := decodeCatalogTXT(records)
+		if err != nil {
+			return fmt.Errorf("reading catalog chunk %d: %w", chunkIndex, err)
 		}
 
-		// Store chunk and build index
-		chunks = append(chunks, chunkHostnames)
-		for _, hostname := range chunkHostnames {
-			hostnames[hostname] = chunkIndex
+		rrset := make([]dns.RR, 0, len(records))
+		for _, record := range records {
+			rrset = append(rrset, record)
 		}
-
-		c.logger.Debug("loaded catalog chunk",
-			slog.Int("chunk", chunkIndex),
-			slog.Int("hostnames", len(chunkHostnames)),
-		)
+		chunkRecords = append(chunkRecords, rrset)
+		unique := chunk[:0]
+		for _, hostname := range chunk {
+			previous, seen := hostnames[hostname]
+			if !seen {
+				hostnames[hostname] = chunkIndex
+			} else {
+				copies := repeatedIn[hostname]
+				if previous == chunkIndex || len(copies) != 0 && copies[len(copies)-1] == chunkIndex {
+					continue
+				}
+				if err := proofs.confirm(ctx, c.client,
+					c.chunkObservation(previous, chunkRecords[previous]),
+					c.chunkObservation(chunkIndex, rrset),
+				); err != nil {
+					return err
+				}
+				repeatedIn[hostname] = append(copies, chunkIndex)
+			}
+			unique = append(unique, hostname)
+		}
+		chunks = append(chunks, unique)
 	}
 
-	if len(chunks) == catalogChunkQueryLimit {
-		return fmt.Errorf("catalog scan reached its %d-query limit before finding the end", catalogChunkQueryLimit)
+	if len(chunks) == catalogQueryLimit {
+		return fmt.Errorf("catalog scan reached its %d-query limit before finding the end", catalogQueryLimit)
 	}
-	c.chunks = chunks
-	c.hostnames = hostnames
-	c.loaded = true
-
+	c.chunks, c.hostnames, c.loaded = chunks, hostnames, true
+	c.chunkRecords = chunkRecords
+	c.repeatedIn = repeatedIn
 	c.logger.Debug("catalog load complete",
-		slog.Int("chunks", len(c.chunks)),
-		slog.Int("total_hostnames", len(c.hostnames)),
+		slog.Int("chunks", len(chunks)),
+		slog.Int("total_hostnames", len(hostnames)),
 	)
-
 	return nil
 }
 
-// A direct wildcard TXT answer can look like an explicit chunk at every
-// missing owner. Query the literal wildcard before trusting chunk answers.
-func (c *Catalog) checkApexWildcardTXT(ctx context.Context) error {
-	owner := dns.Fqdn("*." + strings.TrimSuffix(c.zone, "."))
-	records, err := c.client.Query(ctx, owner, dns.TypeTXT)
-	if err != nil {
-		return fmt.Errorf("checking apex wildcard TXT at %s: %w", owner, err)
-	}
+func (c *Catalog) invalidateLocked() {
+	c.chunks = nil
+	c.chunkRecords = nil
+	c.hostnames = nil
+	c.repeatedIn = nil
+	c.loaded = false
+}
+
+func decodeCatalogTXT(records []*dns.TXT) ([]string, error) {
+	var hosts []string
 	for _, record := range records {
-		if record.Type == dns.TypeTXT && strings.EqualFold(record.Name, owner) {
-			return fmt.Errorf("cannot read legacy catalog with apex wildcard TXT at %s", owner)
+		if len(record.Txt) == 0 {
+			return nil, fmt.Errorf("catalog TXT record has no character strings")
+		}
+		for _, name := range parseTXTHostnames(strings.Join(record.Txt, " ")) {
+			hostname, err := canonicalCatalogHostname(name)
+			if err != nil {
+				return nil, fmt.Errorf("invalid catalog TXT hostname: %w", err)
+			}
+			hosts = append(hosts, hostname)
 		}
 	}
-	return nil
+	return hosts, nil
+}
+
+func validCatalogHostname(hostname string) bool {
+	if hostname == "" || strings.HasSuffix(hostname, ".") {
+		return false
+	}
+	if _, ok := dns.IsDomainName(hostname); !ok {
+		return false
+	}
+	// Preserve short names, DNS service labels and leading wildcard labels.
+	if hostname == "*" {
+		return true
+	}
+	hostname = strings.TrimPrefix(hostname, "*.")
+	return !strings.ContainsFunc(hostname, func(r rune) bool {
+		letter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		digit := r >= '0' && r <= '9'
+		return !letter && !digit && r != '-' && r != '_' && r != '.'
+	})
 }
 
 // Hostnames returns all hostnames in the catalog.
@@ -262,276 +347,376 @@ func canFitInChunk(chunk []string, hostname string) bool {
 // ErrHostnameTooLong is returned when a hostname exceeds the maximum allowed length.
 var ErrHostnameTooLong = fmt.Errorf("hostname exceeds maximum length of %d bytes", CatalogMaxHostnameLen)
 
-// Add adds a hostname to the catalog.
-// The hostname is added to the first chunk with available space (both count and bytes),
-// or a new chunk is created if no existing chunk can accommodate it.
-// This performs an atomic DNS update.
-//
-// Returns ErrHostnameTooLong if the hostname exceeds CatalogMaxHostnameLen (253 bytes).
-func (c *Catalog) Add(ctx context.Context, hostname string) error {
+// canonicalCatalogHostname checks the supplied characters before lowercasing.
+// Reads and writes share the same hostname and length limits.
+func canonicalCatalogHostname(name string) (string, error) {
+	hostname := strings.TrimSuffix(name, ".")
+	if len(hostname) > CatalogMaxHostnameLen {
+		return "", ErrHostnameTooLong
+	}
+	if !validCatalogHostname(hostname) {
+		return "", fmt.Errorf("invalid catalog hostname")
+	}
+	return normalizeHostname(name), nil
+}
+
+// Add adds a hostname to the first catalog chunk with available space.
+// It returns ErrTXTReplacementPrecondition if the write attempt limit is reached.
+func (c *Catalog) Add(ctx context.Context, name string) error {
+	return c.mutate(ctx, name, c.addLocked)
+}
+
+// Remove removes a hostname from the catalog. An empty nonterminal chunk
+// remains present so readers can reach later chunks. It returns
+// ErrTXTReplacementPrecondition if the write attempt limit is reached.
+func (c *Catalog) Remove(ctx context.Context, name string) error {
+	return c.mutate(ctx, name, c.removeLocked)
+}
+
+func (c *Catalog) mutate(ctx context.Context, name string, apply func(context.Context, string) error) error {
+	hostname, err := canonicalCatalogHostname(name)
+	if err != nil {
+		return err
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	hostname = normalizeHostname(hostname)
-
-	// Validate hostname length
-	if len(hostname) > CatalogMaxHostnameLen {
-		c.logger.Error("hostname too long for catalog",
-			slog.String("hostname", hostname),
-			slog.Int("length", len(hostname)),
-			slog.Int("max_length", CatalogMaxHostnameLen),
-		)
-		return ErrHostnameTooLong
+	err = c.tryMutation(ctx, hostname, apply)
+	if !errors.Is(err, ErrTXTReplacementPrecondition) {
+		return err
 	}
+	retryCtx, cancel := context.WithTimeout(ctx, catalogRetryTimeout)
+	defer cancel()
+	for attempt := 1; attempt < catalogWriteAttempts; attempt++ {
+		// Spread competing retries before taking a new observation.
+		select {
+		case <-retryCtx.Done():
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return fmt.Errorf("catalog contention retry deadline: %w", err)
+		case <-time.After(rand.N(catalogRetryPause * time.Duration(attempt))): //nolint:gosec // G404: retry jitter, not a secret
+		}
+		err = c.tryMutation(retryCtx, hostname, apply)
+		if !errors.Is(err, ErrTXTReplacementPrecondition) {
+			return err
+		}
+	}
+	return fmt.Errorf("catalog prerequisites failed after %d write attempts: %w", catalogWriteAttempts, err)
+}
 
-	// Load current state
+func (c *Catalog) tryMutation(ctx context.Context, hostname string, apply func(context.Context, string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := c.loadLocked(ctx); err != nil {
 		return fmt.Errorf("loading catalog: %w", err)
 	}
+	return apply(ctx, hostname)
+}
 
-	// Check if already exists
+func (c *Catalog) addLocked(ctx context.Context, hostname string) error {
 	if _, exists := c.hostnames[hostname]; exists {
-		c.logger.Debug("hostname already in catalog",
-			slog.String("hostname", hostname),
-		)
 		return nil
 	}
 
-	// Find a chunk with space (both count and bytes), or create new one
-	targetChunk := -1
+	targetChunk := len(c.chunks)
+	var newChunk []string
 	for i, chunk := range c.chunks {
 		if canFitInChunk(chunk, hostname) {
 			targetChunk = i
+			newChunk = slices.Clone(chunk)
 			break
 		}
 	}
-
-	if targetChunk == -1 {
-		if len(c.chunks) >= catalogMaxChunks {
-			return fmt.Errorf("catalog has reached its %d-chunk limit", catalogMaxChunks)
+	if targetChunk == len(c.chunks) {
+		limit, limitErr := catalogChunkWriteLimit(c.zone)
+		if limitErr != nil {
+			return limitErr
 		}
-		// No existing chunk can fit this hostname, create new one
-		targetChunk = len(c.chunks)
-		c.chunks = append(c.chunks, []string{})
-
-		c.logger.Debug("creating new catalog chunk",
-			slog.Int("chunk", targetChunk),
-			slog.String("reason", "no existing chunk has space"),
-		)
+		if targetChunk >= limit {
+			return fmt.Errorf("catalog is full: maximum %d chunks", limit)
+		}
 	}
 
-	// Add hostname to chunk
-	c.chunks[targetChunk] = append(c.chunks[targetChunk], hostname)
-	c.hostnames[hostname] = targetChunk
-
-	// Write updated chunk to DNS
-	if err := c.writeChunk(ctx, targetChunk); err != nil {
-		// Rollback local state
-		c.chunks[targetChunk] = c.chunks[targetChunk][:len(c.chunks[targetChunk])-1]
-		delete(c.hostnames, hostname)
+	newChunk = append(newChunk, hostname)
+	if err := c.writeChunk(ctx, targetChunk, newChunk, true); err != nil {
 		return fmt.Errorf("writing catalog chunk %d: %w", targetChunk, err)
 	}
+	if targetChunk == len(c.chunks) {
+		c.chunks = append(c.chunks, newChunk)
+	} else {
+		c.chunks[targetChunk] = newChunk
+	}
+	c.hostnames[hostname] = targetChunk
 
 	c.logger.Debug("added hostname to catalog",
 		slog.String("hostname", hostname),
 		slog.Int("chunk", targetChunk),
 	)
-
 	return nil
 }
 
-// Remove removes a hostname from the catalog.
-// This performs an atomic DNS update.
-// If the chunk becomes empty (and is not chunk 0), it is deleted.
-func (c *Catalog) Remove(ctx context.Context, hostname string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	hostname = normalizeHostname(hostname)
-
-	// Load current state
-	if err := c.loadLocked(ctx); err != nil {
-		return fmt.Errorf("loading catalog: %w", err)
-	}
-
-	// Find hostname
+func (c *Catalog) removeLocked(ctx context.Context, hostname string) error {
 	chunkIndex, exists := c.hostnames[hostname]
 	if !exists {
-		c.logger.Debug("hostname not in catalog",
-			slog.String("hostname", hostname),
-		)
 		return nil
 	}
-
-	// Remove from chunk
-	chunk := c.chunks[chunkIndex]
-	newChunk := make([]string, 0, len(chunk)-1)
-	for _, h := range chunk {
-		if h != hostname {
-			newChunk = append(newChunk, h)
-		}
+	if copies := c.repeatedIn[hostname]; len(copies) != 0 {
+		return c.removeRepeatedLocked(ctx, hostname, append([]int{chunkIndex}, copies...))
 	}
-	c.chunks[chunkIndex] = newChunk
-	delete(c.hostnames, hostname)
 
-	// Write updated chunk (or delete if empty and not chunk 0)
-	if len(newChunk) == 0 && chunkIndex > 0 {
-		// Delete empty chunk (but not chunk 0 - keep it as marker)
-		if err := c.deleteChunk(ctx, chunkIndex); err != nil {
-			// Rollback local state
-			c.chunks[chunkIndex] = chunk
-			c.hostnames[hostname] = chunkIndex
-			return fmt.Errorf("deleting empty catalog chunk %d: %w", chunkIndex, err)
-		}
-		// Remove from local chunks list and reindex
-		c.reindexAfterDelete(chunkIndex)
+	newChunk := slices.DeleteFunc(slices.Clone(c.chunks[chunkIndex]), func(h string) bool {
+		return h == hostname
+	})
+	if len(newChunk) == 0 && chunkIndex == len(c.chunks)-1 {
+		newChunk = nil
+	}
+	if err := c.writeChunk(ctx, chunkIndex, newChunk, false); err != nil {
+		return fmt.Errorf("writing catalog chunk %d: %w", chunkIndex, err)
+	}
+
+	if newChunk == nil {
+		c.chunks = c.chunks[:chunkIndex]
 	} else {
-		// Write updated chunk
-		if err := c.writeChunk(ctx, chunkIndex); err != nil {
-			// Rollback local state
-			c.chunks[chunkIndex] = chunk
-			c.hostnames[hostname] = chunkIndex
-			return fmt.Errorf("writing catalog chunk %d: %w", chunkIndex, err)
-		}
+		c.chunks[chunkIndex] = newChunk
 	}
+	delete(c.hostnames, hostname)
 
 	c.logger.Debug("removed hostname from catalog",
 		slog.String("hostname", hostname),
 		slog.Int("former_chunk", chunkIndex),
 	)
-
 	return nil
 }
 
-// writeChunk writes a catalog chunk to DNS using RFC 2136 UPDATE.
-// This is an atomic operation that replaces the entire chunk.
-func (c *Catalog) writeChunk(ctx context.Context, chunkIndex int) error {
-	name := c.chunkRecordName(chunkIndex)
-	chunk := c.chunks[chunkIndex]
-
-	// Build TXT record with hostnames as separate strings
-	// This allows efficient parsing and avoids delimiter issues
-	txtStrings := make([]string, len(chunk))
-	copy(txtStrings, chunk)
-
-	// Sort for consistent ordering
-	sort.Strings(txtStrings)
-
-	// Create TXT RR
-	rr := &dns.TXT{
-		Hdr: dns.RR_Header{
-			Name:   name,
-			Rrtype: dns.TypeTXT,
-			Class:  dns.ClassINET,
-			Ttl:    CatalogTTL,
-		},
-		Txt: txtStrings,
-	}
-
-	// Build UPDATE message: delete old, insert new (atomic)
-	msg := new(dns.Msg)
-	msg.SetUpdate(c.zone)
-
-	// Delete any existing record for this chunk
-	deleteRR := &dns.ANY{
-		Hdr: dns.RR_Header{
-			Name:   name,
-			Rrtype: dns.TypeTXT,
-			Class:  dns.ClassANY,
-		},
-	}
-	msg.Ns = append(msg.Ns, deleteRR)
-
-	// Insert new record (only if chunk has entries)
-	if len(txtStrings) > 0 {
-		msg.Insert([]dns.RR{rr})
-	}
-
-	// Apply TSIG if configured
-	if c.client.tsig != nil {
-		c.client.tsig.ApplyToMessage(msg)
-	}
-
-	// Send update
-	resp, _, err := c.client.exchangeWithContext(ctx, msg)
-	if err != nil {
-		return fmt.Errorf("dns update failed: %w", err)
-	}
-
-	if err := c.client.checkResponse(resp); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// deleteChunk removes a catalog chunk from DNS.
-func (c *Catalog) deleteChunk(ctx context.Context, chunkIndex int) error {
-	name := c.chunkRecordName(chunkIndex)
-
-	msg := new(dns.Msg)
-	msg.SetUpdate(c.zone)
-
-	// Delete the chunk record
-	deleteRR := &dns.ANY{
-		Hdr: dns.RR_Header{
-			Name:   name,
-			Rrtype: dns.TypeTXT,
-			Class:  dns.ClassANY,
-		},
-	}
-	msg.Ns = append(msg.Ns, deleteRR)
-
-	// Apply TSIG if configured
-	if c.client.tsig != nil {
-		c.client.tsig.ApplyToMessage(msg)
-	}
-
-	// Send update
-	resp, _, err := c.client.exchangeWithContext(ctx, msg)
-	if err != nil {
-		return fmt.Errorf("dns update failed: %w", err)
-	}
-
-	if err := c.client.checkResponse(resp); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// reindexAfterDelete updates the local state after deleting a chunk.
-// Note: This does NOT rename DNS records - it just updates local tracking.
-// DNS chunks may have gaps (e.g., chunk 0, 2, 3 if chunk 1 was deleted).
-// The Load() function handles gaps by stopping at the first missing chunk,
-// so we need to compact the DNS records to avoid orphaned chunks.
-func (c *Catalog) reindexAfterDelete(deletedIndex int) {
-	// Remove the chunk from local slice
-	c.chunks = append(c.chunks[:deletedIndex], c.chunks[deletedIndex+1:]...)
-
-	// Rebuild hostname index
-	c.hostnames = make(map[string]int)
-	for i, chunk := range c.chunks {
-		for _, hostname := range chunk {
-			c.hostnames[hostname] = i
+// removeRepeatedLocked guards the full observed catalog so a concurrent writer
+// cannot add another copy in a chunk that this update leaves alone.
+func (c *Catalog) removeRepeatedLocked(ctx context.Context, hostname string, indices []int) error {
+	end := len(c.chunks)
+	newEnd := end
+	remaining := make([][]string, len(indices))
+	for i := len(indices) - 1; i >= 0; i-- {
+		index := indices[i]
+		remaining[i] = slices.DeleteFunc(slices.Clone(c.chunks[index]), func(h string) bool {
+			return h == hostname
+		})
+		if index == newEnd-1 && len(remaining[i]) == 0 {
+			newEnd--
 		}
 	}
 
-	// Note: The DNS records now have a gap. We should compact them.
-	// This is done lazily - the next Add() or explicit Compact() will fix it.
+	msg := new(dns.Msg).SetUpdate(dns.Fqdn(c.zone))
+	replacements := make([][]dns.RR, len(indices))
+	for i, index := range indices {
+		if index >= newEnd {
+			remaining[i] = nil
+		}
+		replacements[i] = c.replaceChunkInUpdate(msg, index, remaining[i])
+	}
+	for index := range end {
+		c.requireChunk(msg, index)
+	}
+	limit, err := catalogChunkScanLimit(c.zone)
+	if err != nil {
+		return err
+	}
+	if end < limit {
+		c.requireChunk(msg, end)
+	}
+	if msg.Len() > dns.MaxMsgSize-txtReplacementTSIGReserve {
+		return fmt.Errorf("%w: repeated catalog member and prerequisites exceed the DNS message size limit", ErrUpdateFailed)
+	}
+	tailCtx, cancel := context.WithTimeout(ctx, catalogLoadTimeout)
+	defer cancel()
+	if err := c.client.verifyPhysicalCatalogTailAbsent(tailCtx, c.zone, end); err != nil {
+		return fmt.Errorf("checking for a legacy catalog gap before removing a repeated member: %w", err)
+	}
+	if err := c.sendChunkUpdate(ctx, msg); err != nil {
+		c.invalidateLocked()
+		return fmt.Errorf("removing a repeated catalog member: %w", err)
+	}
+	for i, index := range indices {
+		c.chunks[index] = remaining[i]
+		c.chunkRecords[index] = replacements[i]
+	}
+	c.chunks = c.chunks[:newEnd]
+	c.chunkRecords = c.chunkRecords[:newEnd]
+	delete(c.hostnames, hostname)
+	delete(c.repeatedIn, hostname)
+	c.logger.Debug("removed repeated hostname from catalog",
+		slog.String("hostname", hostname),
+		slog.Int("chunks", len(indices)),
+	)
+	return nil
+}
+
+// writeChunk replaces the observed TXT RRset in one UPDATE. A nil chunk deletes it.
+// A non-nil empty chunk is encoded as a single empty TXT character string.
+func (c *Catalog) writeChunk(ctx context.Context, chunkIndex int, chunk []string, guardCatalog bool) error {
+	msg := new(dns.Msg).SetUpdate(dns.Fqdn(c.zone))
+	appending := chunkIndex == len(c.chunkRecords)
+	replacement := c.replaceChunkInUpdate(msg, chunkIndex, chunk)
+	if err := c.addChunkPrerequisites(msg, chunkIndex, chunk == nil, guardCatalog); err != nil {
+		return err
+	}
+
+	if err := c.sendChunkUpdate(ctx, msg); err != nil {
+		// A missing reply can follow an applied update. Reload before reuse.
+		c.invalidateLocked()
+		return err
+	}
+	if appending {
+		c.chunkRecords = append(c.chunkRecords, replacement)
+	} else if chunk == nil {
+		c.chunkRecords = c.chunkRecords[:chunkIndex]
+	} else {
+		c.chunkRecords[chunkIndex] = replacement
+	}
+	return nil
+}
+
+func (c *Catalog) replaceChunkInUpdate(msg *dns.Msg, index int, chunk []string) []dns.RR {
+	header := dns.RR_Header{
+		Name:   dns.Fqdn(c.chunkRecordName(index)),
+		Rrtype: dns.TypeTXT,
+		Class:  dns.ClassINET,
+		Ttl:    CatalogTTL,
+	}
+	msg.RemoveRRset([]dns.RR{&dns.TXT{Hdr: header}})
+	if chunk == nil {
+		return nil
+	}
+	txtStrings := slices.Clone(chunk)
+	if len(txtStrings) == 0 {
+		txtStrings = []string{""}
+	}
+	sort.Strings(txtStrings)
+	replacement := []dns.RR{&dns.TXT{Hdr: header, Txt: txtStrings}}
+	msg.Insert(replacement)
+	return replacement
+}
+
+func (c *Catalog) addChunkPrerequisites(msg *dns.Msg, index int, deleting, guardCatalog bool) error {
+	end := len(c.chunkRecords)
+	if !guardCatalog {
+		c.requireChunk(msg, index)
+		if index == end && index > 0 {
+			// The previous chunk might have been deleted since the scan.
+			msg.RRsetUsed(c.chunkRecords[index-1][:1])
+		}
+		if !deleting {
+			return nil
+		}
+	}
+
+	limit, err := catalogChunkScanLimit(c.zone)
+	if err != nil {
+		return err
+	}
+	if !guardCatalog {
+		if index+1 < limit {
+			// If another writer appended first, leave this chunk reachable.
+			c.requireChunk(msg, index+1)
+		}
+		return nil
+	}
+	if end < limit {
+		c.requireChunk(msg, end)
+	}
+	return c.guardAddChunks(msg, index)
+}
+
+func (c *Catalog) requireChunk(msg *dns.Msg, index int) {
+	var records []dns.RR
+	if index < len(c.chunkRecords) {
+		records = c.chunkRecords[index]
+	}
+	addReplacementPrerequisite(msg, c.chunkObservation(index, records))
+}
+
+func (c *Catalog) chunkObservation(index int, records []dns.RR) ObservedRRset {
+	return ObservedRRset{Name: dns.Fqdn(c.chunkRecordName(index)), Type: dns.TypeTXT, Records: records}
+}
+
+func (c *Catalog) guardAddChunks(msg *dns.Msg, target int) error {
+	// Include the target and its neighbors first. For an append the missing
+	// target is already covered by the terminal absence prerequisite.
+	first, last := max(0, target-1), min(len(c.chunkRecords), target+2)
+	for index := first; index < last; index++ {
+		c.requireChunk(msg, index)
+	}
+	budget := dns.MaxMsgSize - msg.Len()
+	if c.client.tsig != nil {
+		budget -= txtReplacementTSIGReserve
+	}
+	if budget < 0 {
+		return fmt.Errorf("%w: catalog update and adjacent chunk prerequisites exceed the DNS message size limit", ErrUpdateFailed)
+	}
+	// The message uses uncompressed names, so each RR's length is additive.
+	// Leave distant RRsets that do not fit unguarded. A writer can still add
+	// the same hostname to an omitted chunk while this update is in flight.
+	type chunkSize struct{ index, size int }
+	var optional []chunkSize
+	for index, records := range c.chunkRecords {
+		if index >= first && index < last {
+			continue
+		}
+		size := 0
+		for _, record := range records {
+			size += dns.Len(record)
+		}
+		optional = append(optional, chunkSize{index, size})
+	}
+	// Prefer the smallest remaining RRsets to guard the most chunks.
+	slices.SortStableFunc(optional, func(a, b chunkSize) int { return a.size - b.size })
+	for _, candidate := range optional {
+		if candidate.size > budget {
+			break
+		}
+		c.requireChunk(msg, candidate.index)
+		budget -= candidate.size
+	}
+	return nil
+}
+
+func (c *Catalog) sendChunkUpdate(ctx context.Context, msg *dns.Msg) error {
+	c.client.mu.RLock()
+	client := *c.client.dnsClient
+	c.client.mu.RUnlock()
+	// An exact prerequisite plus a replacement can exceed the UDP packet
+	// budget even when either chunk fits by itself. Keep TLS if selected.
+	if msg.Len() > catalogUDPSize-txtReplacementTSIGReserve {
+		useReliableTransport(&client)
+	}
+	if c.client.tsig != nil {
+		c.client.tsig.ApplyToMessage(msg)
+	}
+	resp, _, err := exchangeDNS(ctx, &client, msg, c.client.config.GetServer())
+	if err != nil {
+		return fmt.Errorf("dns update failed: %w", err)
+	}
+	if !validUpdateResponse(msg, resp) {
+		return unanswered(msg, fmt.Errorf("%w: invalid catalog update response", ErrUpdateFailed))
+	}
+	switch resp.Rcode {
+	case dns.RcodeNameError, dns.RcodeYXDomain, dns.RcodeYXRrset, dns.RcodeNXRrset:
+		return fmt.Errorf("%w: %s", ErrTXTReplacementPrecondition, dns.RcodeToString[resp.Rcode])
+	}
+	return c.client.checkResponse(resp)
 }
 
 // Compact reorganizes catalog chunks to eliminate gaps and balance sizes.
 // This rewrites all chunks to DNS using byte-based packing.
-// Use sparingly as it rewrites all chunks.
+// Use only with other catalog writers stopped. Moving hostnames across
+// chunks spans several updates, and a failure can leave a partial rewrite.
 func (c *Catalog) Compact(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.loaded {
-		if err := c.loadLocked(ctx); err != nil {
-			return fmt.Errorf("loading catalog: %w", err)
-		}
+	if err := c.loadLocked(ctx); err != nil {
+		return fmt.Errorf("loading catalog: %w", err)
 	}
 
 	// Collect all hostnames
@@ -566,8 +751,13 @@ func (c *Catalog) Compact(ctx context.Context) error {
 	if len(newChunks) == 0 {
 		newChunks = [][]string{{}}
 	}
-	if len(newChunks) > catalogMaxChunks {
-		return fmt.Errorf("catalog compaction would exceed the %d-chunk limit", catalogMaxChunks)
+
+	limit, err := catalogChunkWriteLimit(c.zone)
+	if err != nil {
+		return err
+	}
+	if len(newChunks) > limit {
+		return fmt.Errorf("compacted catalog would exceed %d chunks", limit)
 	}
 
 	newHostnames := make(map[string]int)
@@ -578,27 +768,23 @@ func (c *Catalog) Compact(ctx context.Context) error {
 	}
 
 	// Write all new chunks
-	for i := range newChunks {
-		c.chunks = newChunks // Temporarily set for writeChunk
-		if err := c.writeChunk(ctx, i); err != nil {
+	for i, chunk := range newChunks {
+		if err := c.writeChunk(ctx, i, chunk, false); err != nil {
 			return fmt.Errorf("writing compacted chunk %d: %w", i, err)
 		}
 	}
 
 	// Delete any extra old chunks
-	for i := len(newChunks); i < oldChunkCount; i++ {
-		if err := c.deleteChunk(ctx, i); err != nil {
-			c.logger.Warn("failed to delete old chunk during compaction",
-				slog.Int("chunk", i),
-				slog.String("error", err.Error()),
-			)
-			// Continue anyway - orphaned chunks are harmless
+	for i := oldChunkCount - 1; i >= len(newChunks); i-- {
+		if err := c.writeChunk(ctx, i, nil, false); err != nil {
+			return fmt.Errorf("deleting old catalog chunk %d: %w", i, err)
 		}
 	}
 
 	// Update local state
 	c.chunks = newChunks
 	c.hostnames = newHostnames
+	c.repeatedIn = nil
 
 	c.logger.Info("catalog compacted",
 		slog.Int("hostnames", len(allHostnames)),
@@ -610,28 +796,25 @@ func (c *Catalog) Compact(ctx context.Context) error {
 }
 
 // Clear removes all catalog records from DNS.
-// Use with caution - this removes all tracking state.
+// This removes all tracking state. Use only with other catalog writers stopped
+// if the catalog must be empty when Clear returns.
 func (c *Catalog) Clear(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.loaded {
-		if err := c.loadLocked(ctx); err != nil {
-			return fmt.Errorf("loading catalog: %w", err)
-		}
+	if err := c.loadLocked(ctx); err != nil {
+		return fmt.Errorf("loading catalog: %w", err)
 	}
 
-	// Delete all chunks
-	for i := range c.chunks {
-		if err := c.deleteChunk(ctx, i); err != nil {
+	// Delete from the tail so each remaining chunk stays reachable.
+	for i := len(c.chunks) - 1; i >= 0; i-- {
+		if err := c.writeChunk(ctx, i, nil, false); err != nil {
 			return fmt.Errorf("deleting chunk %d: %w", i, err)
 		}
 	}
 
 	// Clear local state
-	c.chunks = nil
-	c.hostnames = make(map[string]int)
-	c.loaded = false
+	c.invalidateLocked()
 
 	c.logger.Info("catalog cleared")
 

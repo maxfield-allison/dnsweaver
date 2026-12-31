@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -36,36 +37,52 @@ type fakeCFRecord struct {
 	Content string `json:"content"`
 	TTL     int    `json:"ttl"`
 	Proxied bool   `json:"proxied"`
+	Comment string `json:"comment"`
 }
 
 type fakeCloudflareAPI struct {
 	// quoteTXT stores TXT content the way Cloudflare does: content written
 	// without quotes is saved as quoted character strings of at most 255
 	// bytes each.
-	quoteTXT    bool
+	quoteTXT bool
+	// loseCreateReply stores data records but answers their create with a
+	// gateway error.
+	loseCreateReply bool
+
 	mu          sync.Mutex
 	nextID      int
 	records     []fakeCFRecord
 	patches     []fakeCFRecord // bodies of PATCH requests, in order
 	posts       int
+	batches     int
 	deletes     int
 	postTypes   []string
 	deleteTypes []string
 }
 
 func (f *fakeCloudflareAPI) add(recordType, name, content string, ttl int, proxied bool) {
+	f.insert(fakeCFRecord{Type: recordType, Name: name, Content: content, TTL: ttl, Proxied: proxied})
+}
+
+// insert stores a record unless an identical one exists, as Cloudflare does.
+func (f *fakeCloudflareAPI) insert(record fakeCFRecord) (fakeCFRecord, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if record.Proxied {
+		record.TTL = 1
+	}
+	if f.quoteTXT && record.Type == "TXT" && !strings.HasPrefix(record.Content, "\"") {
+		record.Content = quoteTXTStrings(record.Content)
+	}
+	for _, existing := range f.records {
+		if existing.Type == record.Type && existing.Name == record.Name && existing.Content == record.Content {
+			return fakeCFRecord{}, false
+		}
+	}
 	f.nextID++
-	if proxied {
-		ttl = 1
-	}
-	if f.quoteTXT && recordType == "TXT" && !strings.HasPrefix(content, "\"") {
-		content = quoteTXTStrings(content)
-	}
-	f.records = append(f.records, fakeCFRecord{
-		ID: "rec-" + strconv.Itoa(f.nextID), Type: recordType, Name: name, Content: content, TTL: ttl, Proxied: proxied,
-	})
+	record.ID = "rec-" + strconv.Itoa(f.nextID)
+	f.records = append(f.records, record)
+	return record, true
 }
 
 func quoteTXTStrings(content string) string {
@@ -86,6 +103,18 @@ func (f *fakeCloudflareAPI) find(recordType, name string) (fakeCFRecord, bool) {
 		}
 	}
 	return fakeCFRecord{}, false
+}
+
+func (f *fakeCloudflareAPI) addresses(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var addresses []string
+	for _, r := range f.records {
+		if r.Type == "A" && r.Name == name {
+			addresses = append(addresses, r.Content)
+		}
+	}
+	return addresses
 }
 
 func (f *fakeCloudflareAPI) patchCount() int {
@@ -132,9 +161,46 @@ func (f *fakeCloudflareAPI) handler() http.Handler {
 		f.posts++
 		f.postTypes = append(f.postTypes, body.Type)
 		f.mu.Unlock()
-		f.add(body.Type, body.Name, body.Content, body.TTL, body.Proxied)
-		rec, _ := f.find(body.Type, body.Name)
-		writeCFResult(w, rec)
+		stored, inserted := f.insert(body)
+		switch {
+		case !inserted:
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": false, "errors": []any{map[string]any{"code": 81058, "message": "An identical record already exists."}},
+			})
+		case f.loseCreateReply && body.Comment != "":
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			writeCFResult(w, stored)
+		}
+	})
+
+	mux.HandleFunc("POST /zones/{zone}/dns_records/batch", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Deletes, Patches, Posts []fakeCFRecord }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		f.batches++
+		for _, change := range body.Deletes {
+			f.records = slices.DeleteFunc(f.records, func(rec fakeCFRecord) bool { return rec.ID == change.ID })
+		}
+		for _, change := range body.Patches {
+			for i := range f.records {
+				if f.records[i].ID == change.ID && change.Comment != "" {
+					f.records[i].Comment = change.Comment
+				}
+			}
+		}
+		f.mu.Unlock()
+		posts := []fakeCFRecord{}
+		for _, change := range body.Posts {
+			stored, _ := f.insert(change)
+			posts = append(posts, stored)
+		}
+		if f.loseCreateReply {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		writeCFResult(w, map[string]any{"deletes": body.Deletes, "posts": posts})
 	})
 
 	mux.HandleFunc("PATCH /zones/{zone}/dns_records/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -224,6 +290,22 @@ func newCloudflareStateFixture(t *testing.T, api *fakeCloudflareAPI, proxiedDefa
 // configures it. An empty storage leaves the provider undecorated.
 func newCloudflareStorageFixture(t *testing.T, api *fakeCloudflareAPI, proxiedDefault bool, target, storage string) (*Reconciler, *testMockWorkloadLister) {
 	t.Helper()
+	return newCloudflareInstanceFixture(t, api, proxiedDefault, target, storage, "")
+}
+
+// newCloudflareInstanceFixture is newCloudflareStorageFixture for a dnsweaver
+// with the given instance ID.
+func newCloudflareInstanceFixture(t *testing.T, api *fakeCloudflareAPI, proxiedDefault bool, target, storage, instanceID string) (*Reconciler, *testMockWorkloadLister) {
+	t.Helper()
+	return newCloudflareFixture(t, api, target, storage, &cloudflare.Config{Proxied: proxiedDefault, InstanceID: instanceID})
+}
+
+// newCloudflareFixture runs settings against the fake zone. The caller sets the
+// proxy default, the instance ID and where ownership is kept.
+func newCloudflareFixture(t *testing.T, api *fakeCloudflareAPI, target, storage string, settings *cloudflare.Config) (*Reconciler, *testMockWorkloadLister) {
+	t.Helper()
+	instanceID := settings.InstanceID
+	settings.Token, settings.ZoneID, settings.TTL = "test-token", "zone-123", 300
 
 	server := httptest.NewServer(api.handler())
 	t.Cleanup(server.Close)
@@ -234,7 +316,7 @@ func newCloudflareStorageFixture(t *testing.T, api *fakeCloudflareAPI, proxiedDe
 
 	logger := quietLogger()
 	cf, err := cloudflare.New("external",
-		&cloudflare.Config{Token: "test-token", ZoneID: "zone-123", TTL: 300, Proxied: proxiedDefault},
+		settings,
 		cloudflare.WithProviderHTTPClient(&http.Client{Transport: rewriteTransport{base: base}}),
 		cloudflare.WithProviderLogger(logger),
 	)
@@ -243,6 +325,7 @@ func newCloudflareStorageFixture(t *testing.T, api *fakeCloudflareAPI, proxiedDe
 	}
 
 	providers := provider.NewRegistry(logger)
+	providers.SetInstanceID(instanceID)
 	if storage != "" {
 		providers.SetOwnershipStorage(storage)
 	}
@@ -264,11 +347,64 @@ func newCloudflareStorageFixture(t *testing.T, api *fakeCloudflareAPI, proxiedDe
 	sources.Register(dnsweaversource.New(dnsweaversource.WithLogger(logger)))
 	lister := newTestMockWorkloadLister(workload.PlatformDocker)
 
+	config := DefaultConfig()
+	config.InstanceID = instanceID
 	r := New([]workload.Lister{lister}, sources, providers,
-		WithConfig(DefaultConfig()),
+		WithConfig(config),
 		WithLogger(logger),
 	)
 	return r, lister
+}
+
+func TestReconcile_CloudflareCreatesAndRetiresItsOwnRecord(t *testing.T) {
+	const host, target, manual = "app.example.com", "203.0.113.10", "203.0.113.99"
+	tests := []struct {
+		name, storage, instanceID string
+		wantBatches               int // one to publish and one to withdraw
+	}{
+		{name: "record and claim together", storage: "legacy", instanceID: "home", wantBatches: 2},
+		{name: "no instance ID", storage: "legacy"},
+		{name: "compact claims", storage: "compact", instanceID: "home"},
+	}
+	for _, tt := range tests {
+		for _, loseReply := range []bool{false, true} {
+			t.Run(tt.name+"/lost reply="+strconv.FormatBool(loseReply), func(t *testing.T) {
+				api := &fakeCloudflareAPI{quoteTXT: true, loseCreateReply: loseReply}
+				// A second address someone entered by hand at the same name.
+				api.add("A", host, manual, 300, false)
+				r, lister := newCloudflareInstanceFixture(t, api, true, target, tt.storage, tt.instanceID)
+				lister.AddWorkload("app", map[string]string{"dnsweaver.hostname": host})
+				for cycle := 1; cycle <= 2; cycle++ {
+					if _, err := r.Reconcile(t.Context()); err != nil {
+						t.Fatalf("Reconcile %d: %v", cycle, err)
+					}
+				}
+				if got := api.addresses(host); !slices.Equal(got, []string{manual, target}) {
+					t.Fatalf("addresses after two cycles = %q, want the manual one and ours once", got)
+				}
+
+				// Ownership rests on the TXT claim, so it survives a restart and
+				// an operator rewriting the comments.
+				for i := range api.records {
+					api.records[i].Comment = "edited in the dashboard"
+				}
+				lister.workloads = nil
+				restarted := New(r.listers, r.sources, r.providers, WithConfig(r.config), WithLogger(quietLogger()))
+				if _, err := restarted.Reconcile(t.Context()); err != nil {
+					t.Fatalf("Reconcile after withdrawal: %v", err)
+				}
+				if got := api.addresses(host); !slices.Equal(got, []string{manual}) {
+					t.Fatalf("addresses after withdrawal = %q, want only the manual one", got)
+				}
+				if got := api.txtContents(provider.OwnershipRecordName(host)); tt.storage == "legacy" && len(got) != 0 {
+					t.Fatalf("claims left behind = %q", got)
+				}
+				if api.batches != tt.wantBatches {
+					t.Fatalf("%d batches, want %d", api.batches, tt.wantBatches)
+				}
+			})
+		}
+	}
 }
 
 func TestReconcile_CloudflareProxiedLabelUpdatesExistingRecord(t *testing.T) {
@@ -734,5 +870,232 @@ func TestReconcile_CloudflareCompactEntryFromEarlierReleaseKeepsOwnership(t *tes
 	}
 	if got := api.txtContents(host); len(got) != 0 {
 		t.Fatalf("TXT after withdrawal = %q, want the owned record retired", got)
+	}
+}
+
+func (f *fakeCloudflareAPI) setComment(recordType, name, content, comment string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.records {
+		if r := &f.records[i]; r.Type == recordType && r.Name == name && r.Content == content {
+			r.Comment = comment
+		}
+	}
+}
+
+func (f *fakeCloudflareAPI) count(recordType string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, r := range f.records {
+		if r.Type == recordType {
+			n++
+		}
+	}
+	return n
+}
+
+func reconcileOnce(t *testing.T, r *Reconciler) {
+	t.Helper()
+	result, err := r.Reconcile(t.Context())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	for _, action := range result.Actions {
+		if action.Status == StatusFailed {
+			t.Fatalf("failed action: %+v", action)
+		}
+	}
+}
+
+func TestReconcile_CloudflareCommentOwnershipUsesNoTXTRecords(t *testing.T) {
+	const target, manual = "203.0.113.10", "203.0.113.99"
+	api := &fakeCloudflareAPI{quoteTXT: true}
+	settings := func() *cloudflare.Config {
+		return &cloudflare.Config{InstanceID: "home", OwnershipMarker: cloudflare.OwnershipMarkerComment}
+	}
+	api.add("A", "app.example.com", manual, 300, false)
+	r, lister := newCloudflareFixture(t, api, target, "legacy", settings())
+	for _, name := range []string{"app", "released"} {
+		lister.AddWorkload(name, map[string]string{"dnsweaver.hostname": name + ".example.com"})
+	}
+	reconcileOnce(t, r)
+	reconcileOnce(t, r)
+	if a, txt := api.count("A"), api.count("TXT"); a != 3 || txt != 0 {
+		t.Fatalf("zone holds %d A and %d TXT records, want 3 and 0", a, txt)
+	}
+
+	// Someone clears one comment to take that record over, then dnsweaver
+	// restarts with neither workload left.
+	api.setComment("A", "released.example.com", target, "")
+	restarted, _ := newCloudflareFixture(t, api, target, "legacy", settings())
+	reconcileOnce(t, restarted)
+	if got := api.addresses("app.example.com"); !slices.Equal(got, []string{manual}) {
+		t.Fatalf("addresses after withdrawal = %q, want only the manual one", got)
+	}
+	if got := api.addresses("released.example.com"); !slices.Equal(got, []string{target}) {
+		t.Fatalf("addresses of the released name = %q, want it left alone", got)
+	}
+}
+
+func TestReconcile_CloudflareClearedCommentReleasesWithoutARestart(t *testing.T) {
+	const host, target = "app.example.com", "203.0.113.10"
+	for _, tt := range []struct {
+		name           string
+		adopt, removed bool
+	}{
+		{name: "workload present"},
+		{name: "workload removed", removed: true},
+		{name: "workload present with adoption", adopt: true},
+		{name: "workload removed with adoption", adopt: true, removed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &fakeCloudflareAPI{quoteTXT: true}
+			r, lister := newCloudflareFixture(t, api, target, "legacy",
+				&cloudflare.Config{InstanceID: "home", OwnershipMarker: cloudflare.OwnershipMarkerComment})
+			r.config.AdoptExisting = tt.adopt
+			lister.AddWorkload("app", map[string]string{"dnsweaver.hostname": host})
+			reconcileOnce(t, r)
+			reconcileOnce(t, r) // lists the record with its owner comment
+
+			api.setComment("A", host, target, "")
+			if tt.removed {
+				lister.workloads = nil
+			}
+			reconcileOnce(t, r)
+			reconcileOnce(t, r)
+			// The workload going away after the release changes nothing either.
+			lister.workloads = nil
+			reconcileOnce(t, r)
+
+			record, found := api.find("A", host)
+			if !found || record.Comment != "" {
+				t.Fatalf("record = %+v, present %v; want it kept with no comment", record, found)
+			}
+			if patches, deletes, batches := api.patchCount(), api.deletes, api.batches; patches+deletes+batches != 0 {
+				t.Fatalf("%d patches, %d deletes and %d batches after the release, want none", patches, deletes, batches)
+			}
+		})
+	}
+}
+
+func TestReconcile_CloudflareCommentClearedBeforeTheNextListingReleases(t *testing.T) {
+	// The mark goes out with the create, so a listing without it is somebody's choice.
+	const host, target = "app.example.com", "203.0.113.10"
+	api := &fakeCloudflareAPI{quoteTXT: true}
+	r, lister := newCloudflareFixture(t, api, target, "legacy",
+		&cloudflare.Config{InstanceID: "home", OwnershipMarker: cloudflare.OwnershipMarkerComment})
+	lister.AddWorkload("app", map[string]string{"dnsweaver.hostname": host})
+	reconcileOnce(t, r)
+	api.setComment("A", host, target, "")
+	reconcileOnce(t, r)
+	if record, found := api.find("A", host); !found || record.Comment != "" {
+		t.Fatalf("record = %+v, present %v; want it kept with no comment", record, found)
+	}
+}
+
+func TestReconcile_CloudflareLeavesARecordCreatedAgainBySomebodyElse(t *testing.T) {
+	const host, target = "app.example.com", "203.0.113.10"
+	for _, removed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("workload removed=%t", removed), func(t *testing.T) {
+			api := &fakeCloudflareAPI{quoteTXT: true}
+			r, lister := newCloudflareFixture(t, api, target, "legacy",
+				&cloudflare.Config{InstanceID: "home", OwnershipMarker: cloudflare.OwnershipMarkerComment})
+			lister.AddWorkload("app", map[string]string{"dnsweaver.hostname": host})
+			reconcileOnce(t, r)
+			reconcileOnce(t, r) // lists the record with its owner comment
+
+			api.mu.Lock()
+			api.records = nil
+			api.mu.Unlock()
+			api.add("A", host, target, 300, false)
+			if removed {
+				lister.workloads = nil
+			}
+			reconcileOnce(t, r)
+			lister.workloads = nil
+			reconcileOnce(t, r)
+
+			if record, found := api.find("A", host); !found || record.Comment != "" {
+				t.Fatalf("record = %+v, present %v; want the other writer's record untouched", record, found)
+			}
+		})
+	}
+}
+
+func TestReconcile_CloudflareOwnershipMovesBothWays(t *testing.T) {
+	// Ownership goes from TXT to comments and back. Each restart also finds one
+	// workload gone, so every mode has to act on proof the other one wrote.
+	const target = "203.0.113.10"
+	names := []string{"one", "two", "three"}
+	api := &fakeCloudflareAPI{quoteTXT: true}
+	run := func(marker string, workloads []string) {
+		t.Helper()
+		r, lister := newCloudflareFixture(t, api, target, "legacy", &cloudflare.Config{InstanceID: "home", OwnershipMarker: marker})
+		for _, name := range workloads {
+			lister.AddWorkload(name, map[string]string{"dnsweaver.hostname": name + ".example.com"})
+		}
+		reconcileOnce(t, r)
+		reconcileOnce(t, r)
+	}
+	for step, tt := range []struct {
+		marker  string
+		wantTXT int
+	}{
+		{cloudflare.OwnershipMarkerTXT, 3},
+		{cloudflare.OwnershipMarkerComment, 0},
+		{cloudflare.OwnershipMarkerTXT, 1},
+	} {
+		run(tt.marker, names[step:])
+		if a, txt := api.count("A"), api.count("TXT"); a != len(names)-step || txt != tt.wantTXT {
+			t.Fatalf("step %d (%s): zone holds %d A and %d TXT records, want %d and %d", step, tt.marker, a, txt, len(names)-step, tt.wantTXT)
+		}
+	}
+}
+
+func TestReconcile_CloudflareCommentReplacesAHostnameClaim(t *testing.T) {
+	// 3.0 wrote one marker for the whole hostname. It goes once the record it
+	// covers carries the owner mark.
+	const host, target = "app.example.com", "203.0.113.10"
+	api := &fakeCloudflareAPI{quoteTXT: true}
+	api.add("A", host, target, 300, false)
+	api.add("TXT", provider.OwnershipRecordName(host), provider.OwnershipValue+",instance=home", 300, false)
+	r, lister := newCloudflareFixture(t, api, target, "legacy",
+		&cloudflare.Config{InstanceID: "home", OwnershipMarker: cloudflare.OwnershipMarkerComment})
+	lister.AddWorkload("app", map[string]string{"dnsweaver.hostname": host})
+	reconcileOnce(t, r)
+	if txt := api.count("TXT"); txt != 0 {
+		t.Fatalf("%d TXT records left, want none", txt)
+	}
+	lister.workloads = nil
+	reconcileOnce(t, r)
+	if got := api.addresses(host); len(got) != 0 {
+		t.Fatalf("addresses after withdrawal = %q, want none", got)
+	}
+}
+
+func TestReconcile_CloudflareOwnershipStaysPutInDockerAutoMode(t *testing.T) {
+	// Docker auto mode cannot vouch for every claim in the zone, so a changed
+	// setting holds the provider instead of moving ownership.
+	const host, target = "app.example.com", "203.0.113.10"
+	api := &fakeCloudflareAPI{quoteTXT: true}
+	run := func(marker, scope string, workloads ...string) {
+		t.Helper()
+		r, lister := newCloudflareFixture(t, api, target, "legacy", &cloudflare.Config{InstanceID: "home", OwnershipMarker: marker})
+		r.dockerScope = scope
+		for _, name := range workloads {
+			lister.AddWorkload(name, map[string]string{"dnsweaver.hostname": name + ".example.com"})
+		}
+		if _, err := r.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(cloudflare.OwnershipMarkerTXT, "", "app")
+	run(cloudflare.OwnershipMarkerComment, "manager-a", "app", "new")
+	if a, txt := api.count("A"), api.count("TXT"); a != 1 || txt != 1 {
+		t.Fatalf("zone holds %d A and %d TXT records, want the first record and its claim untouched", a, txt)
+	}
+	if got := api.addresses(host); !slices.Equal(got, []string{target}) {
+		t.Fatalf("addresses = %q", got)
 	}
 }

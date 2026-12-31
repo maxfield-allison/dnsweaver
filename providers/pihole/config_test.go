@@ -5,6 +5,19 @@ import (
 	"testing"
 )
 
+func TestFileModeActivationCommandHasNoDefault(t *testing.T) {
+	t.Setenv("DNSWEAVER_TEST_MODE", "file")
+	t.Setenv("DNSWEAVER_TEST_RELOAD_COMMAND", "")
+	envConfig, err := LoadConfig("test")
+	if err != nil || envConfig.ReloadCommand != "" {
+		t.Fatalf("loading file mode without activation from environment, error = %v", err)
+	}
+	mapConfig, err := LoadConfigFromMap("test", map[string]string{"mode": "file"})
+	if err != nil || mapConfig.ReloadCommand != "" {
+		t.Fatalf("loading file mode without activation from map, error = %v", err)
+	}
+}
+
 func TestLoadConfigFromMap(t *testing.T) {
 	tests := []struct {
 		name    string

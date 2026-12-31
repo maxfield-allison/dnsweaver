@@ -134,7 +134,7 @@ podDisruptionBudget:
 
 # dnsweaver application configuration
 config:
-  # -- Platform mode: docker, kubernetes, or both
+  # -- Platform mode: docker, kubernetes, both, or none. The container reads this value even with existingConfigMap
   platform: kubernetes
 
   logging:
@@ -156,8 +156,8 @@ config:
   kubernetes:
     # -- Kubeconfig path (empty = in-cluster)
     kubeconfig: ""
-    # -- Namespace filter (empty = all namespaces)
-    namespaces: ""
+    # -- Namespaces to watch, as a list or a comma-separated string (empty = all namespaces)
+    namespaces: []
     # -- Watch Ingress resources
     watchIngress: true
     # -- Watch IngressRoute CRDs
@@ -172,7 +172,7 @@ config:
     annotationFilter: ""
 
   server:
-    # -- Health/metrics port
+    # -- Health/metrics port. The container port follows it even with existingConfigMap
     port: 8080
     # -- Management listener IP. Loopback keeps health, readiness, and metrics local to the pod.
     address: "127.0.0.1"
@@ -180,7 +180,7 @@ config:
     # network access must also be restricted with a NetworkPolicy or firewall.
     allowNetwork: false
 
-  # -- Hostname sources (order matters: first match wins)
+  # -- Hostname sources. If two claim the same hostname, a claim with record options beats a bare one, and the first bare one is kept
   sources:
     - name: dnsweaver
     - name: kubernetes
@@ -200,8 +200,10 @@ config:
   #       url: http://dns.example.com:5380
   #       zone: internal.example.com
 
-# -- Existing ConfigMap name (overrides config section above)
+# -- Existing ConfigMap name. It replaces the generated ConfigMap. config.platform and config.server.port above still set the container's platform and port.
 existingConfigMap: ""
 
-# -- Existing Secret name for provider credentials
+# -- Existing Secret whose keys become environment variables in the container.
+# Name each key after its setting, for example DNSWEAVER_INTERNAL_TOKEN. An
+# entry in extraEnv with the same name takes precedence.
 existingSecret: ""

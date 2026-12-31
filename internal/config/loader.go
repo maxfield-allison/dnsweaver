@@ -12,8 +12,9 @@ import (
 
 // loadFromFile loads configuration from a YAML file and converts it to runtime types.
 // Applies environment overrides before dependent defaults (such as provider TTL).
+// Provider booleans and Route 53 zone conflicts matter only for selected file instances.
 // Returns nil values if no file is configured; unreadable files return errors.
-func loadFromFile(path string) (*GlobalConfig, []*ProviderInstanceConfig, *SourceConfig, []*ConfigError) {
+func loadFromFile(path string, useFileProviders bool) (*GlobalConfig, []*ProviderInstanceConfig, *SourceConfig, []*ConfigError) {
 	if path == "" {
 		return nil, nil, nil, nil
 	}
@@ -36,7 +37,7 @@ func loadFromFile(path string) (*GlobalConfig, []*ProviderInstanceConfig, *Sourc
 	// Convert providers
 	var providers []*ProviderInstanceConfig
 	for _, fp := range fileCfg.Providers {
-		p, pErrs := convertFileProvider(fp, global.DefaultTTL)
+		p, pErrs := convertFileProvider(fp, global.DefaultTTL, useFileProviders)
 		providers = append(providers, p)
 		errs = append(errs, pErrs...)
 	}
@@ -48,23 +49,15 @@ func loadFromFile(path string) (*GlobalConfig, []*ProviderInstanceConfig, *Sourc
 }
 
 // convertFileProvider converts a FileProviderConfig to ProviderInstanceConfig.
-func convertFileProvider(fp FileProviderConfig, defaultTTL int) (*ProviderInstanceConfig, []*ConfigError) {
+func convertFileProvider(fp FileProviderConfig, defaultTTL int, useFileProviders bool) (*ProviderInstanceConfig, []*ConfigError) {
 	var errs []*ConfigError
 
-	cfg := &ProviderInstanceConfig{
-		Name:                        fp.Name,
-		TypeName:                    strings.ToLower(fp.Type),
-		RecordType:                  provider.RecordType(strings.ToUpper(fp.RecordType)),
-		Target:                      fp.Target,
-		Mode:                        provider.OperationalMode(fp.Mode),
-		Domains:                     fp.Domains,
-		DomainsRegex:                fp.DomainsRegex,
-		ExcludeDomains:              fp.ExcludeDomains,
-		ExcludeDomainsRegex:         fp.ExcludeDomainsRegex,
-		AdoptExisting:               fp.AdoptExisting,
-		AdoptExistingAllowOverrides: fp.AdoptExistingAllowOverrides,
-		ProviderConfig:              make(map[string]string),
-	}
+	cfg := fileRoutingConfig(fp)
+	cfg.TypeName = strings.ToLower(fp.Type)
+	cfg.RecordType = provider.RecordType(strings.ToUpper(fp.RecordType))
+	cfg.Target = fp.Target
+	cfg.Mode = provider.OperationalMode(fp.Mode)
+	cfg.ProviderConfig = make(map[string]string)
 
 	// Validate name
 	if cfg.Name == "" {
@@ -79,14 +72,44 @@ func convertFileProvider(fp FileProviderConfig, defaultTTL int) (*ProviderInstan
 	}
 
 	// Provider-specific config
+	const duplicateSetting = "duplicate provider setting after case normalization"
+	var duplicateZoneFields, duplicateTSIGFields []string
 	for k, v := range fp.Config {
-		// Normalize keys to uppercase for consistency with env var loading
-		cfg.ProviderConfig[strings.ToUpper(k)] = v
+		// Normalize keys to uppercase for consistency with env var loading.
+		key := strings.ToUpper(k)
+		if _, exists := cfg.ProviderConfig[key]; exists {
+			switch {
+			case key == "TRANSPORT" || key == "USE_TCP" || key == "USE_TLS" || key == "SERVER" || strings.HasPrefix(key, "TLS_") || key == "INSECURE_SKIP_VERIFY":
+				errs = append(errs, configErr(envPrefix(fp.Name)+key, duplicateSetting))
+				continue
+			case useFileProviders && (key == "TSIG_ALGORITHM" || key == "TSIG_KEY_NAME" || key == "TSIG_SECRET"):
+				duplicateTSIGFields = append(duplicateTSIGFields, key)
+			case useFileProviders && (key == "ZONE" || key == "ZONE_ID"):
+				duplicateZoneFields = append(duplicateZoneFields, key)
+			}
+		}
+		cfg.ProviderConfig[key] = v
 	}
 
 	// Validate the effective provider after environment overrides, so required
 	// fields can be supplied by either configuration channel.
-	errs = append(errs, mergeProviderEnvOverrides(cfg)...)
+	errs = append(errs, applyProviderEnv(cfg)...)
+	if cfg.TypeName == "rfc2136" {
+		for _, key := range duplicateTSIGFields {
+			errs = append(errs, configErr(envPrefix(fp.Name)+key, duplicateSetting))
+		}
+	}
+	if cfg.TypeName == "route53" {
+		for _, key := range duplicateZoneFields {
+			errs = append(errs, configErr(envPrefix(fp.Name)+key, duplicateSetting))
+		}
+	}
+	if useFileProviders {
+		errs = append(errs, applyProviderBooleans(cfg, fp.AdoptExisting, fp.AdoptExistingAllowOverrides)...)
+		if err := applyFileSelection(cfg, fp); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	errs = append(errs, validateProviderRequired(cfg)...)
 	return cfg, errs
 }

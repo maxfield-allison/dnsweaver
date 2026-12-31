@@ -19,7 +19,7 @@ flowchart TD
 
 ## Glob Patterns
 
-The default and simplest way to match domains:
+A glob `*` spans dots. Use a regex if you need exactly one label before the domain.
 
 ```bash
 # Match all subdomains of home.example.com
@@ -36,44 +36,48 @@ DNSWEAVER_INTERNAL_DNS_EXCLUDE_DOMAINS=admin.home.example.com,secret.home.exampl
 
 | Pattern | Matches | Doesn't Match |
 |---------|---------|---------------|
-| `*.example.com` | `app.example.com`, `foo.example.com` | `example.com`, `app.sub.example.com` |
-| `*.*.example.com` | `app.sub.example.com` | `app.example.com` |
-| `app-*.example.com` | `app-1.example.com`, `app-prod.example.com` | `my-app.example.com` |
+| `*.example.com` | `app.example.com`, `app.sub.example.com` | `example.com` |
+| `*-prod.example.com` | `app-prod.example.com` | `prod.example.com` |
+| `app-?.example.com` | `app-1.example.com` | `app-12.example.com` |
+
+A `*` must be at the start of a label, and `*.*` is not allowed. Patterns such as `app-*.example.com` fail validation.
 
 ## Regex Patterns
 
 For complex matching requirements, use regex:
 
 ```bash
-# Only lowercase alphanumeric subdomains
-DNSWEAVER_INTERNAL_DNS_DOMAINS_REGEX=^[a-z0-9-]+\.home\.example\.com$
+# Match a single label and exclude admin
+DNSWEAVER_INTERNAL_DNS_DOMAINS_REGEX='^[a-z0-9-]+\.home\.example\.com$'
+DNSWEAVER_INTERNAL_DNS_EXCLUDE_DOMAINS_REGEX='^admin\.home\.example\.com$'
 
-# Match multiple TLDs
-DNSWEAVER_INTERNAL_DNS_DOMAINS_REGEX=^.*\.(example\.com|example\.org)$
+# Alternative include for multiple TLDs
+DNSWEAVER_INTERNAL_DNS_DOMAINS_REGEX='^.*\.(example\.com|example\.org)$'
 ```
 
 !!! warning
-    When using `DOMAINS_REGEX`, the `DOMAINS` variable is ignored for that instance.
+    Use one include setting per instance. Setting both `DOMAINS` and `DOMAINS_REGEX` fails validation. Pair `DOMAINS` with `EXCLUDE_DOMAINS` and `DOMAINS_REGEX` with `EXCLUDE_DOMAINS_REGEX`. Startup, `--validate`, and `dnsweaver explain` reject an exclusion in the other syntax. If you override the include style in the environment, also override the inherited exclusion to use that style.
 
 ## Multi-Provider Matching
 
-When a hostname matches multiple providers, dnsweaver creates records in **all** matching providers. This is intentional for split-horizon DNS.
+A hostname can go to several eligible providers. Selection and entrypoint filters still apply. To require an explicit choice for public DNS, set `DNSWEAVER_PUBLIC_DNS_REQUIRE_SELECTION=true` and include `public-dns` in the workload's `dnsweaver.instances` label. See [provider selection](multi-instance.md).
 
 ### Split-Horizon Example
 
 ```bash
 DNSWEAVER_INSTANCES=internal-dns,public-dns
 
-# Internal DNS: *.example.com → 192.0.2.100 (private IP)
+# Internal DNS: *.example.com → 192.0.2.100
 DNSWEAVER_INTERNAL_DNS_DOMAINS=*.example.com
 DNSWEAVER_INTERNAL_DNS_TARGET=192.0.2.100
 
 # Public DNS: *.example.com → public.example.com (public CNAME)
 DNSWEAVER_PUBLIC_DNS_DOMAINS=*.example.com
+DNSWEAVER_PUBLIC_DNS_RECORD_TYPE=CNAME
 DNSWEAVER_PUBLIC_DNS_TARGET=public.example.com
 ```
 
-With this configuration, `app.example.com` creates records in **both** providers:
+With both providers configured and eligible, an unlabelled `app.example.com` gets these records by default:
 
 - Internal DNS: `app.example.com → A → 192.0.2.100`
 - Public DNS: `app.example.com → CNAME → public.example.com`
@@ -88,19 +92,21 @@ DNSWEAVER_INTERNAL_DNS_DOMAINS=*.internal.example.com
 
 # Public only: *.example.com but NOT internal subdomains
 DNSWEAVER_PUBLIC_DNS_DOMAINS=*.example.com
-DNSWEAVER_PUBLIC_DNS_EXCLUDE_DOMAINS=*.internal.example.com
+DNSWEAVER_PUBLIC_DNS_EXCLUDE_DOMAINS=internal.example.com,*.internal.example.com
 ```
 
 ## Instance Order
 
-The order of instances in `DNSWEAVER_INSTANCES` does **not** affect which providers receive records — all matching providers get records. However, instance order matters for:
+The order of instances in `DNSWEAVER_INSTANCES` does **not** affect which providers receive records — each eligible provider receives the declaration. However, instance order matters for:
 
 1. **Logging**: Actions are logged in instance order
 2. **Startup validation**: Providers are initialized in order
 
+There is one exception. Two instances that point at the same provider endpoint, zone and record type are one backend: dnsweaver writes its records through the instance listed first, and warns about this at startup.
+
 ## Domain Migration
 
-dnsweaver's domain matching makes it safe to migrate domains gradually. Containers with hostnames that don't match any provider patterns are simply ignored.
+Check the old and new names before changing patterns. An unmatched name creates no new record. Losing eligibility can remove a previously owned record during cleanup. Keep the old route eligible until you verify its replacement.
 
 **Example: Migrating from `.lan` to `.local`**
 
@@ -121,4 +127,4 @@ This allows you to:
 3. Old-domain containers continue working with manually-managed DNS
 
 !!! tip
-    Run with `LOG_LEVEL=debug` to see "no matching providers for hostname" messages.
+    Run `dnsweaver explain app.home.local` to check provider eligibility without writing DNS.

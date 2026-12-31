@@ -1,0 +1,4 @@
+{
+  "left": ["technitium", "pihole", "adguard", "dnsmasq", "rfc2136", "webhook", "route53"],
+  "right": ["opnsense", "pfsense", "powerdns", "cloudflare", "ovh", "unifi"]
+}

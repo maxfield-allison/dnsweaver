@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // OVH API mandates SHA-1 request signatures
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,8 +21,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
+	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
 // ovhRecord represents a DNS record as returned by the OVH API.
@@ -55,6 +58,21 @@ type apiError struct {
 	Message   string `json:"message"`
 	ErrorCode string `json:"errorCode"`
 	HTTPCode  string `json:"httpCode"`
+}
+
+// statusError is a non-2xx API reply. Its text is the message callers have
+// always seen; the status lets a caller tell "no such record" from a failure.
+type statusError struct {
+	status int
+	text   string
+}
+
+func (e *statusError) Error() string { return e.text }
+
+// isNotFound reports whether err is a 404 from the API.
+func isNotFound(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.status == http.StatusNotFound
 }
 
 // Client is an OVHcloud DNS API client.
@@ -189,6 +207,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		slog.String("path", path),
 	)
 
+	if method != http.MethodGet {
+		ctx = provider.TraceWrite(ctx)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
@@ -204,21 +225,21 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("executing request: %w", err)
+		return nil, provider.Unanswered(ctx, fmt.Errorf("executing request: %w", err))
 	}
 	defer resp.Body.Close()
 
 	respBody, err := httputil.ReadBody(resp, 0)
 	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
+		return nil, provider.Unanswered(ctx, fmt.Errorf("reading response body: %w", err))
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var apiErr apiError
 		if jsonErr := json.Unmarshal(respBody, &apiErr); jsonErr == nil && apiErr.Message != "" {
-			return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, apiErr.Message)
+			return nil, &statusError{status: resp.StatusCode, text: fmt.Sprintf("API error (status %d): %s", resp.StatusCode, apiErr.Message)}
 		}
-		return nil, fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, string(respBody))
+		return nil, &statusError{status: resp.StatusCode, text: fmt.Sprintf("unexpected status code %d: %s", resp.StatusCode, string(respBody))}
 	}
 
 	return respBody, nil
@@ -256,28 +277,110 @@ func (c *Client) ListRecordIDs(ctx context.Context, zone, fieldType, subDomain s
 		return nil, fmt.Errorf("listing record IDs: %w", err)
 	}
 
-	var ids []int64
-	if err := json.Unmarshal(body, &ids); err != nil {
+	var rows []*int64
+	if err := json.Unmarshal(body, &rows); err != nil {
 		return nil, fmt.Errorf("parsing record IDs: %w", err)
 	}
-
+	if rows == nil {
+		return nil, fmt.Errorf("parsing record IDs: expected an ID array")
+	}
+	ids := make([]int64, len(rows))
+	for i, id := range rows {
+		if id == nil {
+			return nil, fmt.Errorf("parsing record IDs: entry %d is null", i+1)
+		}
+		ids[i] = *id
+	}
 	return ids, nil
 }
 
-// GetRecord fetches the full details of a single record by ID.
+// GetRecord fetches the full details of a single record by ID. A record the
+// API does not hold is reported as provider.ErrNotFound.
 func (c *Client) GetRecord(ctx context.Context, zone string, id int64) (*ovhRecord, error) {
 	path := fmt.Sprintf("/domain/zone/%s/record/%d", url.PathEscape(zone), id)
 	body, err := c.doRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
+		if isNotFound(err) {
+			return nil, fmt.Errorf("getting record %d: %w: %w", id, provider.ErrNotFound, err)
+		}
 		return nil, fmt.Errorf("getting record %d: %w", id, err)
 	}
 
 	var rec ovhRecord
-	if err := json.Unmarshal(body, &rec); err != nil {
+	row := struct {
+		*ovhRecord
+		ID        *int64          `json:"id"`
+		SubDomain json.RawMessage `json:"subDomain"`
+		Target    *string         `json:"target"`
+	}{ovhRecord: &rec}
+	if err := json.Unmarshal(body, &row); err != nil {
 		return nil, fmt.Errorf("parsing record %d: %w", id, err)
 	}
+	if row.ID == nil || strings.TrimSpace(rec.FieldType) == "" {
+		return nil, fmt.Errorf("parsing record %d: id and fieldType are required", id)
+	}
+	if *row.ID != id {
+		return nil, fmt.Errorf("parsing record %d: returned ID does not match", id)
+	}
+	if row.SubDomain == nil {
+		return nil, fmt.Errorf("parsing record %d: subDomain is required", id)
+	}
+	// OVH represents the apex with an empty or null subDomain.
+	if err := json.Unmarshal(row.SubDomain, &rec.SubDomain); err != nil {
+		return nil, fmt.Errorf("parsing record %d subDomain: %w", id, err)
+	}
+	// A TXT value can legitimately be empty or contain only whitespace.
+	if row.Target == nil || (rec.FieldType != "TXT" && strings.TrimSpace(*row.Target) == "") {
+		return nil, fmt.Errorf("parsing record %d: target is required", id)
+	}
 
+	rec.ID = *row.ID
+	rec.Target = *row.Target
 	return &rec, nil
+}
+
+// getListedRecord checks the detail against the filters sent to ListRecordIDs.
+func (c *Client) getListedRecord(ctx context.Context, zone string, id int64, fieldType, subDomain string) (*ovhRecord, error) {
+	rec, err := c.GetRecord(ctx, zone, id)
+	if err != nil {
+		return nil, err
+	}
+	if rec.FieldType != fieldType {
+		return nil, fmt.Errorf("record %d does not match requested field type %s", id, fieldType)
+	}
+	if subDomain != "" && !matchesSubDomainFilter(subDomain, rec.SubDomain) {
+		return nil, fmt.Errorf("record %d does not match requested subdomain %s", id, subDomain)
+	}
+	return rec, nil
+}
+
+// exactLookupSubDomainFilter narrows the record IDs used for an exact lookup.
+// Omit the filter for names with ILIKE percent or escape characters. Callers
+// still check the exact name after the type-filtered listing.
+func exactLookupSubDomainFilter(subDomain string) string {
+	if strings.ContainsAny(subDomain, `%\`) {
+		return ""
+	}
+	return subDomain
+}
+
+// matchesSubDomainFilter checks the ILIKE subset used for exact-name lookups.
+// A DNS underscore can match any single character in the API's listing.
+func matchesSubDomainFilter(filter, subDomain string) bool {
+	if !strings.ContainsRune(filter, '_') {
+		return strings.EqualFold(filter, subDomain)
+	}
+	for _, want := range filter {
+		if subDomain == "" {
+			return false
+		}
+		got, width := utf8.DecodeRuneInString(subDomain)
+		if want != '_' && !strings.EqualFold(string(want), string(got)) {
+			return false
+		}
+		subDomain = subDomain[width:]
+	}
+	return subDomain == ""
 }
 
 // CreateRecord creates a DNS record in the zone and returns the created record.
@@ -347,11 +450,15 @@ func (c *Client) UpdateRecord(ctx context.Context, zone string, id int64, subDom
 	return nil
 }
 
-// DeleteRecord deletes a record by ID.
+// DeleteRecord deletes a record by ID. A record the API does not hold is
+// reported as provider.ErrNotFound.
 // The caller is responsible for issuing RefreshZone to apply the change.
 func (c *Client) DeleteRecord(ctx context.Context, zone string, id int64) error {
 	path := fmt.Sprintf("/domain/zone/%s/record/%d", url.PathEscape(zone), id)
 	if _, err := c.doRequest(ctx, http.MethodDelete, path, nil); err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("deleting record %d: %w: %w", id, provider.ErrNotFound, err)
+		}
 		return fmt.Errorf("deleting record %d: %w", id, err)
 	}
 

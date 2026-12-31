@@ -6,14 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/miekg/dns"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -109,6 +112,7 @@ func (c *V6APIClient) authenticate(ctx context.Context) error {
 		return fmt.Errorf("marshaling auth request: %w", err)
 	}
 
+	// #nosec G704 -- the operator selects the Pi-hole API endpoint, including private addresses.
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("creating auth request: %w", err)
@@ -116,6 +120,7 @@ func (c *V6APIClient) authenticate(ctx context.Context) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
+	// #nosec G704 -- this request targets the operator-configured Pi-hole endpoint.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("executing auth request: %w", err)
@@ -128,7 +133,7 @@ func (c *V6APIClient) authenticate(ctx context.Context) error {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth failed with status %d: %s", resp.StatusCode, string(respBody))
+		return httputil.RedactRequestError(fmt.Errorf("auth failed with status %d: %s", resp.StatusCode, respBody), c.password)
 	}
 
 	var session sessionResponse
@@ -141,7 +146,7 @@ func (c *V6APIClient) authenticate(ctx context.Context) error {
 		if msg == "" {
 			msg = "invalid credentials"
 		}
-		return fmt.Errorf("authentication failed: %s", msg)
+		return httputil.RedactRequestError(fmt.Errorf("authentication failed: %s", msg), c.password)
 	}
 
 	c.sid = session.Session.SID
@@ -169,49 +174,45 @@ func (c *V6APIClient) getSID(ctx context.Context) (string, error) {
 	return c.sid, nil
 }
 
-// doRequest performs an authenticated request to the Pi-hole v6 API.
-// nolint:unparam // reqBody is kept for API consistency and future use with PATCH requests
-func (c *V6APIClient) doRequest(ctx context.Context, method, path string, reqBody any) ([]byte, error) {
-	return c.request(ctx, method, path, reqBody, false)
+type v6Response struct {
+	statusCode      int
+	body            []byte
+	attempted       bool
+	hasContentRange bool
 }
 
-func (c *V6APIClient) request(ctx context.Context, method, path string, reqBody any, completeInventory bool) ([]byte, error) {
+// doRequest performs an authenticated request to the Pi-hole v6 API.
+func (c *V6APIClient) doRequest(ctx context.Context, client *http.Client, method, path string) (v6Response, error) {
 	sid, err := c.getSID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("getting session: %w", err)
+		return v6Response{}, fmt.Errorf("getting session: %w", err)
 	}
 
-	url := c.baseURL + path
-
-	var bodyReader io.Reader
-	if reqBody != nil {
-		reqBodyBytes, marshalErr := json.Marshal(reqBody)
-		if marshalErr != nil {
-			return nil, fmt.Errorf("marshaling request: %w", marshalErr)
-		}
-		bodyReader = bytes.NewReader(reqBodyBytes)
+	if method != http.MethodGet {
+		ctx = provider.TraceWrite(ctx)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	// #nosec G704 -- callers construct API paths; the base URL is operator configuration.
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return v6Response{}, fmt.Errorf("creating request: %w", err)
 	}
 
 	req.Header.Set("X-FTL-SID", sid)
 	req.Header.Set("Accept", "application/json")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := c.httpClient.Do(req)
+	// #nosec G704 -- this request targets the operator-configured Pi-hole endpoint.
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("executing request: %w", err)
+		return v6Response{attempted: true}, provider.Unanswered(ctx, httputil.RedactRequestError(fmt.Errorf("executing request: %w", err), sid, c.password))
 	}
 	defer resp.Body.Close()
 
 	respBody, err := httputil.ReadBody(resp, 0)
+	response := v6Response{
+		statusCode: resp.StatusCode, body: respBody, attempted: true,
+		hasContentRange: len(resp.Header.Values("Content-Range")) != 0,
+	}
 	if err != nil {
-		return nil, fmt.Errorf("reading response: %w", err)
+		return response, provider.Unanswered(ctx, fmt.Errorf("reading response: %w", err))
 	}
 
 	// Handle auth errors - session may have expired
@@ -222,81 +223,143 @@ func (c *V6APIClient) request(ctx context.Context, method, path string, reqBody 
 		c.sessionExpires = time.Time{}
 		c.mu.Unlock()
 
-		return nil, fmt.Errorf("session expired, retry required")
+		return response, fmt.Errorf("session expired, retry required")
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(respBody))
+		return response, httputil.RedactRequestError(fmt.Errorf("API error (status %d): %s", resp.StatusCode, respBody), sid, c.password)
 	}
 
-	if completeInventory && (resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Range")) != 0) {
-		return nil, fmt.Errorf("expected a complete Pi-hole DNS inventory")
+	return response, nil
+}
+
+type v6DNSConfig struct {
+	Hosts        []string `json:"hosts"`
+	CnameRecords []string `json:"cnameRecords"`
+}
+
+// inventoryFields reads required keys by their exact spelling and checks for
+// repeats before decoding can overwrite a value. Other config keys are ignored.
+func inventoryFields(raw []byte, keys ...string) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if open, err := decoder.Token(); err != nil || open != json.Delim('{') {
+		return nil, fmt.Errorf("expected a Pi-hole DNS inventory object")
+	}
+	fields := make(map[string]json.RawMessage, len(keys))
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, fmt.Errorf("invalid Pi-hole DNS inventory field")
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, fmt.Errorf("decoding Pi-hole DNS inventory field: %w", err)
+		}
+		for _, required := range keys {
+			if !strings.EqualFold(key, required) {
+				continue
+			}
+			if key != required || fields[key] != nil {
+				return nil, fmt.Errorf("duplicate Pi-hole DNS inventory field or case alias for %q", required)
+			}
+			fields[key] = value
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, fmt.Errorf("closing Pi-hole DNS inventory object: %w", err)
+	}
+	for _, key := range keys {
+		if value := fields[key]; value == nil || bytes.Equal(value, []byte("null")) {
+			return nil, fmt.Errorf("missing or null Pi-hole DNS inventory field %q", key)
+		}
+	}
+	return fields, nil
+}
+
+func decodeInventoryStrings(raw json.RawMessage) ([]string, error) {
+	var rows []*string
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	values := make([]string, len(rows))
+	for i, row := range rows {
+		if row == nil {
+			return nil, fmt.Errorf("entry %d is null", i+1)
+		}
+		values[i] = *row
+	}
+	return values, nil
+}
+
+func (c *V6APIClient) readDNSConfig(ctx context.Context) (v6DNSConfig, error) {
+	return c.readDNSConfigWithClient(ctx, c.httpClient)
+}
+
+func (c *V6APIClient) readDNSConfigWithClient(ctx context.Context, client *http.Client) (v6DNSConfig, error) {
+	response, err := c.doRequest(ctx, client, http.MethodGet, "/api/config/dns")
+	if err != nil {
+		return v6DNSConfig{}, fmt.Errorf("fetching config: %w", err)
 	}
 
-	return respBody, nil
+	if response.statusCode != http.StatusOK || response.hasContentRange {
+		return v6DNSConfig{}, fmt.Errorf("expected complete Pi-hole DNS inventory, got HTTP %d", response.statusCode)
+	}
+
+	if !json.Valid(response.body) {
+		return v6DNSConfig{}, fmt.Errorf("invalid Pi-hole DNS inventory JSON")
+	}
+	root, err := inventoryFields(response.body, "config")
+	if err != nil {
+		return v6DNSConfig{}, err
+	}
+	config, err := inventoryFields(root["config"], "dns")
+	if err != nil {
+		return v6DNSConfig{}, err
+	}
+	fields, err := inventoryFields(config["dns"], "hosts", "cnameRecords")
+	if err != nil {
+		return v6DNSConfig{}, err
+	}
+	hosts, err := decodeInventoryStrings(fields["hosts"])
+	if err != nil {
+		return v6DNSConfig{}, fmt.Errorf("parsing Pi-hole hosts inventory: %w", err)
+	}
+	cnames, err := decodeInventoryStrings(fields["cnameRecords"])
+	if err != nil {
+		return v6DNSConfig{}, fmt.Errorf("parsing Pi-hole CNAME inventory: %w", err)
+	}
+	return v6DNSConfig{Hosts: hosts, CnameRecords: cnames}, nil
 }
 
 // List retrieves all DNS records from Pi-hole v6.
 func (c *V6APIClient) List(ctx context.Context) ([]piholeRecord, error) {
-	rows, err := c.dnsConfigRows(ctx)
+	config, err := c.readDNSConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	var records []piholeRecord
-
-	// Parse A/AAAA records from dns.hosts
-	// Format: "IP HOSTNAME [HOSTNAME ...]"
-	for _, entry := range rows.Hosts {
-		hostRecords := c.parseHostEntry(entry)
-		records = append(records, hostRecords...)
+	for _, entry := range config.Hosts {
+		records = append(records, c.parseHostEntry(entry)...)
 	}
-
-	// Parse CNAME records from dns.cnameRecords
-	// Format: "<alias>,<target>[,<ttl>]"
-	for _, entry := range rows.CnameRecords {
-		if record := c.parseCNAMEEntry(entry); record != nil {
-			records = append(records, *record)
+	for i, entry := range config.CnameRecords {
+		row, err := parseCNAMERow(entry)
+		if err != nil {
+			return nil, fmt.Errorf("parsing CNAME row %d: %w", i+1, err)
 		}
+		records = append(records, row.members()...)
 	}
 
-	c.logger.Debug("listed records from Pi-hole v6",
-		slog.Int("count", len(records)))
-
+	c.logger.Debug("listed records from Pi-hole v6", slog.Int("count", len(records)))
 	return records, nil
 }
 
-type dnsConfigRows struct {
-	Hosts        []string `json:"hosts"`
-	CnameRecords []string `json:"cnameRecords"`
-}
-
-func (c *V6APIClient) dnsConfigRows(ctx context.Context) (dnsConfigRows, error) {
-	// Fetch configuration which contains dns.hosts and dns.cnameRecords
-	body, err := c.doRequest(ctx, http.MethodGet, "/api/config/dns", nil)
-	if err != nil {
-		return dnsConfigRows{}, fmt.Errorf("fetching config: %w", err)
-	}
-
-	// Response structure for dns config subset
-	// Pi-hole v6 returns: { "config": { "dns": { "hosts": [...], "cnameRecords": [...] } } }
-	var result struct {
-		Config struct {
-			DNS dnsConfigRows `json:"dns"`
-		} `json:"config"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return dnsConfigRows{}, fmt.Errorf("parsing config: %w", err)
-	}
-
-	return result.Config.DNS, nil
-}
-
 // parseHostEntry parses a dns.hosts entry and returns records.
-// Format: "IP HOSTNAME [HOSTNAME ...]"
+// Format: "IP HOSTNAME [HOSTNAME ...] [# comment]"
 func (c *V6APIClient) parseHostEntry(entry string) []piholeRecord {
-	parts := strings.Fields(entry)
+	body, _ := splitRowComment(entry)
+	parts := strings.Fields(body)
 	if len(parts) < 2 {
 		return nil
 	}
@@ -313,92 +376,170 @@ func (c *V6APIClient) parseHostEntry(entry string) []piholeRecord {
 			Hostname: hostname,
 			Target:   ip,
 			Type:     recordType,
+			row:      entry,
+			owner:    rowOwner(entry),
+			names:    len(parts) - 1,
 		})
 	}
 
 	return records
 }
 
-// parseCNAMEEntry parses a dns.cnameRecords entry.
-// Format: "<alias>,<target>[,<ttl>]"
-func (c *V6APIClient) parseCNAMEEntry(entry string) *piholeRecord {
-	parts := strings.Split(entry, ",")
-	if len(parts) < 2 {
-		return nil
+type cnameRow struct {
+	raw     string
+	aliases []string
+	target  string
+	ttl     *int
+}
+
+func (row cnameRow) members() []piholeRecord {
+	members := make([]piholeRecord, 0, len(row.aliases))
+	owner := rowOwner(row.raw)
+	for _, alias := range row.aliases {
+		members = append(members, piholeRecord{
+			Hostname: alias, Target: row.target, Type: provider.RecordTypeCNAME, TTL: row.ttl,
+			row: row.raw, owner: owner, names: len(row.aliases),
+		})
+	}
+	return members
+}
+
+// parseCNAMERow keeps the full input for exact-row deletion. FTL trims fields
+// and strips whitespace-delimited comments only when interpreting the row.
+func parseCNAMERow(entry string) (cnameRow, error) {
+	row := cnameRow{raw: entry}
+	if strings.ContainsAny(entry, "\r\n") {
+		return cnameRow{}, fmt.Errorf("CNAME row contains a newline")
+	}
+	for i, ch := range entry {
+		if ch == '#' && (i == 0 || unicode.IsSpace(rune(entry[i-1]))) {
+			entry = entry[:i]
+			break
+		}
 	}
 
-	return &piholeRecord{
-		Hostname: strings.TrimSpace(parts[0]),
-		Target:   strings.TrimSpace(parts[1]),
-		Type:     provider.RecordTypeCNAME,
+	parts := strings.Split(entry, ",")
+	if len(parts) < 2 {
+		return cnameRow{}, fmt.Errorf("CNAME row is missing an alias or target")
 	}
+	for i, part := range parts {
+		parts[i] = strings.TrimSpace(part)
+		if parts[i] == "" {
+			return cnameRow{}, fmt.Errorf("CNAME row contains an empty field")
+		}
+	}
+
+	last := parts[len(parts)-1]
+	if len(parts) > 2 && strings.Trim(last, "0123456789") == "" {
+		seconds, err := strconv.ParseUint(last, 10, 31)
+		if err != nil {
+			return cnameRow{}, fmt.Errorf("CNAME TTL exceeds the Pi-hole range")
+		}
+		ttl := int(seconds)
+		row.ttl = &ttl
+		parts = parts[:len(parts)-1]
+	}
+	for _, name := range parts {
+		if _, ok := dns.IsDomainName(name); !ok {
+			return cnameRow{}, fmt.Errorf("CNAME row contains an invalid DNS name")
+		}
+	}
+	row.aliases = parts[:len(parts)-1]
+	row.target = parts[len(parts)-1]
+	return row, nil
 }
 
 // Create adds a new DNS record to Pi-hole v6.
 func (c *V6APIClient) Create(ctx context.Context, record piholeRecord) error {
+	path, err := createEntryPath(record)
+	if err != nil {
+		return err
+	}
+	response, err := c.doRequest(ctx, c.httpClient, http.MethodPut, path)
+	if err != nil {
+		// Preserve ordinary Create's idempotent handling of earlier duplicate replies.
+		if response.duplicateEntry() || strings.Contains(err.Error(), "already exists") ||
+			strings.Contains(err.Error(), "duplicate") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// CreateWithOutcome uses the Pi-hole array-item PUT contract. HTTP 201 is an
+// insertion acknowledgment from that endpoint, and its structured HTTP 400
+// duplicate response explicitly identifies a no-op.
+func (c *V6APIClient) CreateWithOutcome(ctx context.Context, record piholeRecord) (bool, error) {
+	path, err := createEntryPath(record)
+	if err != nil {
+		return false, err
+	}
+	client := *c.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := c.doRequest(ctx, &client, http.MethodPut, path)
+	switch {
+	case response.duplicateEntry():
+		return false, nil
+	case err == nil && response.statusCode == http.StatusCreated && response.insertReply():
+		return true, nil
+	case err == nil:
+		return false, fmt.Errorf("%w: HTTP %d from array-item PUT", ErrCreateOutcomeUnknown, response.statusCode)
+	case response.attempted && (response.statusCode < 400 || response.statusCode >= 500):
+		return false, fmt.Errorf("%w: %w", ErrCreateOutcomeUnknown, err)
+	default:
+		return false, err
+	}
+}
+
+// createEntryPath is the array-item path that adds one row. A record with an
+// owner is written with that owner's comment, which makes the row distinct from
+// the same record written by hand.
+func createEntryPath(record piholeRecord) (string, error) {
+	var section, row string
 	switch record.Type {
 	case provider.RecordTypeA, provider.RecordTypeAAAA:
-		return c.createHostEntry(ctx, record)
+		section, row = "hosts", record.Target+" "+record.Hostname
 	case provider.RecordTypeCNAME:
-		return c.createCNAMEEntry(ctx, record)
+		section, row = "cnameRecords", record.Hostname+","+record.Target
 	default:
-		return fmt.Errorf("unsupported record type: %s", record.Type)
+		return "", fmt.Errorf("unsupported record type: %s", record.Type)
 	}
+	if record.owner != "" {
+		row = markedRow(row, record.owner)
+	}
+	return "/api/config/dns/" + section + "/" + url.PathEscape(row), nil
 }
 
-// createHostEntry adds an A/AAAA record via dns.hosts.
-func (c *V6APIClient) createHostEntry(ctx context.Context, record piholeRecord) error {
-	// Pi-hole v6 uses PUT /api/config/dns/hosts/{value} to add to the array
-	// Format: "IP HOSTNAME"
-	value := fmt.Sprintf("%s %s", record.Target, record.Hostname)
-
-	// URL-encode the value for the path to prevent path injection
-	path := fmt.Sprintf("/api/config/dns/hosts/%s", url.PathEscape(value))
-
-	_, err := c.doRequest(ctx, http.MethodPut, path, nil)
-	if err != nil {
-		// Check if already exists (not an error for create)
-		if strings.Contains(err.Error(), "already exists") ||
-			strings.Contains(err.Error(), "duplicate") {
-			c.logger.Debug("host entry already exists",
-				slog.String("hostname", record.Hostname),
-				slog.String("ip", record.Target))
-			return nil
-		}
-		return fmt.Errorf("creating host entry: %w", err)
+func (r v6Response) duplicateEntry() bool {
+	if r.statusCode != http.StatusBadRequest {
+		return false
 	}
-
-	c.logger.Debug("created A/AAAA record",
-		slog.String("hostname", record.Hostname),
-		slog.String("ip", record.Target))
-
-	return nil
+	var payload struct {
+		Error struct {
+			Key     string `json:"key"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(r.body, &payload) == nil &&
+		payload.Error.Key == "bad_request" && payload.Error.Message == "Item already present"
 }
 
-// createCNAMEEntry adds a CNAME record via dns.cnameRecords.
-func (c *V6APIClient) createCNAMEEntry(ctx context.Context, record piholeRecord) error {
-	// Format: "alias,target"
-	value := fmt.Sprintf("%s,%s", record.Hostname, record.Target)
-
-	path := fmt.Sprintf("/api/config/dns/cnameRecords/%s", url.PathEscape(value))
-
-	_, err := c.doRequest(ctx, http.MethodPut, path, nil)
-	if err != nil {
-		if strings.Contains(err.Error(), "already exists") ||
-			strings.Contains(err.Error(), "duplicate") {
-			c.logger.Debug("CNAME already exists",
-				slog.String("hostname", record.Hostname),
-				slog.String("target", record.Target))
-			return nil
-		}
-		return fmt.Errorf("creating CNAME entry: %w", err)
+// The array-item PUT response has no configuration payload. FTL may include
+// its response timing in the otherwise empty JSON object.
+func (r v6Response) insertReply() bool {
+	if len(bytes.TrimSpace(r.body)) == 0 {
+		return true
 	}
-
-	c.logger.Debug("created CNAME record",
-		slog.String("hostname", record.Hostname),
-		slog.String("target", record.Target))
-
-	return nil
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(r.body, &fields); err != nil || fields == nil {
+		return false
+	}
+	if len(fields) == 0 {
+		return true
+	}
+	var took *float64
+	return len(fields) == 1 && json.Unmarshal(fields["took"], &took) == nil && took != nil
 }
 
 // Delete removes a DNS record from Pi-hole v6.
@@ -413,24 +554,40 @@ func (c *V6APIClient) Delete(ctx context.Context, record piholeRecord) error {
 	}
 }
 
-// deleteHostEntry removes an A/AAAA record from dns.hosts.
+// deleteHostEntry removes an A/AAAA row from dns.hosts. It deletes one exact
+// string: the row the record was read from, or, for a record built from desired
+// state, the row it finds. Pi-hole removes only a string that matches exactly,
+// so a row carrying this instance's comment is removed only while it still does,
+// and a hand-made row for the same name and address is never the one removed.
+// A row that carries another dnsweaver instance's comment, or serves other
+// names, is refused.
 func (c *V6APIClient) deleteHostEntry(ctx context.Context, record piholeRecord) error {
-	// Format: "IP HOSTNAME"
-	value := fmt.Sprintf("%s %s", record.Target, record.Hostname)
-
-	path := fmt.Sprintf("/api/config/dns/hosts/%s", url.PathEscape(value))
-
-	_, err := c.doRequest(ctx, http.MethodDelete, path, nil)
-	if err != nil {
-		// Not found is not an error for delete (idempotent)
-		if strings.Contains(err.Error(), "not found") ||
-			strings.Contains(err.Error(), "does not exist") ||
-			strings.Contains(err.Error(), "404") {
-			c.logger.Debug("host entry not found for deletion",
-				slog.String("hostname", record.Hostname))
-			return nil
+	row := record.row
+	if row != "" && !c.rowServes(row, record) {
+		row = "" // not the row this record came from: look it up instead
+	}
+	if row == "" {
+		found, err := c.findHostRow(ctx, record)
+		if err != nil {
+			return err
 		}
+		row = found
+	}
+	if row == "" {
+		c.logger.Debug("host entry not found for deletion", slog.String("hostname", record.Hostname))
+		return nil
+	}
+	if err := checkHostDeleteRow(row, record); err != nil {
+		return err
+	}
+
+	path := "/api/config/dns/hosts/" + url.PathEscape(row)
+	response, err := c.doRequest(ctx, c.httpClient, http.MethodDelete, path)
+	if err != nil {
 		return fmt.Errorf("deleting host entry: %w", err)
+	}
+	if response.statusCode != http.StatusNoContent {
+		return fmt.Errorf("cannot confirm host deletion: HTTP %d", response.statusCode)
 	}
 
 	c.logger.Debug("deleted A/AAAA record",
@@ -439,27 +596,119 @@ func (c *V6APIClient) deleteHostEntry(ctx context.Context, record piholeRecord) 
 	return nil
 }
 
-// deleteCNAMEEntry removes a CNAME record from dns.cnameRecords.
-func (c *V6APIClient) deleteCNAMEEntry(ctx context.Context, record piholeRecord) error {
-	// Format: "alias,target"
-	value := fmt.Sprintf("%s,%s", record.Hostname, record.Target)
-
-	path := fmt.Sprintf("/api/config/dns/cnameRecords/%s", url.PathEscape(value))
-
-	_, err := c.doRequest(ctx, http.MethodDelete, path, nil)
-	if err != nil {
-		if strings.Contains(err.Error(), "not found") ||
-			strings.Contains(err.Error(), "does not exist") ||
-			strings.Contains(err.Error(), "404") {
-			c.logger.Debug("CNAME not found for deletion",
-				slog.String("hostname", record.Hostname))
-			return nil
+// rowServes reports whether a row serves the record's name at its address.
+func (c *V6APIClient) rowServes(row string, record piholeRecord) bool {
+	for _, candidate := range c.parseHostEntry(row) {
+		if sameHostRecord(candidate, record) {
+			return true
 		}
-		return fmt.Errorf("deleting CNAME entry: %w", err)
+	}
+	return false
+}
+
+// findHostRow returns the exact row that serves only this record: the row with
+// this instance's comment when there is one, otherwise the row with no dnsweaver
+// comment. It returns "" when neither exists.
+func (c *V6APIClient) findHostRow(ctx context.Context, record piholeRecord) (string, error) {
+	config, err := c.readDNSConfig(ctx)
+	if err != nil {
+		return "", fmt.Errorf("checking host rows before deletion: %w", err)
+	}
+	var unmarked string
+	for _, entry := range config.Hosts {
+		for _, candidate := range c.parseHostEntry(entry) {
+			if candidate.names != 1 || !sameHostRecord(candidate, record) {
+				continue
+			}
+			switch {
+			case record.owner != "" && candidate.owner == record.owner:
+				return entry, nil
+			case candidate.owner == "" && unmarked == "":
+				unmarked = entry
+			}
+		}
+	}
+	return unmarked, nil
+}
+
+// checkHostDeleteRow refuses a delete that could remove more than the record or
+// a row another dnsweaver instance wrote.
+func checkHostDeleteRow(row string, record piholeRecord) error {
+	if owner := rowOwner(row); owner != "" && owner != record.owner {
+		return fmt.Errorf("cannot delete host entry: it belongs to dnsweaver instance %q", owner)
+	}
+	body, _ := splitRowComment(row)
+	if parts := strings.Fields(body); len(parts) != 2 {
+		return fmt.Errorf("cannot delete host entry from a shared Pi-hole row")
+	}
+	return nil
+}
+
+// sameHostRecord compares a row's record with the one to delete. Names compare
+// case-insensitively and addresses by value, so 2001:db8::1 and its expanded
+// spelling are the same address.
+func sameHostRecord(row, record piholeRecord) bool {
+	if !strings.EqualFold(strings.TrimSuffix(row.Hostname, "."), strings.TrimSuffix(record.Hostname, ".")) {
+		return false
+	}
+	a, b := net.ParseIP(row.Target), net.ParseIP(record.Target)
+	return a != nil && a.Equal(b)
+}
+
+// deleteCNAMEEntry deletes only an exact, single-alias row. The caller's
+// ownership of an alias does not establish ownership of its siblings.
+func (c *V6APIClient) deleteCNAMEEntry(ctx context.Context, record piholeRecord) error {
+	if record.row == "" {
+		return fmt.Errorf("cannot delete CNAME alias without its discovered Pi-hole row identity")
+	}
+	config, err := c.readDNSConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("checking CNAME rows before deletion: %w", err)
+	}
+	if rowErr := checkCNAMEDeleteRow(config.CnameRecords, record); rowErr != nil {
+		return rowErr
 	}
 
-	c.logger.Debug("deleted CNAME record",
-		slog.String("hostname", record.Hostname))
+	path := "/api/config/dns/cnameRecords/" + url.PathEscape(record.row)
+	response, err := c.doRequest(ctx, c.httpClient, http.MethodDelete, path)
+	if err != nil {
+		return fmt.Errorf("deleting CNAME entry: %w", err)
+	}
+	if response.statusCode != http.StatusNoContent {
+		return fmt.Errorf("cannot confirm CNAME deletion: HTTP %d", response.statusCode)
+	}
 
+	c.logger.Debug("deleted CNAME record", slog.String("hostname", record.Hostname))
+	return nil
+}
+
+func checkCNAMEDeleteRow(entries []string, record piholeRecord) error {
+	alias := dns.CanonicalName(record.Hostname)
+	target := dns.CanonicalName(record.Target)
+	found := false
+	for i, entry := range entries {
+		row, err := parseCNAMERow(entry)
+		if err != nil {
+			return fmt.Errorf("checking CNAME row %d before deletion: %w", i+1, err)
+		}
+		for _, candidate := range row.aliases {
+			if dns.CanonicalName(candidate) != alias {
+				continue
+			}
+			if len(row.aliases) > 1 {
+				return fmt.Errorf("cannot delete CNAME alias from a shared Pi-hole row")
+			}
+			if owner := rowOwner(row.raw); owner != "" && owner != record.owner {
+				return fmt.Errorf("cannot delete CNAME alias: it belongs to dnsweaver instance %q", owner)
+			}
+			if found || row.raw != record.row || dns.CanonicalName(row.target) != target {
+				return fmt.Errorf("cannot delete CNAME alias: Pi-hole row changed or is ambiguous")
+			}
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("cannot delete CNAME alias: discovered Pi-hole row is missing")
+	}
 	return nil
 }

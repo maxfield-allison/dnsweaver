@@ -1,15 +1,19 @@
 // Package dnsupdate provides RFC 2136 Dynamic DNS Update client utilities for DNSWeaver providers.
 //
-// This package enables providers to manage DNS records on any RFC 2136-compliant server,
-// including BIND, Windows DNS Server, PowerDNS, Knot DNS, and many others.
+// The authoritative server must permit unsigned updates or shared-secret HMAC
+// TSIG. The client does not implement Kerberos-backed GSS-TSIG for secure-only
+// Active Directory DNS zones.
 //
 // Key features:
-//   - Full RFC 2136 (Dynamic Updates in DNS) support
-//   - TSIG authentication (RFC 2845) with HMAC-MD5, HMAC-SHA256, HMAC-SHA512
+//   - RFC 2136 updates with optional HMAC TSIG (HMAC-MD5, HMAC-SHA256, HMAC-SHA512)
 //   - Support for all common record types (A, AAAA, CNAME, TXT, MX, SRV, PTR, NS)
 //   - Docker secrets support (_FILE suffix pattern)
-//   - Connection reuse with configurable timeouts
-//   - Both UDP and TCP transport
+//   - Per-request connections with configurable timeouts
+//   - UDP, TCP and verified DNS over TLS for lookups and updates
+//
+// The separate [Client.ListByAXFR] helper requires TCP and server permission.
+// It can return partial results if a transfer fails after it has started.
+// The RFC 2136 provider uses its own catalog for reconciliation.
 //
 // # Usage
 //
@@ -44,12 +48,13 @@
 //	{PREFIX}TSIG_SECRET_FILE - Path to file containing TSIG secret (Docker secrets)
 //	{PREFIX}TSIG_ALGORITHM  - TSIG algorithm (hmac-sha256, hmac-sha512, hmac-md5)
 //	{PREFIX}TIMEOUT         - Connection timeout in seconds (default: 10)
+//	{PREFIX}TRANSPORT       - udp, tcp or tls (verified TLS uses port 853 by default)
 //	{PREFIX}USE_TCP         - Force TCP transport (default: false, uses UDP)
 //
 // # TSIG Authentication
 //
-// TSIG (Transaction Signature) is the standard authentication method for RFC 2136.
-// Generate TSIG keys using BIND's dnssec-keygen or tsig-keygen:
+// HMAC TSIG authenticates updates with a shared secret.
+// Generate a key using BIND's tsig-keygen:
 //
 //	tsig-keygen -a hmac-sha256 dnsweaver > dnsweaver.key
 //

@@ -4,10 +4,13 @@ package sshutil
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // CommandRunner defines the interface for executing commands.
@@ -221,27 +224,17 @@ func (cr *SSHCommandRunner) RunWithSudo(ctx context.Context, command, password s
 	}
 }
 
-// extractExitCode attempts to extract the exit code from an SSH error.
+// extractExitCode returns the remote command's exit code. A command that ended
+// without reporting one, for example because the connection dropped, counts as
+// failed with 1.
 func extractExitCode(err error) int {
 	if err == nil {
 		return 0
 	}
-
-	// Try to extract exit code from the error message
-	// SSH errors typically include the exit status
-	errStr := err.Error()
-	if strings.Contains(errStr, "exit status") {
-		var code int
-		if _, scanErr := fmt.Sscanf(errStr, "Process exited with status %d", &code); scanErr == nil {
-			return code
-		}
-		// Try alternative format
-		if _, scanErr := fmt.Sscanf(errStr, "exit status %d", &code); scanErr == nil {
-			return code
-		}
+	var exitErr *ssh.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitStatus()
 	}
-
-	// Default to 1 for any error
 	return 1
 }
 

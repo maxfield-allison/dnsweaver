@@ -2,8 +2,8 @@ apiVersion: v2
 name: dnsweaver
 description: Automatic DNS records for containers, VMs and clusters
 type: application
-version: 3.7.1
-appVersion: "v3.7.1"
+version: 4.0.0-rc.2
+appVersion: "v4.0.0-rc.2"
 home: https://github.com/maxfield-allison/dnsweaver
 sources:
   - https://github.com/maxfield-allison/dnsweaver
@@ -35,7 +35,7 @@ icon: https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/docs/ass
 annotations:
   artifacthub.io/license: MIT
   artifacthub.io/category: networking
-  artifacthub.io/prerelease: "false"
+  artifacthub.io/prerelease: "true"
   artifacthub.io/links: |
     - name: Documentation
       url: https://maxfield-allison.github.io/dnsweaver/
@@ -44,79 +44,43 @@ annotations:
     - name: Changelog
       url: https://github.com/maxfield-allison/dnsweaver/blob/main/CHANGELOG.md
     - name: Release notes
-      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
+      url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - name: support
       url: https://github.com/maxfield-allison/dnsweaver/issues
   artifacthub.io/images: |
     - name: dnsweaver
-      image: docker.io/maxamill/dnsweaver:v3.7.1
+      image: docker.io/maxamill/dnsweaver:v4.0.0-rc.2
       platforms:
         - linux/amd64
         - linux/arm64
     - name: dnsweaver-ghcr
-      image: ghcr.io/maxfield-allison/dnsweaver:v3.7.1
+      image: ghcr.io/maxfield-allison/dnsweaver:v4.0.0-rc.2
       platforms:
         - linux/amd64
         - linux/arm64
   artifacthub.io/changes: |
-    - kind: security
-      description: The image uses Go 1.26.12 and golang.org/x/net v0.64.0 for HTTP/2 fixes.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: added
-      description: Run dnsweaver config check to find true/false settings that 4.0 will read differently or refuse, and rewrite .env and Compose files with --write.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: added
-      description: Set DNSWEAVER_PROXMOX_STATE_FILTER=all to include stopped guests in discovery, using their static addresses.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: added
-      description: DNSWEAVER_HEALTH_INTERVAL and DNSWEAVER_HEALTH_TIMEOUT set how often readiness checks run and how long each component check may take.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: added
-      description: The caddy-api source accepts a Unix-socket admin endpoint in DNSWEAVER_CADDY_API_URL.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
     - kind: changed
-      description: When Proxmox reports that a running VM's guest agent is stopped or missing, dnsweaver uses static cloud-init addresses if its token can read the VM configuration and the addresses cover every requested IP family.
+      description: Review settings and Pi-hole API mode with the 4.0 upgrade guide before installing this release candidate.
       links:
         - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: deprecated
-      description: Four true/false settings will mean something different in v4.0.0, and v4.0.0 will refuse values it does not recognize. 3.7.1 warns about them. Behavior is unchanged until v4.0.0.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: deprecated
-      description: Pi-hole v5 API mode is deprecated and will be removed in v4.0.0.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: fixed
-      description: Readiness checks give each component its own timeout, so one slow provider no longer fails the others.
-      links:
-        - name: Release notes
-          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v3.7.1
-    - kind: fixed
-      description: Preserve records for running Proxmox guests when the guest agent and static configuration cannot supply every requested address family.
-    - kind: fixed
-      description: Recover compact ownership TXT records that PowerDNS returns as multiple quoted strings.
-    - kind: fixed
-      description: Keep pfSense and OPNsense overrides when the description does not match the provider's exact owner marker. Review annotated legacy overrides before restoring their markers.
-    - kind: fixed
-      description: When 3.7.1 finds a 4.0 Docker scope in an ownership marker, leave the DNS records and ownership claims at that name in place.
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - kind: added
-      description: Pi-hole v6 API and AdGuard Home providers can save one-time upgrade evidence for 4.0 in STATE_DIR. A single dnsweaver needs no instance ID for this.
+      description: Select DNS providers explicitly and inspect the proposed route with the offline explain command.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
+    - kind: added
+      description: With mixed Docker discovery enabled, preview and explicitly bind eligible legacy ownership before enabling cleanup.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
+    - kind: added
+      description: Use certificate-verified TLS for RFC 2136 updates with a configured signed stream.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2
     - kind: fixed
-      description: OVH updates and deletes check the record name as well as the target.
-    - kind: fixed
-      description: PowerDNS reconciliation leaves a record set with a disabled member unchanged, including TXT ownership record sets.
-    - kind: fixed
-      description: A wildcard TXT record can no longer pass as an RFC 2136 ownership marker.
+      description: Preserve verified records during incomplete discovery and uncertain ownership recovery.
+      links:
+        - name: Release notes
+          url: https://github.com/maxfield-allison/dnsweaver/releases/tag/v4.0.0-rc.2

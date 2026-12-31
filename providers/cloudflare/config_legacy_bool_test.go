@@ -1,48 +1,68 @@
 package cloudflare
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-// These cases pin how dnsweaver 3.x reads PROXIED: true, 1, yes and on are
-// true, and everything else, including a typo, is false.
-func TestLoadConfigFromMap_ProxiedThreeXReading(t *testing.T) {
-	tests := []struct {
-		value string
-		want  bool
+func TestConfig_ProxiedStrictReading(t *testing.T) {
+	const variable = "DNSWEAVER_CF_PROXIED"
+	const invalid = "misplaced-sensitive-value"
+	t.Setenv("DNSWEAVER_CF_TOKEN", "fixture-token")
+	t.Setenv("DNSWEAVER_CF_ZONE_ID", "fixture-zone")
+	for _, tt := range []struct {
+		raw     string
+		want    bool
+		wantErr bool
 	}{
-		{"", true},
-		{"true", true},
-		{"yes", true},
-		{"ON", true},
-		{"1", true},
-		{"false", false},
-		{"NO", false},
-		{"off", false},
-		{"ture", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.value, func(t *testing.T) {
-			cfg, err := LoadConfigFromMap("cf", map[string]string{"TOKEN": "t", "ZONE_ID": "z", "PROXIED": tt.value})
-			if err != nil {
-				t.Fatalf("LoadConfigFromMap() error = %v", err)
+		{"", true, false},
+		{"true", true, false},
+		{"  TrUE ", true, false},
+		{"1", true, false},
+		{"yes", true, false},
+		{" On ", true, false},
+		{"false", false, false},
+		{"0", false, false},
+		{"no", false, false},
+		{" Off ", false, false},
+		{invalid, false, true},
+	} {
+		t.Run(tt.raw, func(t *testing.T) {
+			t.Setenv(variable, tt.raw)
+			mapped := map[string]string{
+				"TOKEN":   "fixture-token",
+				"ZONE_ID": "fixture-zone",
+				"PROXIED": tt.raw,
 			}
-			if cfg.Proxied != tt.want {
-				t.Errorf("Proxied = %v for %q, want %v", cfg.Proxied, tt.value, tt.want)
+			envCfg, envErr := LoadConfig("cf")
+			mapCfg, mapErr := LoadConfigFromMap("cf", mapped)
+
+			if tt.wantErr {
+				for _, result := range []struct {
+					err error
+					key string
+				}{{envErr, variable}, {mapErr, "PROXIED"}} {
+					if result.err == nil || !strings.Contains(result.err.Error(), result.key+": invalid boolean") ||
+						strings.Contains(result.err.Error(), invalid) {
+						t.Errorf("expected redacted boolean error for %s", result.key)
+					}
+				}
+				return
+			}
+			if envErr != nil || mapErr != nil {
+				t.Fatalf("loader errors: environment = %v, map = %v", envErr, mapErr)
+			}
+			if envCfg.Proxied != tt.want || mapCfg.Proxied != tt.want {
+				t.Errorf("Proxied: environment = %v, map = %v, want %v", envCfg.Proxied, mapCfg.Proxied, tt.want)
 			}
 		})
 	}
 }
 
-func TestLoadConfig_ProxiedReadsTheEnvironmentLikeTheMap(t *testing.T) {
-	t.Setenv("DNSWEAVER_CF_TOKEN", "t")
-	t.Setenv("DNSWEAVER_CF_ZONE_ID", "z")
-	t.Setenv("DNSWEAVER_CF_PROXIED", "fasle")
-
-	cfg, err := LoadConfig("cf")
-
-	if err != nil {
-		t.Fatalf("LoadConfig() error = %v", err)
-	}
-	if cfg.Proxied {
-		t.Error("Proxied = true for a typo, want false (the 3.x reading)")
+func TestNewFromMap_RedactsInvalidProxiedValue(t *testing.T) {
+	const invalid = "misplaced-sensitive-value"
+	_, err := NewFromMap("fixture", map[string]string{"TOKEN": "fixture-token", "ZONE_ID": "fixture-zone", "PROXIED": invalid})
+	if err == nil || !strings.Contains(err.Error(), "PROXIED: invalid boolean") || strings.Contains(err.Error(), invalid) {
+		t.Fatal("expected a redacted invalid PROXIED error")
 	}
 }

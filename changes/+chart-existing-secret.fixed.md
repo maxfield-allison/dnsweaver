@@ -1,0 +1,1 @@
+The Helm chart's `existingSecret` value now loads the named Secret into the container environment. Earlier charts ignored it. Name each key after its setting, such as `DNSWEAVER_INTERNAL_TOKEN`. If you set `existingSecret` before, check that the Secret exists and which keys it holds before upgrading.

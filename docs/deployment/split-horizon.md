@@ -31,6 +31,8 @@ This allows:
 
 ## Basic Setup
 
+dnsweaver publishes a [Cloudflare](../providers/cloudflare.md) record for every name that matches the external instance, so review its domain patterns before you start. For 4.0, review the [Technitium write prerequisites](../providers/technitium.md) as well.
+
 Configure two provider instances with overlapping domain patterns:
 
 ```yaml
@@ -55,9 +57,9 @@ environment:
   - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
 ```
 
-When container `app.example.com` starts:
+The intended answers for `app.example.com` are:
 - Internal DNS → `A` record → `192.0.2.100`
-- External DNS → `CNAME` record → `tunnel.example.com`
+- External DNS → `CNAME` → `tunnel.example.com`
 
 !!! tip "Companion HTTPS Records"
     When using Technitium for internal DNS, dnsweaver automatically creates companion HTTPS (SVCB) records alongside A/AAAA records. This prevents ECH (Encrypted Client Hello) fallback errors that commonly occur in split-horizon setups where external DNS (e.g., Cloudflare) provides HTTPS records but internal DNS doesn't. See [Technitium — Companion HTTPS Records](../providers/technitium.md#companion-https-records) for details.
@@ -75,11 +77,11 @@ environment:
 
   # External DNS - exclude internal-only subdomains
   - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-  - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=*.internal.example.com,admin.example.com
+  - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=internal.example.com,*.internal.example.com,admin.example.com
 ```
 
 Now:
-- `app.example.com` → records in both providers
+- `app.example.com` → eligible for both providers
 - `db.internal.example.com` → internal only
 - `admin.example.com` → internal only
 
@@ -143,12 +145,12 @@ Different subdomain schemes for internal vs external:
 
 # External: *.example.com (excluding .home) → tunnel
 - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-- DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=*.home.example.com
+- DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=home.example.com,*.home.example.com
 ```
 
 ## Complete Example
 
-Full Docker Compose with split-horizon:
+This Compose example pins `v3`. **It writes public Cloudflare records** for matching names, in 3.x and in 4.0. Review your exclusions first.
 
 ```yaml
 services:
@@ -174,7 +176,7 @@ services:
       - DNSWEAVER_EXTERNAL_RECORD_TYPE=CNAME
       - DNSWEAVER_EXTERNAL_TARGET=tunnel.example.com
       - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-      - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=*.internal.example.com,*.home.example.com
+      - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=internal.example.com,*.internal.example.com,home.example.com,*.home.example.com,admin.example.com
       - DNSWEAVER_EXTERNAL_PROXIED=true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -182,7 +184,7 @@ services:
       - technitium_token
       - cloudflare_token
 
-  # Example app - gets records in both DNS providers
+  # Every matching name gets a public record.
   webapp:
     image: nginx
     labels:
@@ -220,7 +222,7 @@ dig @1.1.1.1 webapp.example.com
 Check domain patterns match:
 
 ```bash
-docker logs dnsweaver 2>&1 | grep "webapp.example.com"
+docker compose logs dnsweaver 2>&1 | grep "webapp.example.com"
 ```
 
 ### Exclusion Not Working
@@ -228,9 +230,6 @@ docker logs dnsweaver 2>&1 | grep "webapp.example.com"
 Verify exclusion patterns are correct:
 
 ```yaml
-# ✅ Correct - pattern matches subdomains
-EXCLUDE_DOMAINS=*.internal.example.com
-
-# ❌ Wrong - won't match subdomains
-EXCLUDE_DOMAINS=internal.example.com
+# Exclude the parent and its descendants from the external instance
+- DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=internal.example.com,*.internal.example.com
 ```

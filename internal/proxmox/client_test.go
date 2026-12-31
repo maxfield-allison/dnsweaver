@@ -73,6 +73,39 @@ func TestListClusterResources(t *testing.T) {
 	}
 }
 
+func TestListClusterResourcesRequiresAnArray(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		wantErr    bool
+	}{
+		{"explicit empty", `{"data":[]}`, http.StatusOK, false},
+		{"missing data", `{}`, http.StatusOK, true},
+		{"null data", `{"data":null}`, http.StatusOK, true},
+		{"wrong data type", `{"data":{}}`, http.StatusOK, true},
+		{"null resource", `{"data":[{"vmid":100,"name":"web","node":"node","type":"lxc","status":"running"},null]}`, http.StatusOK, true},
+		{"missing guest state", `{"data":[{"vmid":100,"name":"web","node":"node","type":"lxc"}]}`, http.StatusOK, true},
+		{"empty guest state", `{"data":[{"vmid":100,"name":"web","node":"node","type":"lxc","status":""}]}`, http.StatusOK, true},
+		{"missing guest node", `{"data":[{"vmid":100,"name":"web","type":"lxc","status":"running"}]}`, http.StatusOK, true},
+		{"unknown guest state", `{"data":[{"vmid":100,"name":"web","node":"node","type":"lxc","status":"running"},{"vmid":101,"node":"node","type":"qemu","status":"unknown"}]}`, http.StatusOK, true},
+		{"unauthorized", `{"data":[]}`, http.StatusUnauthorized, true},
+		{"forbidden", `{"data":[]}`, http.StatusForbidden, true},
+		{"server error", `{"data":[]}`, http.StatusInternalServerError, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+
+			resources, err := client.ListClusterResources(t.Context())
+			if (err != nil) != tc.wantErr || len(resources) != 0 {
+				t.Fatalf("ListClusterResources = %v, %v; want error = %v and zero resources", resources, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestGetLXCConfig(t *testing.T) {
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api2/json/nodes/pve-00/lxc/200/config" {
@@ -96,6 +129,43 @@ func TestGetLXCConfig(t *testing.T) {
 	expected := "name=eth0,bridge=vmbr0,hwaddr=AA:BB:CC:DD:EE:FF,ip=192.0.2.50/24,ip6=auto"
 	if cfg.Nets["net0"] != expected {
 		t.Errorf("Nets[net0] = %q, want %q", cfg.Nets["net0"], expected)
+	}
+}
+
+func TestGuestConfigRequiresAnObject(t *testing.T) {
+	for _, guest := range []struct {
+		name string
+		read func(*Client, context.Context) (bool, error)
+	}{
+		{"LXC", func(client *Client, ctx context.Context) (bool, error) {
+			cfg, err := client.GetLXCConfig(ctx, "node", 100)
+			return cfg != nil, err
+		}},
+		{"QEMU", func(client *Client, ctx context.Context) (bool, error) {
+			cfg, err := client.GetVMConfig(ctx, "node", 100)
+			return cfg != nil, err
+		}},
+	} {
+		for _, tc := range []struct {
+			name, body string
+			wantConfig bool
+		}{
+			{"empty object", `{"data":{}}`, true},
+			{"missing config", `{}`, false},
+			{"null config", `{"data":null}`, false},
+			{"wrong config type", `{"data":[]}`, false},
+		} {
+			t.Run(guest.name+"/"+tc.name, func(t *testing.T) {
+				_, client := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(tc.body))
+				})
+
+				hasConfig, err := guest.read(client, t.Context())
+				if hasConfig != tc.wantConfig || (err == nil) != tc.wantConfig {
+					t.Fatalf("has config = %v, error = %v; want config = %v", hasConfig, err, tc.wantConfig)
+				}
+			})
+		}
 	}
 }
 
@@ -139,6 +209,31 @@ func TestGetVMAgentNetworks(t *testing.T) {
 	}
 	if len(eth0.IPAddresses) != 2 {
 		t.Errorf("IPAddresses count = %d, want 2", len(eth0.IPAddresses))
+	}
+}
+
+func TestGetVMAgentNetworksRequiresAResultArray(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		wantErr    bool
+	}{
+		{"explicit empty", `{"data":{"result":[]}}`, false},
+		{"missing data", `{}`, true},
+		{"null data", `{"data":null}`, true},
+		{"missing result", `{"data":{}}`, true},
+		{"null result", `{"data":{"result":null}}`, true},
+		{"wrong result type", `{"data":{"result":{}}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := newTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			})
+
+			ifaces, err := client.GetVMAgentNetworks(t.Context(), "node", 100)
+			if (err != nil) != tc.wantErr || len(ifaces) != 0 {
+				t.Fatalf("GetVMAgentNetworks = %v, %v; want error = %v and zero interfaces", ifaces, err, tc.wantErr)
+			}
+		})
 	}
 }
 

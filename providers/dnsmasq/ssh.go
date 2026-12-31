@@ -10,7 +10,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/maxfield-allison/dnsweaver/pkg/ownedfile"
 	"github.com/maxfield-allison/dnsweaver/pkg/sshutil"
 )
 
@@ -22,9 +24,8 @@ import (
 // The underlying SSH keepalive does not proactively close dead connections
 // (it logs and lets the next operation discover the failure), and IsConnected
 // only reports whether a connection object exists, not whether it is healthy.
-// To stay robust across idle disconnects and network blips, every operation is
-// retried once after a transparent reconnect when it fails with a
-// connection-level error.
+// Outside a managed file lock, file operations may retry on a new connection.
+// Activation commands wait for reconciliation to retry them.
 type sshTransport struct {
 	cfg    *sshutil.Config
 	logger *slog.Logger
@@ -32,7 +33,13 @@ type sshTransport struct {
 	mu     sync.Mutex
 	client *sshutil.Client
 	sftp   *sshutil.SFTPFileSystem
-	runner *sshutil.SSHCommandRunner
+	runner sshCommandRunner
+	locked bool // protected by mu, remains true until release even if sftp is lost
+}
+
+type sshCommandRunner interface {
+	CommandRunner
+	HoldLock(context.Context, string, time.Duration) (func() error, error)
 }
 
 // Compile-time checks: sshTransport satisfies the interfaces the Client uses.
@@ -122,6 +129,9 @@ func (t *sshTransport) do(ctx context.Context, op func() error) error {
 	defer t.mu.Unlock()
 
 	if t.sftp == nil {
+		if t.locked {
+			return fmt.Errorf("managed file lock lost: %w", sshutil.ErrNotConnected)
+		}
 		if err := t.establish(ctx); err != nil {
 			return err
 		}
@@ -130,6 +140,14 @@ func (t *sshTransport) do(ctx context.Context, op func() error) error {
 	err := op()
 	if err == nil || !isConnectionError(err) {
 		return err
+	}
+	if t.locked {
+		// Another writer may have acquired the file as soon as SSH dropped.
+		// Discard this transaction. Replaying a rename with the old bytes
+		// would overwrite that writer's changes, even with a new lock.
+		_ = t.sftp.Close()
+		t.sftp = nil
+		return fmt.Errorf("managed file lock lost, restart the file update: %w", err)
 	}
 
 	t.logger.Warn("dnsmasq SSH operation failed, reconnecting",
@@ -173,6 +191,17 @@ func (t *sshTransport) Stat(path string) (os.FileInfo, error) {
 	return info, err
 }
 
+// Lstat returns file info without following the remote managed symlink.
+func (t *sshTransport) Lstat(path string) (os.FileInfo, error) {
+	var info os.FileInfo
+	err := t.do(context.Background(), func() error {
+		var err error
+		info, err = t.sftp.Lstat(path)
+		return err
+	})
+	return info, err
+}
+
 // MkdirAll creates a directory tree on the remote host.
 func (t *sshTransport) MkdirAll(path string, perm os.FileMode) error {
 	return t.do(context.Background(), func() error {
@@ -180,11 +209,66 @@ func (t *sshTransport) MkdirAll(path string, perm os.FileMode) error {
 	})
 }
 
+// Lock takes the exclusive lock for path on the remote host with flock(1) and
+// holds it until the returned function is called. It holds the SSH session the
+// lock lives in, so a dnsweaver that dies or loses its connection releases the
+// lock with it. Another process on that host that takes the same lock file,
+// another dnsweaver or a script, is kept out the same way. After a lost
+// connection the next update must take a new lock and read the file again.
+func (t *sshTransport) Lock(ctx context.Context, path string) (func() error, error) {
+	var release func() error
+	err := t.do(ctx, func() error {
+		if t.locked {
+			return errors.New("SSH transport already holds a managed file lock")
+		}
+		unlock, err := t.runner.HoldLock(ctx, ownedfile.LockPath(path), ownedfile.LockTimeout)
+		if err != nil {
+			return err
+		}
+		release = t.trackLock(unlock)
+		return nil
+	})
+	return release, err
+}
+
+// trackLock runs under mu, in the same operation that acquired the lock.
+func (t *sshTransport) trackLock(unlock func() error) func() error {
+	t.locked = true
+	return sync.OnceValue(func() error {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		err := unlock()
+		t.locked = false
+		if err != nil && t.sftp != nil {
+			_ = t.sftp.Close()
+			t.sftp = nil
+		}
+		return err
+	})
+}
+
 // Run executes the reload command on the remote host via SSH exec.
 func (t *sshTransport) Run(ctx context.Context, command string) error {
-	return t.do(ctx, func() error {
-		return t.runner.Run(ctx, command)
-	})
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.locked {
+		return errors.New("cannot activate dnsmasq while the managed file lock is held")
+	}
+	if t.sftp == nil {
+		if err := t.establish(ctx); err != nil {
+			return err
+		}
+	}
+
+	// Losing SSH can leave the command's outcome unknown. Report the failure
+	// and let the provider retry in a complete writable cycle.
+	err := t.runner.Run(ctx, command)
+	if isConnectionError(err) {
+		_ = t.sftp.Close()
+		t.sftp = nil
+	}
+	return err
 }
 
 // Close tears down the SFTP and SSH sessions. Safe to call multiple times.

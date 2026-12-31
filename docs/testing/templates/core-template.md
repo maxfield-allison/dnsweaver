@@ -22,10 +22,10 @@ Standardized test checklist for reconciler and core engine components. These tes
 
 | # | Test | Description | Priority |
 |---|------|-------------|----------|
-| M1 | Exact domain match | `app.example.com` matches `example.com.` provider | Required |
+| M1 | Exact domain match | `app.example.com` matches an `app.example.com` domain pattern | Required |
 | M2 | Wildcard match | `*.example.com` provider matches subdomains | Required |
-| M3 | Overlapping domains | Most-specific provider wins for overlapping zones | Required |
-| M4 | No matching provider | Hostname with no provider match → skipped with warning | Required |
+| M3 | Overlapping domains | Configured matching providers receive the record according to routing policy | Required |
+| M4 | No matching provider | Hostname with no provider match → skipped with a debug log | Required |
 | M5 | Multiple providers same domain | Both providers receive the record | Recommended |
 
 ### 3. Orphan Cleanup
@@ -33,9 +33,9 @@ Standardized test checklist for reconciler and core engine components. These tes
 | # | Test | Description | Priority |
 |---|------|-------------|----------|
 | O1 | Managed mode | Orphan with ownership → deleted | Required |
-| O2 | Authoritative mode | Orphans deleted regardless of ownership; records at names no source declares and dnsweaver never wrote are left alone | Required |
+| O2 | Authoritative mode | Exercise authoritative replacement with a current claim. Preserve unrelated records at withdrawn names. | Required |
 | O3 | Additive mode | Orphans never deleted | Required |
-| O4 | Circuit breaker | >50% orphan ratio (with count >1) → abort deletion | Required |
+| O4 | Circuit breaker | More than one removed member and over 50% of the previous or persisted baseline → skip member removals | Required |
 | O5 | No false positives | Active hostnames are never orphaned | Required |
 
 ### 4. State Recovery
@@ -44,7 +44,7 @@ Standardized test checklist for reconciler and core engine components. These tes
 |---|------|-------------|----------|
 | S1 | Cold start | First reconcile with no previous state → creates all | Required |
 | S2 | Provider restart | Provider returns to healthy → records reconciled | Required |
-| S3 | Ownership recovery | `RecoverOwnership()` reclaims existing records | Recommended |
+| S3 | Ownership recovery | `RecoverOwnership(ctx)` rebuilds known hostnames from ownership evidence | Recommended |
 | S4 | Concurrent reconcile | Parallel `Reconcile()` calls are safe (race-free) | Required |
 | S5 | SetEnabled during reconcile | Toggling enabled mid-reconcile is safe | Required |
 
@@ -52,7 +52,7 @@ Standardized test checklist for reconciler and core engine components. These tes
 
 | # | Test | Description | Priority |
 |---|------|-------------|----------|
-| F1 | Provider List fails | Cache build fails → error returned, no mutations | Required |
+| F1 | Provider List fails | That provider is skipped for the cycle with a warning; others continue | Required |
 | F2 | Provider Create fails | Create error → reported in result, others continue | Required |
 | F3 | Provider Delete fails | Delete error → reported in result, others continue | Required |
 | F4 | All providers fail | All listers fail → error returned | Required |
@@ -62,49 +62,47 @@ Standardized test checklist for reconciler and core engine components. These tes
 
 ## Implementation Pattern
 
+Save this test in a new `_test.go` file in `internal/reconciler`. It uses the package's
+`liveSetHarness` from `record_sets_test.go` with one Docker workload. This fixture
+can confirm insertion. The general-purpose `testutil.MockProvider` cannot, so
+a first create with that mock would be skipped. Check the answer and its claim.
+
 ```go
-package reconciler_test
+package reconciler
 
 import (
-    "context"
     "testing"
 
-    "github.com/maxfield-allison/dnsweaver/internal/reconciler"
-    "github.com/maxfield-allison/dnsweaver/internal/testutil"
+    "github.com/maxfield-allison/dnsweaver/pkg/workload"
 )
 
 func TestReconcile_BasicCreateFlow(t *testing.T) {
-    prov := testutil.NewMockProvider("test", "example.com.")
-    src := testutil.NewMockSource()
-    src.SetWorkloads(
-        testutil.SimpleWorkload("web", "web.example.com", "192.0.2.1"),
-    )
-
-    r := newTestReconciler(t, prov, src)
-    result, err := r.Reconcile(context.Background())
-    testutil.RequireNoError(t, err)
-
-    // Verify A record created
-    testutil.AssertRecordExists(t, prov.Created(), "web.example.com", "A")
+    const host, address = "web.example.com", "192.0.2.1"
+    src := newTestMockSource("native", *hintedA(host, address))
+    workloads := []workload.Workload{
+        {ID: "web", Name: "web", Platform: workload.PlatformDocker},
+    }
+    r, store, _ := liveSetHarness(t, setTestCapabilities(true, false), src, workloads)
+    result, err := r.Reconcile(t.Context())
+    if err != nil {
+        t.Fatal(err)
+    }
+    created := result.Created()
+    if result.HasErrors() || len(created) != 1 || created[0].Hostname != host || created[0].Target != address {
+        t.Fatalf("expected one address creation, got %+v", result.Actions)
+    }
+    if len(store.GetCreatedOwnershipRecords()) != 1 {
+        t.Fatal("expected an ownership marker for the new address")
+    }
 }
 ```
 
 ## Result Inspection
 
-The `Result` struct provides detailed inspection of what happened:
-
-```go
-result, err := r.Reconcile(ctx)
-
-// Check outcomes
-result.HasErrors()         // Any errors occurred
-result.Actions()           // All actions taken
-result.Created()           // Records created
-result.Deleted()           // Records deleted
-result.Updated()           // Records updated
-result.Skipped()           // Records skipped (no change needed)
-result.Failed()            // Actions that failed
-```
+After checking the error from `Reconcile(ctx)`, inspect `result.Actions` for
+the complete action list. Use `Created()`, `Updated()`, `Deleted()`,
+`Skipped()` and `Failed()` for filtered lists. Check `HasErrors()` for
+individual failures recorded in the result.
 
 ## Edge Case Priorities
 

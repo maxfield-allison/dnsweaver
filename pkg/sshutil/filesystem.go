@@ -279,6 +279,15 @@ func (fs *SFTPFileSystem) Stat(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
+// Lstat returns file info for a remote path without following symlinks.
+func (fs *SFTPFileSystem) Lstat(path string) (os.FileInfo, error) {
+	sftpClient, err := fs.getSFTP()
+	if err != nil {
+		return nil, err
+	}
+	return sftpClient.Lstat(path)
+}
+
 // MkdirAll creates a directory and all parent directories on the remote system.
 func (fs *SFTPFileSystem) MkdirAll(path string, perm os.FileMode) error {
 	sftpClient, err := fs.getSFTP()

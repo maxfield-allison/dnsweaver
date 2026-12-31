@@ -42,6 +42,10 @@ type engine interface {
 	// DelPath returns the API path for deleting a host override by UUID.
 	DelPath(uuid string) string
 
+	// SetPath returns the API path for changing fields of an existing host
+	// override by UUID.
+	SetPath(uuid string) string
+
 	// ReconfigurePath is the API path that reloads the resolver so newly
 	// written records take effect.
 	ReconfigurePath() string
@@ -49,6 +53,11 @@ type engine interface {
 	// EncodeAddPayload marshals a hostRecord into the engine's add-request
 	// JSON body.
 	EncodeAddPayload(rec hostRecord) ([]byte, error)
+
+	// EncodeDescriptionPayload marshals a set-request body that changes only
+	// the description, which is where the ownership marker lives. OPNsense
+	// merges the posted fields into the stored row and leaves the rest alone.
+	EncodeDescriptionPayload(description string) ([]byte, error)
 
 	// DecodeSearchResponse parses the engine's search response into
 	// hostRecords. Errors from malformed responses surface as-is so the

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 	"github.com/maxfield-allison/dnsweaver/pkg/source"
@@ -12,9 +13,14 @@ import (
 
 func compactReconciler(t *testing.T, dns *testMockProvider, owner string, src *testMockSource, dryRun bool) *Reconciler {
 	t.Helper()
+	return ownershipReconciler(t, dns, owner, src, dryRun, "compact")
+}
+
+func ownershipReconciler(t *testing.T, dns provider.Provider, owner string, src *testMockSource, dryRun bool, storage string) *Reconciler {
+	t.Helper()
 	registry := provider.NewRegistry(quietLogger())
 	registry.SetInstanceID(owner)
-	registry.SetCompactOwnership(true)
+	registry.SetOwnershipStorage(storage)
 	registry.RegisterFactory("mock", func(provider.FactoryConfig) (provider.Provider, error) { return dns, nil })
 	if err := registry.CreateInstance(provider.ProviderInstanceConfig{Name: "dns", TypeName: "mock", RecordType: provider.RecordTypeA, Target: "192.0.2.1", TTL: 300, Mode: provider.ModeManaged, Domains: []string{"*.example.com"}, ProviderConfig: map[string]string{"ZONE": "example.com"}}); err != nil {
 		t.Fatal(err)
@@ -25,6 +31,132 @@ func compactReconciler(t *testing.T, dns *testMockProvider, owner string, src *t
 	cfg.InstanceID = owner
 	cfg.DryRun = dryRun
 	return New([]workload.Lister{lister}, testSourceRegistry(quietLogger(), src), registry, WithConfig(cfg), WithLogger(quietLogger()))
+}
+
+// Each reconciler gets its own adapter over the same zone. The channels hold
+// both withdrawals until both initial reads finish, then order the manifest
+// writes so each can finish its publication readback.
+type sharedReleaseBackend struct {
+	*testMockProvider
+	first               bool
+	armed               bool
+	withdrawing         bool
+	ready, peerReady    chan struct{}
+	withdrawn, peerGone chan struct{}
+	firstFinished       chan struct{}
+}
+
+func (d *sharedReleaseBackend) beginWithdrawal(ctx context.Context) error {
+	d.withdrawing = true
+	close(d.ready)
+	if err := awaitSharedRelease(ctx, d.peerReady); err != nil {
+		return err
+	}
+	if !d.first {
+		return awaitSharedRelease(ctx, d.peerGone)
+	}
+	return nil
+}
+
+func (d *sharedReleaseBackend) Create(ctx context.Context, record provider.Record) error {
+	if d.armed && !d.withdrawing && provider.IsOwnershipStateRecord(record.Hostname) {
+		if manifest, err := provider.DecodeOwnershipManifest(record.Target); err == nil && manifest.Entries == 0 {
+			if err := d.beginWithdrawal(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return d.testMockProvider.Create(ctx, record)
+}
+
+func (d *sharedReleaseBackend) Delete(ctx context.Context, record provider.Record) error {
+	if !d.armed {
+		return d.testMockProvider.Delete(ctx, record)
+	}
+	legacy := provider.IsOwnershipRecord(record.Hostname)
+	if legacy && !d.withdrawing {
+		if err := d.beginWithdrawal(ctx); err != nil {
+			return err
+		}
+	}
+	err := d.testMockProvider.Delete(ctx, record)
+	// In compact mode the old manifest is removed after the empty one
+	// has been published and verified.
+	if err != nil || !d.withdrawing || (!legacy && !provider.IsOwnershipStateRecord(record.Hostname)) {
+		return err
+	}
+	d.armed = false
+	close(d.withdrawn)
+	if d.first {
+		return awaitSharedRelease(ctx, d.peerGone)
+	}
+	return awaitSharedRelease(ctx, d.firstFinished)
+}
+
+func awaitSharedRelease(ctx context.Context, ready <-chan struct{}) error {
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestReconcileConcurrentSharedReleaseEventuallyRemovesRecord(t *testing.T) {
+	for _, storage := range []string{"legacy", "compact"} {
+		t.Run(storage, func(t *testing.T) {
+			testReconcileConcurrentSharedRelease(t, storage)
+		})
+	}
+}
+
+func testReconcileConcurrentSharedRelease(t *testing.T, storage string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dns := newTestMockProvider("dns")
+	aReady, bReady := make(chan struct{}), make(chan struct{})
+	aGone, bGone := make(chan struct{}), make(chan struct{})
+	firstFinished := make(chan struct{})
+	aDNS := &sharedReleaseBackend{testMockProvider: dns, first: true, ready: aReady, peerReady: bReady, withdrawn: aGone, peerGone: bGone, firstFinished: firstFinished}
+	bDNS := &sharedReleaseBackend{testMockProvider: dns, ready: bReady, peerReady: aReady, withdrawn: bGone, peerGone: aGone, firstFinished: firstFinished}
+
+	member := *hintedA("shared.example.com", "192.0.2.10")
+	aSource, bSource := newTestMockSource("native", member), newTestMockSource("native", member)
+	a := ownershipReconciler(t, aDNS, "first", aSource, false, storage)
+	b := ownershipReconciler(t, bDNS, "second", bSource, false, storage)
+	for _, r := range []*Reconciler{a, b} {
+		if result, err := r.Reconcile(ctx); err != nil || len(result.Failed()) != 0 {
+			t.Fatalf("seeding shared record: %+v, %v", result, err)
+		}
+	}
+	aSource.hostnames, bSource.hostnames = nil, nil
+	aDNS.armed, bDNS.armed = true, true
+	firstErr := make(chan error, 1)
+	go func() {
+		defer close(firstFinished)
+		_, err := a.Reconcile(ctx)
+		firstErr <- err
+	}()
+	_, secondErr := b.Reconcile(ctx)
+	if err := <-firstErr; err != nil || secondErr != nil || ctx.Err() != nil || aDNS.armed || bDNS.armed {
+		t.Fatalf("concurrent withdrawal did not finish: first=%v second=%v context=%v", err, secondErr, ctx.Err())
+	}
+
+	for range 2 {
+		for _, r := range []*Reconciler{a, b} {
+			if result, err := r.Reconcile(ctx); err != nil || len(result.Failed()) != 0 {
+				t.Fatalf("retrying removal: %+v, %v", result, err)
+			}
+		}
+	}
+	records, err := a.providers.All()[0].Provider.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("after both owners released and retried, DNS still contains %v", records)
+	}
 }
 
 func TestReconcileCompactOwnershipSharedLifecycleAcrossProcessRestarts(t *testing.T) {

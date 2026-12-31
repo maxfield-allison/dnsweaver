@@ -15,7 +15,10 @@ type wireDocument struct {
 	wireCapture
 	CaptureID string `json:"capture_id"`
 	Verified  []int  `json:"verified"`
-	Finished  bool   `json:"finished"`
+	// Earlier decoders refuse unknown fields, so a ledger without skips must
+	// keep the exact bytes it had before this field existed.
+	Skipped  []int `json:"skipped,omitempty"`
+	Finished bool  `json:"finished"`
 }
 
 type wireCapture struct {
@@ -72,7 +75,7 @@ func validateWireProgress(data []byte) error {
 	if err != nil || start != json.Delim('{') {
 		return errors.New("invalid upgrade evidence JSON")
 	}
-	var seenVerified, seenFinished bool
+	var seenVerified, seenSkipped, seenFinished bool
 	for decoder.More() {
 		token, err := decoder.Token()
 		if err != nil {
@@ -88,10 +91,15 @@ func validateWireProgress(data []byte) error {
 		}
 		switch {
 		case strings.EqualFold(key, "verified"):
-			if key != "verified" || seenVerified || !validVerifiedIndices(raw) {
+			if key != "verified" || seenVerified || !validWireIndices(raw) {
 				return errors.New("invalid upgrade evidence verified field")
 			}
 			seenVerified = true
+		case strings.EqualFold(key, "skipped"):
+			if key != "skipped" || seenSkipped || !validWireIndices(raw) {
+				return errors.New("invalid upgrade evidence skipped field")
+			}
+			seenSkipped = true
 		case strings.EqualFold(key, "finished"):
 			if key != "finished" || seenFinished || (!bytes.Equal(raw, []byte("true")) && !bytes.Equal(raw, []byte("false"))) {
 				return errors.New("invalid upgrade evidence finished field")
@@ -105,7 +113,7 @@ func validateWireProgress(data []byte) error {
 	return nil
 }
 
-func validVerifiedIndices(data []byte) bool {
+func validWireIndices(data []byte) bool {
 	var indices []*int
 	if err := json.Unmarshal(data, &indices); err != nil || indices == nil {
 		return false
@@ -132,7 +140,7 @@ func (d document) wire() wireDocument {
 			Format: d.Format, ProducerVersion: d.ProducerVersion, InstanceID: d.InstanceID,
 			Identity: wireIdentity(d.Identity), Candidates: candidates,
 		},
-		CaptureID: d.CaptureID, Verified: d.Verified, Finished: d.Finished,
+		CaptureID: d.CaptureID, Verified: d.Verified, Skipped: d.Skipped, Finished: d.Finished,
 	}
 }
 
@@ -151,6 +159,6 @@ func (w wireDocument) document() document {
 	return document{Format: w.Format, Snapshot: Snapshot{
 		CaptureID: w.CaptureID, ProducerVersion: w.ProducerVersion, InstanceID: w.InstanceID,
 		Identity: provider.ProviderIdentity(w.Identity), Candidates: candidates,
-		Verified: w.Verified, Finished: w.Finished,
+		Verified: w.Verified, Skipped: w.Skipped, Finished: w.Finished,
 	}}
 }

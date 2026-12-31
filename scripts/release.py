@@ -31,6 +31,7 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 # A release tag is vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N. Any other suffix is not a
 # release identity: it neither qualifies nor publishes.
 VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(beta|rc)\.([1-9][0-9]*))?\Z")
+SOURCE_BUILD_VERSION = re.compile(r"sha-[0-9a-f]{12}\Z")
 IMAGE_VERSION = re.compile(
     r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -40,6 +41,7 @@ OCI_VERSION = "org.opencontainers.image.version"
 # Releases from this version on must open their changelog entry with the sections
 # that check_release_notes requires.
 NOTES_FROM = (3, 7, 0)
+REVIEWED_IMPORT_PRODUCER = "reviewed-import/v1"
 MISSING_MANIFEST = ("manifest unknown", "MANIFEST_UNKNOWN", "name unknown")
 # The only skopeo replies read as "this version is absent": one line, optionally in
 # skopeo's log wrapper, naming the reference and ending in a complete missing-resource
@@ -82,6 +84,21 @@ def write_json(path, value):
 
 def read_json(path):
     return json.loads(path.read_text())
+
+
+def unique_evidence_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous keys at every level of an evidence document."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("release evidence contains duplicate JSON object keys")
+        result[key] = value
+    return result
+
+
+def read_evidence_json(path: Path) -> Any:
+    """Read release inputs and receipts without collapsing duplicate keys."""
+    return json.loads(path.read_text(), object_pairs_hook=unique_evidence_object)
 
 
 def env(name):
@@ -181,7 +198,35 @@ class Registry:
         self.copy(source, destination)
 
 
-def runtime_checks(ref, arch, version):
+def expected_upgrade_producers(inputs: dict[str, Any], version: str) -> dict[str, Any]:
+    """Return the diagnostic that the committed producer binding requires."""
+    producers = inputs.get("warning_producers")
+    if (
+        not isinstance(producers, list)
+        or any(
+            not isinstance(p, str) or not (VERSION.fullmatch(p) or SOURCE_BUILD_VERSION.fullmatch(p))
+            for p in producers
+        )
+        or len(set(producers)) != len(producers)
+    ):
+        raise ValueError("release inputs must declare an exact warning producer list")
+    if VERSION.fullmatch(version) and version_key(version)[0] >= 4:
+        if not producers or any(not VERSION.fullmatch(p) for p in producers):
+            raise ValueError("4.0 and later release tags require a warning producer binding to release tags")
+    return {
+        "version": version,
+        "warning_producers": producers,
+        "reviewed_import_producer": REVIEWED_IMPORT_PRODUCER,
+    }
+
+
+def check_upgrade_producers(reported: Any, expected: dict[str, Any]) -> None:
+    """Reject a missing or mismatched producer report."""
+    if reported != expected:
+        raise ValueError("runtime upgrade producers do not match committed release inputs")
+
+
+def runtime_checks(ref, arch, version, expected_producers):
     run("docker", "pull", "--platform", "linux/" + arch, ref)
     actual = run("docker", "image", "inspect", ref, "--format", "{{.Architecture}}").stdout.strip()
     if actual != arch:
@@ -189,6 +234,12 @@ def runtime_checks(ref, arch, version):
     reported = run("docker", "run", "--rm", "--network", "none", ref, "--version").stdout
     if not reported.startswith(f"dnsweaver {version} (built "):
         raise ValueError("image did not report the requested version")
+    diagnostic = run("docker", "run", "--rm", "--network", "none", ref, "upgrade", "producers").stdout
+    try:
+        producers = json.loads(diagnostic, object_pairs_hook=unique_evidence_object)
+    except json.JSONDecodeError as exc:
+        raise ValueError("image upgrade producers diagnostic is not JSON") from exc
+    check_upgrade_producers(producers, expected_producers)
     run("sh", "scripts/test-image-healthcheck.sh", ref)
     run("sh", "scripts/test-image-user.sh", ref)
     # Verify the actual kernel listener on each architecture, not just config
@@ -226,7 +277,8 @@ def runtime_checks(ref, arch, version):
         finally:
             if created:
                 run("docker", "rm", "-f", name, check=False)
-    return {"architecture": arch, "version": version, "health": "passed", "pending_provider_readiness": "passed", "loopback_and_network_opt_in": "passed", "user_override": "passed"}
+    return {"architecture": arch, "version": version, "health": "passed", "pending_provider_readiness": "passed",
+            "loopback_and_network_opt_in": "passed", "user_override": "passed", "upgrade_producers": producers}
 
 
 def linux_archive_name(version: str, arch: str) -> str:
@@ -278,7 +330,8 @@ def package_linux(ref: str, arch: str, version: str, directory: Path) -> dict[st
 
 def build(arch):
     sha, version = source_identity()
-    inputs = read_json(ROOT / "ci/release-inputs.json")
+    inputs = read_evidence_json(ROOT / "ci/release-inputs.json")
+    expected_producers = expected_upgrade_producers(inputs, version)
     native = run("docker", "info", "--format", "{{.Architecture}}").stdout.strip()
     if native not in {"amd64": ("amd64", "x86_64"), "arm64": ("arm64", "aarch64")}[arch]:
         raise ValueError("architecture qualification requires a native runner")
@@ -313,7 +366,7 @@ def build(arch):
     (directory / "manifest.private.json").write_bytes(manifest_bytes)
     (directory / "config.private.json").write_bytes(config_bytes)
     metadata = image_metadata(manifest_bytes, config_bytes, identity)
-    runtime = runtime_checks(ref, arch, version)
+    runtime = runtime_checks(ref, arch, version, expected_producers)
     native_archive = package_linux(ref, arch, version, directory)
     write_json(directory / "image.json", {"schema": 1, **identity,
         "inputs": inputs, "runtime": runtime, "metadata": metadata, "native_archive": native_archive})
@@ -403,7 +456,7 @@ def public_sbom(document: dict[str, Any], private_repo: str) -> dict[str, Any]:
 
 def scan(arch):
     directory = OUT / arch
-    image = read_json(directory / "image.json")
+    image = read_evidence_json(directory / "image.json")
     raw = directory / "scan.private.json"
     # A nonzero scanner exit is always fatal; the retained JSON alone cannot
     # establish completion. Existing reviewed ignores remain explicit inputs.
@@ -424,9 +477,11 @@ def scan(arch):
 
 
 def qualification(directory, source, version):
+    inputs = read_evidence_json(ROOT / "ci/release-inputs.json")
+    expected_producers = expected_upgrade_producers(inputs, version)
     records = []
     for arch in ARCHES:
-        record = read_json(directory / arch / "qualified.json")
+        record = read_evidence_json(directory / arch / "qualified.json")
         if record["source"] != source or record["version"] != version or record["arch"] != arch:
             raise ValueError("qualification belongs to another candidate")
         if not DIGEST.fullmatch(record["digest"]) or not record["image"].endswith("@" + record["digest"]):
@@ -435,8 +490,9 @@ def qualification(directory, source, version):
             raise ValueError("candidate checks did not pass")
         if record["runtime"]["architecture"] != arch or record["runtime"]["version"] != version:
             raise ValueError("runtime evidence belongs to another candidate")
-        if record["inputs"] != read_json(ROOT / "ci/release-inputs.json"):
+        if record["inputs"] != inputs:
             raise ValueError("build inputs differ from committed release inputs")
+        check_upgrade_producers(record["runtime"].get("upgrade_producers"), expected_producers)
         if record["scan"]["ignore_sha256"] != digest((ROOT / ".trivyignore").read_bytes()):
             raise ValueError("scan used a different exception policy")
         if record["scan"]["report_sha256"] != digest((directory / arch / "scan.private.json").read_bytes()):

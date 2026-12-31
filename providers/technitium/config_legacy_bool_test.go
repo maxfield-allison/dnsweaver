@@ -1,50 +1,62 @@
 package technitium
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-// These cases pin how dnsweaver 3.x reads AUTO_HTTPS_RECORDS: only "true" and
-// "1" are true, and every other spelling reads as false. 4.0 will read yes and
-// on as true; the startup warning tells operators before that happens.
-func TestLoadConfigFromMap_AutoHTTPSRecordsThreeXReading(t *testing.T) {
-	tests := []struct {
-		value string
-		want  bool
+func TestConfig_AutoHTTPSRecordsStrictReading(t *testing.T) {
+	const variable = "DNSWEAVER_TECH_AUTO_HTTPS_RECORDS"
+	const invalid = "misplaced-sensitive-value"
+	t.Setenv("DNSWEAVER_TECH_URL", "http://127.0.0.1:1")
+	t.Setenv("DNSWEAVER_TECH_TOKEN", "fixture-token")
+	t.Setenv("DNSWEAVER_TECH_ZONE", "example.test")
+	for _, tt := range []struct {
+		raw     string
+		want    bool
+		wantErr bool
 	}{
-		{"", true},
-		{"true", true},
-		{"TRUE", true},
-		{"1", true},
-		{"yes", false},
-		{"on", false},
-		{"false", false},
-		{"0", false},
-		{"ture", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.value, func(t *testing.T) {
-			cfg, err := LoadConfigFromMap("tech", map[string]string{"URL": "http://dns.example.com:5380", "TOKEN": "t", "ZONE": "example.com", "AUTO_HTTPS_RECORDS": tt.value})
-			if err != nil {
-				t.Fatalf("LoadConfigFromMap() error = %v", err)
+		{"", true, false},
+		{"true", true, false},
+		{"  TrUE ", true, false},
+		{"1", true, false},
+		{"yes", true, false},
+		{" On ", true, false},
+		{"false", false, false},
+		{"0", false, false},
+		{"no", false, false},
+		{" Off ", false, false},
+		{invalid, false, true},
+	} {
+		t.Run(tt.raw, func(t *testing.T) {
+			t.Setenv(variable, tt.raw)
+			mapped := map[string]string{
+				"URL":                "http://127.0.0.1:1",
+				"TOKEN":              "fixture-token",
+				"ZONE":               "example.test",
+				"AUTO_HTTPS_RECORDS": tt.raw,
 			}
-			if cfg.AutoHTTPSRecords != tt.want {
-				t.Errorf("AutoHTTPSRecords = %v for %q, want %v", cfg.AutoHTTPSRecords, tt.value, tt.want)
+			envCfg, envErr := LoadConfig("tech")
+			mapCfg, mapErr := LoadConfigFromMap("tech", mapped)
+
+			if tt.wantErr {
+				for _, result := range []struct {
+					err error
+					key string
+				}{{envErr, variable}, {mapErr, "AUTO_HTTPS_RECORDS"}} {
+					if result.err == nil || !strings.Contains(result.err.Error(), result.key+": invalid boolean") ||
+						strings.Contains(result.err.Error(), invalid) {
+						t.Errorf("expected redacted boolean error for %s", result.key)
+					}
+				}
+				return
+			}
+			if envErr != nil || mapErr != nil {
+				t.Fatalf("loader errors: environment = %v, map = %v", envErr, mapErr)
+			}
+			if envCfg.AutoHTTPSRecords != tt.want || mapCfg.AutoHTTPSRecords != tt.want {
+				t.Errorf("AutoHTTPSRecords: environment = %v, map = %v, want %v", envCfg.AutoHTTPSRecords, mapCfg.AutoHTTPSRecords, tt.want)
 			}
 		})
-	}
-}
-
-func TestLoadConfig_AutoHTTPSRecordsReadsTheEnvironmentLikeTheMap(t *testing.T) {
-	t.Setenv("DNSWEAVER_TECH_URL", "http://dns.example.com:5380")
-	t.Setenv("DNSWEAVER_TECH_TOKEN", "t")
-	t.Setenv("DNSWEAVER_TECH_ZONE", "example.com")
-	t.Setenv("DNSWEAVER_TECH_AUTO_HTTPS_RECORDS", "yes")
-
-	cfg, err := LoadConfig("tech")
-
-	if err != nil {
-		t.Fatalf("LoadConfig() error = %v", err)
-	}
-	if cfg.AutoHTTPSRecords {
-		t.Error("AutoHTTPSRecords = true for \"yes\", want false (the 3.x reading)")
 	}
 }

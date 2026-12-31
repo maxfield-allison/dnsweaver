@@ -8,7 +8,7 @@
 #   - Direct socket access is equivalent to root on the host (anyone who can talk
 #     to docker.sock can start a privileged container that mounts the host FS).
 #   - dnsweaver only needs to READ containers, events, info, and (in Swarm)
-#     services/tasks/networks. The proxy blocks everything else (create, exec,
+#     services. The proxy blocks everything else (create, exec,
 #     volumes, secrets, ...), so a compromise of dnsweaver cannot drive the
 #     Docker API to escape the container.
 #   - dnsweaver never touches the socket, so it keeps running as its unprivileged
@@ -32,12 +32,10 @@ services:
       # Grant only what dnsweaver needs (read-only). Everything else stays 0.
       CONTAINERS: 1   # list/inspect containers (standalone Docker)
       EVENTS: 1       # stream start/stop events (default on, listed for clarity)
-      INFO: 1         # dnsweaver queries /info at startup
+      INFO: 1         # dnsweaver reads /info in auto and swarm modes
       PING: 1         # health/connectivity check
       # Swarm-only endpoints — enable if dnsweaver runs against a Swarm manager:
       # SERVICES: 1
-      # TASKS: 1
-      # NETWORKS: 1
     volumes:
       # Read-only bind of the real socket. On Synology this is root-owned; the
       # proxy runs as root so it can read it. dnsweaver never sees this mount.

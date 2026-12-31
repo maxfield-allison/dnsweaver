@@ -417,6 +417,16 @@ func TestSanitizeURL_NoSensitiveParams(t *testing.T) {
 	}
 }
 
+func TestSanitizeURL_DropsUserInformation(t *testing.T) {
+	u, _ := url.Parse("https://admin:hunter2@dns.example.com/list?zone=test")
+	if result := sanitizeURL(u); result != "https://dns.example.com/list?zone=test" {
+		t.Errorf("sanitized URL = %q, want no user information", result)
+	}
+	if u.User == nil {
+		t.Error("the request's own URL lost its credentials")
+	}
+}
+
 func TestSanitizeURL_NilURL(t *testing.T) {
 	result := sanitizeURL(nil)
 	if result != "" {

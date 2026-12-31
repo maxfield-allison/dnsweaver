@@ -1,0 +1,1 @@
+On UniFi, pfSense and OPNsense, dnsweaver no longer treats a record as deleted when the provider answers a listing with "not found". The delete now fails and is tried again. On pfSense and OPNsense, a delete is also reported as failed when the resolver reload after it is answered with "not found", or when pfSense cannot write back the addresses that stay.

@@ -33,7 +33,7 @@ Response:
 curl http://localhost:8080/ready
 ```
 
-Returns `200 OK` when ready to process events, `503` otherwise.
+Returns `200 OK` when ready or degraded. Pending provider initialization can produce `degraded` while available providers continue to work. An unhealthy provider check returns `503`, which also applies before the first readiness result.
 
 Readiness is refreshed in the background every `DNSWEAVER_HEALTH_INTERVAL` (default `30s`), and each provider check gets its own `DNSWEAVER_HEALTH_TIMEOUT` (default `5s`). A failed check logs `health check failed` with the `elapsed` time and the `timeout`; raise the timeout when `elapsed` sits near it on a slow provider.
 
@@ -52,7 +52,7 @@ The equivalent environment settings are `DNSWEAVER_HEALTH_ADDRESS=0.0.0.0` and `
 
 ### Migrating from earlier releases
 
-Earlier releases listened on every interface. After upgrading, local container health checks continue to work, but published health ports, ServiceMonitor scrapes, load-balancer probes, and host-side `curl` commands no longer reach the listener by default. Prefer the bundled local exec probes. If remote metrics or health access is required, configure the explicit network listener and its network restriction together before upgrading.
+Releases before 3.0.0 listened on every interface. After upgrading from one of them, local container health checks continue to work, but published health ports, ServiceMonitor scrapes, load-balancer probes, and host-side `curl` commands no longer reach the listener by default. Prefer the bundled local exec probes. If remote metrics or health access is required, configure the explicit network listener and its network restriction together before upgrading.
 
 ## Prometheus Metrics
 
@@ -76,14 +76,18 @@ curl http://localhost:8080/metrics
 | `dnsweaver_reconciliation_duration_seconds` | Histogram | — | Duration of reconciliation cycles |
 | `dnsweaver_workloads_scanned` | Gauge | — | Workloads scanned in last reconciliation |
 | `dnsweaver_hostnames_discovered` | Gauge | — | Hostnames discovered in last reconciliation |
+| `dnsweaver_desired_record_members` | Gauge | — | Distinct provider-routed record members in last reconciliation |
+| `dnsweaver_records_unowned` | Gauge | `provider` | Distinct desired members that already exist at the provider without local ownership, as of the last reconciliation that could count them |
+
+The unowned gauge is available in managed and additive modes with ownership tracking enabled. In additive mode, a member needs durable ownership evidence because the mode can treat any match as managed. A provider with no unowned members reports zero. If dnsweaver can't read a provider, holds it, or has a failed write there, that provider keeps its previous sample and the others still update. A provider can also keep its previous sample while a wanted name there is held, for example after an unfinished change. Incomplete discovery leaves every sample as it was. Until the first count, the gauge is absent. In dry run the gauge uses observed rows and ownership, so a planned write does not affect the count.
 
 ### Record Operations
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `dnsweaver_records_created_total` | Counter | `provider` | Records created since startup |
-| `dnsweaver_records_deleted_total` | Counter | `provider` | Records deleted since startup |
-| `dnsweaver_records_skipped_total` | Counter | `reason` | Records skipped (already exist, filtered, etc.) |
+| `dnsweaver_records_created_total` | Counter | `provider` | Successful creates since startup. In dry-run mode it counts planned creates, so it is not proof of a write. |
+| `dnsweaver_records_deleted_total` | Counter | `provider` | Successful deletes since startup. In dry-run mode it counts planned deletes. |
+| `dnsweaver_records_skipped_total` | Counter | `reason` | Records skipped; `reason` is `no_provider` or the skip message, such as `record already exists` |
 | `dnsweaver_records_failed_total` | Counter | `provider`, `operation` | Failed record operations (create/delete/update) |
 
 ### Provider
@@ -98,11 +102,20 @@ curl http://localhost:8080/metrics
 | `dnsweaver_providers_ready` | Gauge | — | Number of providers ready |
 | `dnsweaver_providers_pending` | Gauge | — | Number of providers pending initialization |
 
+### Ownership Storage
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `dnsweaver_ownership_storage_mode` | Gauge | `provider`, `mode` | Effective [ownership storage](configuration/ownership.md) mode (1=enabled) |
+| `dnsweaver_ownership_state_valid` | Gauge | `provider` | Last ownership snapshot was complete and valid (1) or not (0) |
+| `dnsweaver_ownership_entries` | Gauge | `provider` | Committed compact ownership entries for this instance |
+| `dnsweaver_ownership_state_records` | Gauge | `provider` | Ownership TXT records observed for this instance |
+
 ### Source Discovery
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `dnsweaver_hostnames_extracted_total` | Counter | `source`, `method` | Hostnames extracted (source: traefik/dnsweaver/kubernetes, method: labels/files) |
+| `dnsweaver_hostnames_extracted_total` | Counter | `source`, `method` | Hostnames extracted (source: the source name, such as `traefik`, `dnsweaver` or `kubernetes`; method: labels/files) |
 | `dnsweaver_file_watcher_polls_total` | Counter | — | File discovery poll cycles |
 | `dnsweaver_file_watcher_changes_detected_total` | Counter | — | File discovery changes detected |
 
@@ -135,8 +148,12 @@ rate(dnsweaver_provider_api_requests_total{status="error"}[5m])
 histogram_quantile(0.95, rate(dnsweaver_provider_api_duration_seconds_bucket[5m]))
 
 # Reconciliation success rate
-rate(dnsweaver_reconciliations_total{status="success"}[5m])
-  / rate(dnsweaver_reconciliations_total[5m])
+(
+  sum without (status) (rate(dnsweaver_reconciliations_total{status="success"}[5m]))
+  or
+  0 * sum without (status) (rate(dnsweaver_reconciliations_total[5m]))
+)
+  / sum without (status) (rate(dnsweaver_reconciliations_total[5m]))
 
 # Hostname extraction rate by source
 rate(dnsweaver_hostnames_extracted_total[5m])
@@ -147,7 +164,7 @@ rate(dnsweaver_docker_events_processed_total[5m])
 
 ## Grafana Dashboard
 
-Import the community dashboard or create your own with these panels:
+Create a dashboard with these panels:
 
 ### Key Panels
 
@@ -207,12 +224,13 @@ Configure via `DNSWEAVER_LOG_FORMAT`:
 ```json
 {
   "time": "2024-01-15T10:30:00Z",
-  "level": "info",
-  "msg": "record created",
+  "level": "INFO",
+  "msg": "created record",
   "provider": "internal",
   "hostname": "app.example.com",
-  "record_type": "A",
-  "target": "192.0.2.100"
+  "type": "A",
+  "target": "192.0.2.100",
+  "ttl": 300
 }
 ```
 
@@ -220,7 +238,7 @@ Configure via `DNSWEAVER_LOG_FORMAT`:
 
 ```bash
 # View only errors
-docker logs dnsweaver 2>&1 | jq 'select(.level == "error")'
+docker logs dnsweaver 2>&1 | jq 'select(.level == "ERROR")'
 
 # View record changes
 docker logs dnsweaver 2>&1 | jq 'select(.msg | contains("record"))'
@@ -262,13 +280,23 @@ groups:
           summary: "dnsweaver provider API errors detected"
 
       - alert: DNSWeaverNoReconciliation
-        expr: increase(dnsweaver_reconciliations_total[10m]) == 0
+        expr: sum without (status) (increase(dnsweaver_reconciliations_total[10m])) == 0
         for: 15m
         labels:
           severity: warning
         annotations:
           summary: "dnsweaver reconciliation not running"
+
+      - alert: DNSWeaverUnownedRecords
+        expr: dnsweaver_records_unowned > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Desired records without dnsweaver ownership on {{ $labels.provider }}"
 ```
+
+The stalled-reconciliation rule checks for a scrape target whose reconciliation counter has stopped increasing across all statuses. It requires existing counter samples. The `DNSWeaverDown` rule covers scrape failures.
 
 ## Docker Health Check
 
@@ -372,5 +400,5 @@ Debug mode logs:
 - Every Docker event received
 - Hostname extraction from labels
 - Provider matching decisions
-- API requests/responses
+- API requests from the Cloudflare, Technitium, OVH and UniFi providers
 - Reconciliation details

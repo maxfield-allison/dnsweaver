@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/maxfield-allison/dnsweaver/internal/settings"
+	"github.com/maxfield-allison/dnsweaver/pkg/ownedfile"
 )
 
 // DefaultTTL is the default TTL for dnsmasq DNS records.
@@ -17,11 +18,16 @@ const DefaultTTL = 300
 // DefaultConfigDir is the default directory for dnsmasq configuration files.
 const DefaultConfigDir = "/etc/dnsmasq.d"
 
-// DefaultConfigFile is the default filename for dnsweaver-managed records.
-const DefaultConfigFile = "dnsweaver.conf"
+// LegacyConfigFile is the shared file name dnsweaver 3.x wrote to by default.
+// It is not the default any more: dnsweaver 4 writes a file of its own,
+// named by OwnedFileName, and leaves a file by this name alone.
+const LegacyConfigFile = "dnsweaver.conf"
 
-// DefaultReloadCommand is the default command to reload dnsmasq configuration.
-const DefaultReloadCommand = "systemctl reload dnsmasq"
+// OwnedFileName is the file an instance writes when CONFIG_FILE is not set:
+// one per dnsweaver instance, so two instances never share a file.
+func OwnedFileName(instanceID string) string {
+	return "dnsweaver-" + ownedfile.Owner(instanceID) + ".conf"
+}
 
 // DefaultSSHStrictHostKey is the default for SSH host key verification.
 // Verification is on by default (fail closed): a remote SSH instance must
@@ -32,10 +38,14 @@ const DefaultSSHStrictHostKey = true
 // Config holds dnsmasq-specific configuration.
 type Config struct {
 	ConfigDir     string // Directory for config files (e.g., /etc/dnsmasq.d)
-	ConfigFile    string // Filename for dnsweaver records (e.g., dnsweaver.conf)
-	ReloadCommand string // Command to reload dnsmasq (e.g., "systemctl reload dnsmasq")
+	ConfigFile    string // Filename for dnsweaver records; empty means OwnedFileName(InstanceID)
+	ReloadCommand string // Operator-confirmed command to activate the managed file
 	Zone          string // DNS zone for record filtering (optional)
 	TTL           int    // Record TTL (for consistency with other providers)
+
+	// InstanceID is the dnsweaver instance that owns the managed file. The
+	// provider factory sets it; it is not read from the environment here.
+	InstanceID string
 
 	// SSH configuration for remote dnsmasq management (optional)
 	SSHHost     string // SSH host (e.g., "pihole.local" or "192.168.1.100")
@@ -55,12 +65,6 @@ func (c *Config) Validate() error {
 
 	if c.ConfigDir == "" {
 		errs = append(errs, "CONFIG_DIR is required")
-	}
-	if c.ConfigFile == "" {
-		errs = append(errs, "CONFIG_FILE is required")
-	}
-	if c.ReloadCommand == "" {
-		errs = append(errs, "RELOAD_COMMAND is required")
 	}
 	if c.TTL < 0 {
 		errs = append(errs, "TTL must be non-negative")
@@ -98,9 +102,18 @@ func (c *Config) IsSSHEnabled() bool {
 	return c.SSHHost != "" || c.SSHUser != "" || c.SSHKeyFile != "" || c.SSHPassword != ""
 }
 
+// ManagedFile returns the name of the file dnsweaver writes: CONFIG_FILE when
+// it is set, otherwise the file owned by this instance.
+func (c *Config) ManagedFile() string {
+	if c.ConfigFile != "" {
+		return c.ConfigFile
+	}
+	return OwnedFileName(c.InstanceID)
+}
+
 // ConfigFilePath returns the full path to the dnsweaver config file.
 func (c *Config) ConfigFilePath() string {
-	return c.ConfigDir + "/" + c.ConfigFile
+	return c.ConfigDir + "/" + c.ManagedFile()
 }
 
 // LoadConfig loads dnsmasq configuration from environment variables.
@@ -111,8 +124,9 @@ func (c *Config) ConfigFilePath() string {
 //
 // Supported settings:
 //   - CONFIG_DIR: Directory for config files (default: /etc/dnsmasq.d)
-//   - CONFIG_FILE: Filename for dnsweaver records (default: dnsweaver.conf)
-//   - RELOAD_COMMAND: Command to reload dnsmasq (default: systemctl reload dnsmasq)
+//   - CONFIG_FILE: Filename for dnsweaver records (default: dnsweaver-<instance ID>.conf, or
+//     dnsweaver-default.conf when no instance ID is set)
+//   - RELOAD_COMMAND: Repeatable activation command (required for writes)
 //   - ZONE: DNS zone for record filtering (optional)
 //   - TTL: Record TTL (optional, default: 300)
 //   - SSH_HOST: Remote SSH host (optional, for remote management)
@@ -127,8 +141,8 @@ func LoadConfig(instanceName string) (*Config, error) {
 
 	config := &Config{
 		ConfigDir:         getEnvWithDefault(prefix+"CONFIG_DIR", DefaultConfigDir),
-		ConfigFile:        getEnvWithDefault(prefix+"CONFIG_FILE", DefaultConfigFile),
-		ReloadCommand:     getEnvWithDefault(prefix+"RELOAD_COMMAND", DefaultReloadCommand),
+		ConfigFile:        getEnv(prefix + "CONFIG_FILE"),
+		ReloadCommand:     strings.TrimSpace(getEnv(prefix + "RELOAD_COMMAND")),
 		Zone:              getEnv(prefix + "ZONE"),
 		TTL:               DefaultTTL,
 		SSHHost:           getEnv(prefix + "SSH_HOST"),
@@ -139,7 +153,7 @@ func LoadConfig(instanceName string) (*Config, error) {
 	}
 
 	strictVar := settings.SSHStrictHostKeyChecking.EnvName(prefix)
-	strictHostKey, err := settings.SSHStrictHostKeyChecking.Read(strictVar, getEnv(strictVar), DefaultSSHStrictHostKey)
+	strictHostKey, err := settings.SSHStrictHostKeyChecking.ReadStrict(strictVar, getEnv(strictVar), DefaultSSHStrictHostKey)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}
@@ -176,14 +190,14 @@ func LoadConfig(instanceName string) (*Config, error) {
 // This is used by the provider registry to create instances from
 // configuration that was already parsed from environment variables.
 //
-// Required keys: CONFIG_DIR, CONFIG_FILE, RELOAD_COMMAND
+// CONFIG_FILE defaults to the file this instance owns. RELOAD_COMMAND has no default.
 // Optional keys: ZONE, TTL, SSH_HOST, SSH_PORT, SSH_USER, SSH_KEY_FILE, SSH_PASSWORD,
 // SSH_KNOWN_HOSTS_FILE, SSH_STRICT_HOST_KEY_CHECKING
 func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Config, error) {
 	config := &Config{
 		ConfigDir:         getMapWithDefault(configMap, "CONFIG_DIR", DefaultConfigDir),
-		ConfigFile:        getMapWithDefault(configMap, "CONFIG_FILE", DefaultConfigFile),
-		ReloadCommand:     getMapWithDefault(configMap, "RELOAD_COMMAND", DefaultReloadCommand),
+		ConfigFile:        configMap["CONFIG_FILE"],
+		ReloadCommand:     strings.TrimSpace(configMap["RELOAD_COMMAND"]),
 		Zone:              configMap["ZONE"],
 		TTL:               DefaultTTL,
 		SSHHost:           configMap["SSH_HOST"],
@@ -193,7 +207,7 @@ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Confi
 		SSHKnownHostsFile: configMap["SSH_KNOWN_HOSTS_FILE"],
 	}
 
-	strictHostKey, err := settings.SSHStrictHostKeyChecking.Read(settings.SSHStrictHostKeyChecking.Name, configMap[settings.SSHStrictHostKeyChecking.Name], DefaultSSHStrictHostKey)
+	strictHostKey, err := settings.SSHStrictHostKeyChecking.ReadStrict(settings.SSHStrictHostKeyChecking.Name, configMap[settings.SSHStrictHostKeyChecking.Name], DefaultSSHStrictHostKey)
 	if err != nil {
 		return nil, fmt.Errorf("configuration for %s: %w", instanceName, err)
 	}

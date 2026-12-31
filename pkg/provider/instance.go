@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -91,6 +92,9 @@ type ProviderInstance struct {
 	// AdoptExistingAllowOverrides permits workload-controlled adopt=true hints
 	// to enable adoption for this provider.
 	AdoptExistingAllowOverrides bool
+
+	// RequireSelection routes only claims that explicitly name this instance.
+	RequireSelection bool
 
 	// InstanceID is the unique identifier for the dnsweaver instance.
 	// Used for multi-instance coordination to scope ownership records.
@@ -217,8 +221,268 @@ func (pi *ProviderInstance) CreateRecordWithValues(ctx context.Context, hostname
 		Metadata: metadata,
 	}
 
+	_, err := pi.CreateMember(ctx, record, false)
+	return err
+}
+
+// InsertionReporter distinguishes insertion from a successful, idempotent no-op.
+// A normal Create result alone does not establish who wrote the record.
+type InsertionReporter interface {
+	CreateWithOutcome(context.Context, Record) (bool, error)
+}
+
+// InsertionProvenance says how a backend proves that dnsweaver wrote a record
+// it later wants to delete. The kinds differ in what the proof is, so a gate
+// that accepts one must not be read as accepting another.
+type InsertionProvenance int
+
+const (
+	// ProvenanceNone means the backend can prove nothing about who wrote a record.
+	ProvenanceNone InsertionProvenance = iota
+	// ProvenanceConditional means one atomic, conditional write reports whether it
+	// inserted the record (DNS UPDATE prerequisites, a Route 53 change batch).
+	ProvenanceConditional
+	// ProvenanceRow means each row carries a marker or an identifier dnsweaver
+	// persists, and creating a row never modifies an existing one.
+	ProvenanceRow
+	// ProvenanceContainer means dnsweaver writes to a file or list that it alone
+	// owns, so everything inside is ours by construction.
+	ProvenanceContainer
+)
+
+// String returns the kind's name for logs and tables.
+func (k InsertionProvenance) String() string {
+	switch k {
+	case ProvenanceNone:
+		return "none"
+	case ProvenanceConditional:
+		return "conditional"
+	case ProvenanceRow:
+		return "row"
+	case ProvenanceContainer:
+		return "container"
+	default:
+		return "unknown"
+	}
+}
+
+// ProvesOwnership reports whether the kind lets dnsweaver delete a record
+// without a separate ownership claim. A conditional write proves the first
+// insertion only; the claim stored beside it is what authorizes a delete.
+func (k InsertionProvenance) ProvesOwnership() bool {
+	return k == ProvenanceRow || k == ProvenanceContainer
+}
+
+// OwnedMemberLister is implemented by a backend that can list every member this
+// instance owns: everything in the container only this instance writes to, or
+// the rows that carry this instance's marker or a persisted row ID. The
+// reconciler uses the list after a restart, when no in-memory record of what
+// this process wrote exists. It treats a member as owned only when this list
+// names it and InsertionProvenanceFor declares row or container provenance,
+// and it never infers ownership from a matching type and target.
+//
+// ListOwnedMembers must return only members this instance owns, with hostnames
+// as written. An error means the answer is unknown; the reconciler then
+// suspends removals for that backend in the cycle.
+type OwnedMemberLister interface {
+	ListOwnedMembers(context.Context) ([]Record, error)
+}
+
+// OwnedMemberPreviewer lists owned members like OwnedMemberLister without
+// changing any saved proof, for a dry run.
+type OwnedMemberPreviewer interface {
+	PreviewOwnedMembers(context.Context) ([]Record, error)
+}
+
+// InsertionChecker is implemented by a backend that refuses some records for a
+// reason only its server knows. The reconciler asks before it removes the
+// answer a new record replaces, so a refusal costs nothing.
+type InsertionChecker interface {
+	// CheckInsertion returns the error CreateWithOutcome would return for the
+	// record's content. It never writes.
+	CheckInsertion(context.Context, Record) error
+	// RestoreMember inserts without that check. It puts back an answer this
+	// instance removed a moment ago, and reports like CreateWithOutcome.
+	RestoreMember(context.Context, Record) (bool, error)
+}
+
+// OwnedMemberAdopter is implemented by a backend whose Delete removes only
+// members its own saved proof names. A member an earlier release wrote has a
+// TXT claim and no such proof, so the reconciler has the backend save one
+// before it retires the claim.
+//
+// AdoptOwnedMember saves proof for exactly this member. The caller must already
+// be entitled to delete it: matching content is not authority. It returns nil
+// when the proof exists or the member is gone, and ErrConflict when the backend
+// no longer holds the member as given or holds it more than once.
+type OwnedMemberAdopter interface {
+	AdoptOwnedMember(context.Context, Record) error
+}
+
+// OwnershipProofMove reports a move of ownership proof. Blocked means a claim
+// was refused by hold and nothing moved; Pending counts records whose proof is
+// not yet where the configuration wants it.
+type OwnershipProofMove struct {
+	Pending int
+	Blocked bool
+}
+
+// OwnershipProofMover is implemented by a backend that can keep ownership either
+// in TXT claims or in its own rows, as its configuration selects.
+//
+// MoveOwnershipProof moves this instance's existing proof to the selected place
+// and never gives a record an owner it did not have. It asks hold about every
+// TXT claim before it moves anything, and with apply false it only reports. An
+// error means the present proof could not be read or cannot be used in the
+// selected mode, so the caller must not write to the backend.
+type OwnershipProofMover interface {
+	MoveOwnershipProof(ctx context.Context, hold func(claim string) bool, apply bool) (OwnershipProofMove, error)
+}
+
+// MoveOwnershipProof forwards to an OwnershipProofMover backend. Every other
+// backend has one place for its proof and nothing to move.
+func (pi *ProviderInstance) MoveOwnershipProof(ctx context.Context, hold func(claim string) bool, apply bool) (OwnershipProofMove, error) {
+	mover, ok := pi.backend().(OwnershipProofMover)
+	if !ok {
+		return OwnershipProofMove{}, nil
+	}
+	return mover.MoveOwnershipProof(ctx, hold, apply)
+}
+
+// lacksTXTOwnership reports a backend that cannot hold TXT claims. One that was
+// configured to keep its proof elsewhere is not such a backend.
+func (pi *ProviderInstance) lacksTXTOwnership() bool {
+	_, chosen := pi.backend().(OwnershipProofMover)
+	return !chosen && !pi.Provider.Capabilities().SupportsOwnershipTXT
+}
+
+// backend returns the provider under any ownership storage wrapper. The wrapper
+// does not forward the optional interfaces about a backend's own proof.
+func (pi *ProviderInstance) backend() Provider {
+	backend := pi.Provider
+	for {
+		compact, ok := backend.(*CompactOwnershipProvider)
+		if !ok {
+			return backend
+		}
+		backend = compact.Unwrap()
+	}
+}
+
+// RetainsOrphans reports whether the backend requires reconciliation to keep
+// orphaned records and their ownership markers.
+func (pi *ProviderInstance) RetainsOrphans() bool {
+	reporter, ok := pi.backend().(interface{ RetainsOrphans() bool })
+	return ok && reporter.RetainsOrphans()
+}
+
+// AdoptOwnedMember saves the backend's own proof for a member the caller may
+// delete. A backend that needs none does nothing.
+func (pi *ProviderInstance) AdoptOwnedMember(ctx context.Context, record Record) error {
+	adopter, ok := pi.backend().(OwnedMemberAdopter)
+	if !ok {
+		return nil
+	}
+	return adopter.AdoptOwnedMember(ctx, record)
+}
+
+// PreviewOwnedMembers is ListOwnedMembers for a dry run: a backend that keeps
+// saved proof answers without changing it.
+func (pi *ProviderInstance) PreviewOwnedMembers(ctx context.Context) (members []Record, listed bool, err error) {
+	previewer, ok := pi.backend().(OwnedMemberPreviewer)
+	if !ok {
+		return pi.ListOwnedMembers(ctx)
+	}
+	members, err = previewer.PreviewOwnedMembers(ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	return members, true, nil
+}
+
+// ListOwnedMembers returns the members the backend lists as owned by this
+// instance. listed is false when the backend does not implement
+// OwnedMemberLister, which is not an error: such a backend has no owned set.
+func (pi *ProviderInstance) ListOwnedMembers(ctx context.Context) (members []Record, listed bool, err error) {
+	lister, ok := pi.backend().(OwnedMemberLister)
+	if !ok {
+		return nil, false, nil
+	}
+	members, err = lister.ListOwnedMembers(ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	return members, true, nil
+}
+
+// InsertionCapability opts a configured backend and record type into first
+// logical-member insertion reporting. It must be safe to ask before any write.
+// Implementing InsertionReporter alone does not establish this capability.
+// InsertionProvenanceFor names the proof the backend offers for the type and
+// must not be ProvenanceNone when CanConfirmInsertionFor is true.
+type InsertionCapability interface {
+	InsertionReporter
+	CanConfirmInsertionFor(RecordType) bool
+	InsertionProvenanceFor(RecordType) InsertionProvenance
+}
+
+// ErrInsertionUnsupported means the operation was held before writing.
+var ErrInsertionUnsupported = errors.New("provider cannot confirm first insertion for this record type; retaining existing records")
+
+// CanConfirmInsertionFor checks the configured backend and the data record.
+func (pi *ProviderInstance) CanConfirmInsertionFor(record Record) bool {
+	return !pi.RequiresAtomicMemberOwnership() && insertionReporterFor(pi.Provider, record) != nil
+}
+
+// InsertionProvenanceFor reports the proof this instance has that it wrote the
+// record: the paired-write path for atomic backends, otherwise the backend's
+// own declaration. It never contacts the backend.
+func (pi *ProviderInstance) InsertionProvenanceFor(record Record) InsertionProvenance {
+	if pi.RequiresAtomicMemberOwnership() {
+		if pi.CanConfirmOwnedInsertionFor(record.Type) {
+			return ProvenanceConditional
+		}
+		return ProvenanceNone
+	}
+	reporter, ok := insertionReporterFor(pi.Provider, record).(InsertionCapability)
+	if !ok {
+		return ProvenanceNone
+	}
+	return reporter.InsertionProvenanceFor(record.Type)
+}
+
+func insertionReporterFor(backend Provider, record Record) InsertionReporter {
+	reporter, ok := backend.(InsertionCapability)
+	if !ok || IsOwnershipStateRecord(record.Hostname) ||
+		(record.Type == RecordTypeTXT && IsOwnershipRecord(record.Hostname)) ||
+		!reporter.CanConfirmInsertionFor(record.Type) ||
+		reporter.InsertionProvenanceFor(record.Type) == ProvenanceNone {
+		return nil
+	}
+	return reporter
+}
+
+// CreateMember reports whether the backend confirmed inserting this member.
+// When confirmation is required, an unqualified backend is never called.
+func (pi *ProviderInstance) CreateMember(ctx context.Context, record Record, confirm bool) (bool, error) {
+	if err := pi.ValidateWorkloadName(record.Hostname); err != nil {
+		return false, err
+	}
+	if pi.RequiresAtomicMemberOwnership() {
+		return false, ErrAtomicOwnershipRequired
+	}
 	start := time.Now()
-	err := pi.Provider.Create(ctx, record)
+	var inserted bool
+	var err error
+	if confirm {
+		reporter := insertionReporterFor(pi.Provider, record)
+		if reporter == nil {
+			return false, ErrInsertionUnsupported
+		}
+		inserted, err = reporter.CreateWithOutcome(ctx, record)
+	} else {
+		err = pi.Provider.Create(ctx, record)
+	}
 	duration := time.Since(start).Seconds()
 
 	status := statusSuccess
@@ -229,7 +493,425 @@ func (pi *ProviderInstance) CreateRecordWithValues(ctx context.Context, hostname
 	metrics.ProviderAPIRequestsTotal.WithLabelValues(pi.Name(), "create", status).Inc()
 	metrics.ProviderAPIDuration.WithLabelValues(pi.Name(), "create").Observe(duration)
 
+	return inserted && err == nil, err
+}
+
+// CheckInsertion asks an InsertionChecker backend about the record. Every other
+// backend answers when the record is created.
+func (pi *ProviderInstance) CheckInsertion(ctx context.Context, record Record) error {
+	checker, ok := pi.backend().(InsertionChecker)
+	if !ok {
+		return nil
+	}
+	return checker.CheckInsertion(ctx, record)
+}
+
+// RestoreMember puts back a member this instance removed and reports whether
+// the backend confirmed inserting it.
+func (pi *ProviderInstance) RestoreMember(ctx context.Context, record Record) (bool, error) {
+	checker, ok := pi.backend().(InsertionChecker)
+	if !ok || !pi.CanConfirmInsertionFor(record) {
+		return pi.CreateMember(ctx, record, true)
+	}
+	start := time.Now()
+	inserted, err := checker.RestoreMember(ctx, record)
+	status := statusSuccess
+	if err != nil {
+		status = statusError
+	}
+	metrics.ProviderAPIRequestsTotal.WithLabelValues(pi.Name(), "create", status).Inc()
+	metrics.ProviderAPIDuration.WithLabelValues(pi.Name(), "create").Observe(time.Since(start).Seconds())
+	return inserted && err == nil, err
+}
+
+// AtomicOwnedMember is the optional provider contract for mutating a data
+// member and its exact versioned TXT claim in one checked operation.
+// Create returns true only when it inserted both. False with no error means
+// the backend confirmed both were already present. A foreign or conflicting
+// claim must return an error. Delete must verify the supplied claim before
+// removing the member and claim together, preserving unrelated records.
+type AtomicOwnedMember interface {
+	CreateOwnedMember(ctx context.Context, member, claim Record) (bool, error)
+	DeleteOwnedMember(ctx context.Context, member, claim Record) error
+}
+
+// PairedWriter is the optional contract of a backend that can add a data member
+// together with its ownership claim, and remove both together, in one
+// conditional message. Either both records change or neither does.
+//
+// It differs from AtomicOwnedMember: the reconciler keeps its ordinary path and
+// uses this one only for the first insertion of a member and for the deletion
+// of a member whose exact claim it holds. PairedRetargeter adds the change of a
+// CNAME target. Everything else, adoption, sharing, other updates and claims in
+// other layouts, stays on the generic operations.
+type PairedWriter interface {
+	// CanWritePairedMember reports, without contacting the backend, whether the
+	// configured transport and ownership layout can write this type as a pair.
+	CanWritePairedMember(RecordType) bool
+	// CreatePairedMember inserts the member and claim together and reports
+	// whether this call inserted them. An answer without the claim is an
+	// ErrConflict and nothing is written. This owner's own claim without its
+	// answer is repaired by adding the answer, on condition that the claim is
+	// still present.
+	CreatePairedMember(ctx context.Context, member, claim Record) (bool, error)
+	// DeletePairedMember removes the member and the exact claim together, and
+	// refuses with ErrConflict when either changed since it was read.
+	DeletePairedMember(ctx context.Context, member, claim Record) error
+}
+
+// CanWritePaired checks that this instance can add or remove the record and its
+// claim as one write.
+func (pi *ProviderInstance) CanWritePaired(record Record) bool {
+	writer, ok := pi.Provider.(PairedWriter)
+	return ok && !pi.RequiresAtomicMemberOwnership() && strings.TrimSpace(pi.InstanceID) != "" &&
+		!IsOwnershipStateRecord(record.Hostname) && !IsOwnershipRecord(record.Hostname) &&
+		writer.CanWritePairedMember(record.Type)
+}
+
+// PairedClaim builds the claim that would be written with the member. The
+// second result is false when the claim cannot be expressed canonically, and
+// the caller then uses the generic two-step path.
+func (pi *ProviderInstance) PairedClaim(member Record, metadata map[string]string) (Record, bool) {
+	if !pi.CanWritePaired(member) {
+		return Record{}, false
+	}
+	claim, err := pi.OwnedMemberClaim(member, metadata)
+	return claim, err == nil
+}
+
+// CreateMemberPaired writes the member and its claim together and reports
+// whether this call inserted them. Build the claim with PairedClaim.
+func (pi *ProviderInstance) CreateMemberPaired(ctx context.Context, member, claim Record) (bool, error) {
+	writer, ok := pi.Provider.(PairedWriter)
+	if !ok || !pi.CanWritePaired(member) {
+		return false, ErrInsertionUnsupported
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, member, claim); err != nil {
+		return false, err
+	}
+	start := time.Now()
+	inserted, err := writer.CreatePairedMember(ctx, member, claim)
+	pi.observeAtomicMemberOperation("create", start, err)
+	return inserted && err == nil, err
+}
+
+// CanDeletePaired checks that the observed claim is exactly the canonical claim
+// this instance would have written for the member, so a conditional deletion
+// can name it. A claim in any other form is withdrawn by the generic path.
+func (pi *ProviderInstance) CanDeletePaired(member, claim Record) bool {
+	return pi.CanWritePaired(member) && validateAtomicMemberClaim(pi.InstanceID, member, claim) == nil
+}
+
+// DeleteMemberPaired removes the member and the observed claim together.
+func (pi *ProviderInstance) DeleteMemberPaired(ctx context.Context, member, claim Record) error {
+	writer, ok := pi.Provider.(PairedWriter)
+	if !ok || !pi.CanDeletePaired(member, claim) {
+		return ErrInsertionUnsupported
+	}
+	start := time.Now()
+	err := writer.DeletePairedMember(ctx, member, claim)
+	pi.observeAtomicMemberOperation("delete", start, err)
 	return err
+}
+
+// PairedRetargeter is the optional contract of a PairedWriter that can change
+// the target of a CNAME and replace its claim in one write. The name answers
+// throughout, and a refused write leaves the old target with its old claim.
+type PairedRetargeter interface {
+	PairedWriter
+	// RetargetPairedMember refuses with ErrConflict when the old record or its
+	// exact claim changed since it was read.
+	RetargetPairedMember(ctx context.Context, old, oldClaim, desired, claim Record) error
+}
+
+// CanRetargetPaired checks that RetargetMemberPaired can move this exact claim.
+func (pi *ProviderInstance) CanRetargetPaired(old, oldClaim, desired Record) bool {
+	_, ok := pi.backend().(PairedRetargeter)
+	return ok && old.Type == RecordTypeCNAME && desired.Type == old.Type &&
+		pi.CanDeletePaired(old, oldClaim) && pi.CanWritePaired(desired)
+}
+
+// RetargetMemberPaired changes a CNAME target together with its claim. Build
+// the new claim with PairedClaim.
+func (pi *ProviderInstance) RetargetMemberPaired(ctx context.Context, old, oldClaim, desired, claim Record) error {
+	writer, ok := pi.Provider.(PairedRetargeter)
+	if !ok || !pi.CanRetargetPaired(old, oldClaim, desired) {
+		return ErrInsertionUnsupported
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, desired, claim); err != nil {
+		return err
+	}
+	start := time.Now()
+	err := writer.RetargetPairedMember(ctx, old, oldClaim, desired, claim)
+	pi.observeAtomicMemberOperation("update", start, err)
+	return err
+}
+
+// AtomicInsertionCapability qualifies paired insertion for a configured owner
+// and data type. The capability check must not contact the backend.
+type AtomicInsertionCapability interface {
+	AtomicOwnedMember
+	CanConfirmOwnedInsertionFor(owner string, recordType RecordType) bool
+}
+
+// CanConfirmOwnedInsertionFor checks that the instance uses the legacy wrapper
+// to submit an atomic data member and its exact claim for the configured owner.
+func (pi *ProviderInstance) CanConfirmOwnedInsertionFor(recordType RecordType) bool {
+	wrapped, ok := pi.Provider.(*CompactOwnershipProvider)
+	if !ok || !wrapped.legacy || pi.InstanceID == "" || wrapped.owner != pi.InstanceID ||
+		!wrapped.Capabilities().SupportsOwnershipTXT {
+		return false
+	}
+	backend, ok := wrapped.Unwrap().(AtomicInsertionCapability)
+	return ok && backend.CanConfirmOwnedInsertionFor(pi.InstanceID, recordType)
+}
+
+// AtomicOwnedMemberReplacement replaces an exact old pair with a new pair.
+// The data member can be unchanged when only its claim needs updating.
+type AtomicOwnedMemberReplacement interface {
+	ReplaceOwnedMember(ctx context.Context, oldMember, oldClaim, newMember, newClaim Record) error
+}
+
+// ProspectiveOwnedMemberValidator checks a new atomic pair against backend
+// constraints without reading or writing provider state.
+type ProspectiveOwnedMemberValidator interface {
+	ValidateProspectiveOwnedMember(member, claim Record) error
+}
+
+// OwnedMemberCanonicalizer returns the provider's stable spelling for a
+// logical DNS member when constructing prospective ownership claims.
+type OwnedMemberCanonicalizer interface {
+	CanonicalizeOwnedMember(member Record) (Record, error)
+}
+
+// ErrAtomicOwnershipUnsupported means the configured backend cannot perform
+// an atomic member and claim operation.
+var ErrAtomicOwnershipUnsupported = errors.New("provider does not support atomic member ownership in this configuration")
+
+// ErrAtomicOwnershipRequired means the caller must supply the data and claim together.
+var ErrAtomicOwnershipRequired = errors.New("provider requires an atomic DNS member and ownership claim operation")
+
+// RequiresAtomicMemberOwnership identifies an atomic backend even when its
+// configured ownership layout cannot forward the operation.
+func (pi *ProviderInstance) RequiresAtomicMemberOwnership() bool {
+	backend := pi.Provider
+	for {
+		wrapped, ok := backend.(*CompactOwnershipProvider)
+		if !ok {
+			_, atomic := backend.(AtomicOwnedMember)
+			return atomic
+		}
+		backend = wrapped.Unwrap()
+	}
+}
+
+// SupportsAtomicMemberOwnership checks the layout without contacting the backend.
+func (pi *ProviderInstance) SupportsAtomicMemberOwnership() bool {
+	if !pi.RequiresAtomicMemberOwnership() || !pi.Provider.Capabilities().SupportsOwnershipTXT ||
+		strings.TrimSpace(pi.InstanceID) == "" {
+		return false
+	}
+	backend := pi.Provider
+	for {
+		wrapped, ok := backend.(*CompactOwnershipProvider)
+		if !ok {
+			return true
+		}
+		if !wrapped.legacy || wrapped.owner != pi.InstanceID {
+			return false
+		}
+		backend = wrapped.Unwrap()
+	}
+}
+
+// CanReplaceOwnedMember checks that the configured backend supports paired replacement.
+func (pi *ProviderInstance) CanReplaceOwnedMember() bool {
+	if !pi.SupportsAtomicMemberOwnership() {
+		return false
+	}
+	backend := pi.Provider
+	for {
+		if _, ok := backend.(AtomicOwnedMemberReplacement); !ok {
+			return false
+		}
+		wrapped, ok := backend.(*CompactOwnershipProvider)
+		if !ok {
+			return true
+		}
+		backend = wrapped.Unwrap()
+	}
+}
+
+// ValidateProspectiveOwnedMember checks a candidate pair for dry-run. Only
+// constraints available locally are checked.
+func (pi *ProviderInstance) ValidateProspectiveOwnedMember(member, claim Record) error {
+	if !pi.SupportsAtomicMemberOwnership() {
+		return ErrAtomicOwnershipUnsupported
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, member, claim); err != nil {
+		return err
+	}
+	backend := pi.Provider
+	for {
+		wrapped, ok := backend.(*CompactOwnershipProvider)
+		if !ok {
+			break
+		}
+		backend = wrapped.Unwrap()
+	}
+	if validator, ok := backend.(ProspectiveOwnedMemberValidator); ok {
+		return validator.ValidateProspectiveOwnedMember(member, claim)
+	}
+	return nil
+}
+
+// CreateOwnedMember creates the member and its versioned claim together and
+// reports whether both were inserted. The instance ID must be stable across
+// reconciliation and restarts.
+func (pi *ProviderInstance) CreateOwnedMember(ctx context.Context, member Record, metadata map[string]string) (bool, error) {
+	if _, ok := pi.Provider.(AtomicOwnedMember); !ok {
+		return false, ErrAtomicOwnershipUnsupported
+	}
+	claim, err := pi.OwnedMemberClaim(member, metadata)
+	if err != nil {
+		return false, err
+	}
+	return pi.CreateOwnedMemberWithClaim(ctx, member, claim)
+}
+
+// CreateOwnedMemberWithClaim validates and submits the supplied candidate pair.
+func (pi *ProviderInstance) CreateOwnedMemberWithClaim(ctx context.Context, member, claim Record) (bool, error) {
+	backend, ok := pi.Provider.(AtomicOwnedMember)
+	if !ok {
+		return false, ErrAtomicOwnershipUnsupported
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, member, claim); err != nil {
+		return false, err
+	}
+	start := time.Now()
+	inserted, err := backend.CreateOwnedMember(ctx, member, claim)
+	pi.observeAtomicMemberOperation("create", start, err)
+	return inserted && err == nil, err
+}
+
+// DeleteOwnedMember removes the member and the claim rebuilt from its metadata.
+// When the observed claim is available, pass its exact value to
+// DeleteOwnedMemberWithClaim.
+func (pi *ProviderInstance) DeleteOwnedMember(ctx context.Context, member Record, metadata map[string]string) error {
+	if _, ok := pi.Provider.(AtomicOwnedMember); !ok {
+		return ErrAtomicOwnershipUnsupported
+	}
+	claim, err := pi.OwnedMemberClaim(member, metadata)
+	if err != nil {
+		return err
+	}
+	return pi.DeleteOwnedMemberWithClaim(ctx, member, claim)
+}
+
+// DeleteOwnedMemberWithClaim uses the claim as observed in provider inventory.
+func (pi *ProviderInstance) DeleteOwnedMemberWithClaim(ctx context.Context, member, claim Record) error {
+	backend, ok := pi.Provider.(AtomicOwnedMember)
+	if !ok {
+		return ErrAtomicOwnershipUnsupported
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, member, claim); err != nil {
+		return err
+	}
+	start := time.Now()
+	err := backend.DeleteOwnedMember(ctx, member, claim)
+	pi.observeAtomicMemberOperation("delete", start, err)
+	return err
+}
+
+// ReplaceOwnedMember validates both pairs before forwarding the replacement.
+func (pi *ProviderInstance) ReplaceOwnedMember(ctx context.Context, oldMember, oldClaim, newMember, newClaim Record) error {
+	backend, ok := pi.Provider.(AtomicOwnedMemberReplacement)
+	if !ok || !pi.CanReplaceOwnedMember() {
+		return ErrAtomicOwnershipUnsupported
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, oldMember, oldClaim); err != nil {
+		return err
+	}
+	if err := validateAtomicMemberClaim(pi.InstanceID, newMember, newClaim); err != nil {
+		return err
+	}
+	if normalizeOwnershipName(oldMember.Hostname) != normalizeOwnershipName(newMember.Hostname) {
+		return fmt.Errorf("%w: atomic replacement requires the same hostname", ErrOwnershipState)
+	}
+	start := time.Now()
+	err := backend.ReplaceOwnedMember(ctx, oldMember, oldClaim, newMember, newClaim)
+	pi.observeAtomicMemberOperation("update", start, err)
+	return err
+}
+
+// OwnedMemberClaim builds the checked versioned claim for a prospective write.
+func (pi *ProviderInstance) OwnedMemberClaim(member Record, metadata map[string]string) (Record, error) {
+	for key, value := range metadata {
+		if key == "" || strings.ContainsAny(key, ",=\r\n") || strings.ContainsAny(value, "\r\n") {
+			return Record{}, fmt.Errorf("%w: invalid atomic claim metadata", ErrOwnershipState)
+		}
+	}
+	claimMember := member
+	backend := pi.Provider
+	for {
+		wrapped, ok := backend.(*CompactOwnershipProvider)
+		if !ok {
+			break
+		}
+		backend = wrapped.Unwrap()
+	}
+	if canonicalizer, ok := backend.(OwnedMemberCanonicalizer); ok {
+		var err error
+		claimMember, err = canonicalizer.CanonicalizeOwnedMember(member)
+		if err != nil {
+			return Record{}, err
+		}
+	}
+	claim := MemberOwnershipRecord(member.Hostname, pi.TTL, pi.InstanceID, claimMember, metadata)
+	if err := validateAtomicMemberClaim(pi.InstanceID, member, claim); err != nil {
+		return Record{}, err
+	}
+	// A comma in a setting is part of its value, unless what follows reads as a
+	// setting of its own.
+	_, _, _, written := ParseMemberOwnershipValue(claim.Target) //nolint:dogsled // the claim was checked above; only its settings matter here
+	for key, value := range written {
+		if wanted, exists := metadata[key]; !exists || wanted != value {
+			return Record{}, fmt.Errorf("%w: invalid atomic claim metadata", ErrOwnershipState)
+		}
+	}
+	return claim, nil
+}
+
+func (pi *ProviderInstance) observeAtomicMemberOperation(operation string, start time.Time, err error) {
+	if errors.Is(err, ErrAtomicOwnershipUnsupported) {
+		return
+	}
+	status := statusSuccess
+	if err != nil {
+		status = statusError
+	}
+	metrics.ProviderAPIRequestsTotal.WithLabelValues(pi.Name(), operation, status).Inc()
+	metrics.ProviderAPIDuration.WithLabelValues(pi.Name(), operation).Observe(time.Since(start).Seconds())
+}
+
+func validateAtomicMemberClaim(owner string, member, claim Record) error {
+	if strings.TrimSpace(owner) == "" {
+		return fmt.Errorf("%w: atomic ownership requires a nonempty instance ID", ErrOwnershipState)
+	}
+	name := normalizeOwnershipName(member.Hostname)
+	claimName := normalizeOwnershipName(claim.Hostname)
+	if IsOwnershipStateRecord(name) || IsOwnershipRecord(name) {
+		return fmt.Errorf("%w: atomic ownership requires a data member", ErrOwnershipState)
+	}
+	if claim.Type != RecordTypeTXT || claimName != OwnershipRecordName(name) ||
+		!validOwnershipName(claimName) || !MatchesMemberOwnership(claim.Target, owner, member) {
+		return fmt.Errorf("%w: expected an exact versioned TXT claim for the member and owner", ErrOwnershipState)
+	}
+	_, _, claimed, metadata := ParseMemberOwnershipValue(claim.Target)
+	if strings.Contains(claim.Target, ",=") || claim.Target != MakeMemberOwnershipValue(owner, *claimed, metadata) {
+		return fmt.Errorf("%w: expected a canonical member ownership claim", ErrOwnershipState)
+	}
+	return nil
 }
 
 // DeleteRecord removes the DNS record for the given hostname.
@@ -239,26 +921,20 @@ func (pi *ProviderInstance) DeleteRecord(ctx context.Context, hostname string) e
 		Type:     pi.RecordType,
 		Target:   pi.EffectiveTarget(),
 	}
-
-	start := time.Now()
-	err := pi.Provider.Delete(ctx, record)
-	duration := time.Since(start).Seconds()
-
-	status := statusSuccess
-	if err != nil {
-		status = statusError
-	}
-
-	metrics.ProviderAPIRequestsTotal.WithLabelValues(pi.Name(), "delete", status).Inc()
-	metrics.ProviderAPIDuration.WithLabelValues(pi.Name(), "delete").Observe(duration)
-
-	return err
+	return pi.DeleteMember(ctx, record)
 }
 
 // CanUpdateInPlace reports whether updating this record type avoids a
 // delete-and-create fallback.
 func (pi *ProviderInstance) CanUpdateInPlace(recordType RecordType) bool {
-	return canUpdateInPlace(pi.Provider, recordType)
+	return !pi.RequiresAtomicMemberOwnership() && canUpdateInPlace(pi.Provider, recordType)
+}
+
+// CanConfirmCNAMEUpdate requires a checked replacement of the exact old
+// CNAME. A native updater alone does not prove who changed the answer.
+func (pi *ProviderInstance) CanConfirmCNAMEUpdate() bool {
+	reporter, ok := pi.backend().(interface{ CanConfirmCNAMEUpdate() bool })
+	return ok && pi.CanUpdateInPlace(RecordTypeCNAME) && reporter.CanConfirmCNAMEUpdate()
 }
 
 func canUpdateInPlace(p Provider, recordType RecordType) bool {
@@ -278,10 +954,13 @@ func canUpdateInPlace(p Provider, recordType RecordType) bool {
 // This should be used when only the target, TTL, or SRV data has changed and
 // we want to avoid the brief DNS gap that delete+create would cause.
 func (pi *ProviderInstance) UpdateRecord(ctx context.Context, existing, desired Record) error {
+	if pi.RequiresAtomicMemberOwnership() {
+		return ErrAtomicOwnershipRequired
+	}
 	// Check if provider implements native update
 	if updater, ok := pi.Provider.(Updater); ok {
 		start := time.Now()
-		err := updater.Update(ctx, existing, desired)
+		err := pi.TrackWrites(ctx, func(ctx context.Context) error { return updater.Update(ctx, existing, desired) })
 		duration := time.Since(start).Seconds()
 
 		status := statusSuccess
@@ -359,7 +1038,7 @@ func (pi *ProviderInstance) GetExistingRecords(ctx context.Context, hostname str
 	var matching []Record
 	for _, r := range allRecords {
 		// Case-insensitive hostname comparison per RFC 1035 Section 2.3.3
-		if strings.EqualFold(r.Hostname, hostname) {
+		if strings.EqualFold(strings.TrimSuffix(r.Hostname, "."), strings.TrimSuffix(hostname, ".")) {
 			switch r.Type {
 			case RecordTypeA, RecordTypeAAAA, RecordTypeCNAME, RecordTypeSRV, RecordTypeHTTPS, RecordTypeMX, RecordTypeNS:
 				matching = append(matching, r)
@@ -381,27 +1060,17 @@ func (pi *ProviderInstance) DeleteRecordByTarget(ctx context.Context, hostname s
 		Type:     recordType,
 		Target:   target,
 	}
-
-	start := time.Now()
-	err := pi.Provider.Delete(ctx, record)
-	duration := time.Since(start).Seconds()
-
-	status := statusSuccess
-	if err != nil {
-		status = statusError
-	}
-
-	metrics.ProviderAPIRequestsTotal.WithLabelValues(pi.Name(), "delete", status).Inc()
-	metrics.ProviderAPIDuration.WithLabelValues(pi.Name(), "delete").Observe(duration)
-
-	return err
+	return pi.DeleteMember(ctx, record)
 }
 
 // DeleteMember removes the exact provider record supplied by a List snapshot,
 // preserving provider IDs and type-specific identity fields.
 func (pi *ProviderInstance) DeleteMember(ctx context.Context, record Record) error {
+	if pi.RequiresAtomicMemberOwnership() {
+		return ErrAtomicOwnershipRequired
+	}
 	start := time.Now()
-	err := pi.Provider.Delete(ctx, record)
+	err := pi.TrackWrites(ctx, func(ctx context.Context) error { return pi.Provider.Delete(ctx, record) })
 	duration := time.Since(start).Seconds()
 
 	status := statusSuccess
@@ -423,20 +1092,7 @@ func (pi *ProviderInstance) DeleteSRVRecord(ctx context.Context, hostname string
 		Target:   target,
 		SRV:      srvData,
 	}
-
-	start := time.Now()
-	err := pi.Provider.Delete(ctx, record)
-	duration := time.Since(start).Seconds()
-
-	status := statusSuccess
-	if err != nil {
-		status = statusError
-	}
-
-	metrics.ProviderAPIRequestsTotal.WithLabelValues(pi.Name(), "delete", status).Inc()
-	metrics.ProviderAPIDuration.WithLabelValues(pi.Name(), "delete").Observe(duration)
-
-	return err
+	return pi.DeleteMember(ctx, record)
 }
 
 // CreateOwnershipRecord creates a TXT record to mark ownership of a hostname.
@@ -444,6 +1100,9 @@ func (pi *ProviderInstance) DeleteSRVRecord(ctx context.Context, hostname string
 // the instance ID when configured for multi-instance coordination.
 // If metadata is non-nil, it is serialized into the TXT value for persistence.
 func (pi *ProviderInstance) CreateOwnershipRecord(ctx context.Context, hostname string, metadata map[string]string) error {
+	if pi.RequiresAtomicMemberOwnership() {
+		return ErrAtomicOwnershipRequired
+	}
 	record := OwnershipRecord(hostname, pi.TTL, pi.InstanceID, metadata)
 
 	start := time.Now()
@@ -468,6 +1127,9 @@ func (pi *ProviderInstance) CreateOwnershipRecord(ctx context.Context, hostname 
 // CreateMemberOwnershipRecord creates a versioned TXT marker for one logical
 // DNS record member.
 func (pi *ProviderInstance) CreateMemberOwnershipRecord(ctx context.Context, member Record, metadata map[string]string) error {
+	if pi.RequiresAtomicMemberOwnership() {
+		return ErrAtomicOwnershipRequired
+	}
 	record := MemberOwnershipRecord(member.Hostname, pi.TTL, pi.InstanceID, member, metadata)
 
 	start := time.Now()
@@ -489,6 +1151,9 @@ func (pi *ProviderInstance) CreateMemberOwnershipRecord(ctx context.Context, mem
 
 // DeleteOwnershipRecord removes the TXT ownership record for a hostname.
 func (pi *ProviderInstance) DeleteOwnershipRecord(ctx context.Context, hostname string) error {
+	if pi.RequiresAtomicMemberOwnership() {
+		return ErrAtomicOwnershipRequired
+	}
 	record := OwnershipRecord(hostname, pi.TTL, pi.InstanceID, nil)
 
 	start := time.Now()
@@ -509,6 +1174,9 @@ func (pi *ProviderInstance) DeleteOwnershipRecord(ctx context.Context, hostname 
 // DeleteMemberOwnershipRecord deletes the exact TXT marker for one logical DNS
 // record member, leaving markers for sibling values unchanged.
 func (pi *ProviderInstance) DeleteMemberOwnershipRecord(ctx context.Context, member Record, metadata map[string]string) error {
+	if pi.RequiresAtomicMemberOwnership() {
+		return ErrAtomicOwnershipRequired
+	}
 	record := MemberOwnershipRecord(member.Hostname, pi.TTL, pi.InstanceID, member, metadata)
 
 	start := time.Now()
@@ -618,7 +1286,7 @@ func (pi *ProviderInstance) RecoverOwnedMembers(ctx context.Context) ([]Recovere
 // RecoverOwnedHostnames scans the provider for ownership TXT records and returns
 // the list of hostnames (with metadata) that this dnsweaver instance previously
 // created. In multi-instance mode, only records matching this instance's ID are
-// recovered. This is used on startup to recover state and enable orphan cleanup.
+// recovered. This is used on startup to seed the reconciler's known hostnames.
 func (pi *ProviderInstance) RecoverOwnedHostnames(ctx context.Context) ([]RecoveredHostname, error) {
 	start := time.Now()
 	records, err := pi.Provider.List(ctx)
@@ -715,6 +1383,9 @@ type ProviderInstanceConfig struct {
 	// AdoptExistingAllowOverrides permits workload-controlled adopt=true hints
 	// to enable adoption for this provider.
 	AdoptExistingAllowOverrides bool
+
+	// RequireSelection routes only claims that explicitly name this instance.
+	RequireSelection bool
 
 	// Domains is a list of glob patterns for matching hostnames.
 	// At least one is required.

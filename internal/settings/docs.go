@@ -48,6 +48,12 @@ func (s *Spec) defaultText() string {
 // keeps the current value for an unrecognized one keeps whatever the config
 // file set, so its text does not say "the default stays" (see AuditStandalone).
 func (s *Spec) legacyDocsText() string {
+	if s.NewInFourZero {
+		return "Introduced in 4.0."
+	}
+	if s == UseTLS {
+		return "Ignored by stock 3.x. Some downstream builds use this switch."
+	}
 	if s == TLSSkipVerify || s == InsecureSkipVerify {
 		return "Accepts the 4.0 spellings. If the effective value is invalid, `--validate` warns and can succeed. At startup, dnsweaver queues the affected provider for retry."
 	}

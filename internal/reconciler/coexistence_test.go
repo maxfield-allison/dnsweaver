@@ -79,20 +79,22 @@ func TestTypesConflict(t *testing.T) {
 // record it writes. That record must not block later reconciles of the address
 // record it accompanies — issue #165, where the stale target was never updated
 // and a WARN was logged on every interval.
-func TestEnsureRecord_CompanionHTTPSDoesNotBlockUpdate(t *testing.T) {
+func TestReconcileClaim_CompanionHTTPSDoesNotBlockAddressChange(t *testing.T) {
 	r, cache, mock := newCoexistenceReconciler(t, provider.RecordTypeA, "10.0.0.1",
 		provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "10.0.0.99", TTL: 300},
 		provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeHTTPS, Target: ".", TTL: 300},
-		ownershipTXT("app.example.com"),
+		memberOwnershipTXT("app.example.com", "10.0.0.99"),
 	)
 
-	actions := r.ensureRecord(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
+	actions := r.reconcileClaim(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
 
-	if len(actions) != 1 {
-		t.Fatalf("expected 1 action, got %d", len(actions))
+	if len(actions) != 2 || actions[0].Type != ActionCreate || actions[1].Type != ActionDelete {
+		t.Fatalf("expected the new address created and the old one deleted, got %+v", actions)
 	}
-	if actions[0].Type != ActionUpdate || actions[0].Status != StatusSuccess {
-		t.Fatalf("expected a successful update, got %v/%v (%s)", actions[0].Type, actions[0].Status, actions[0].Error)
+	for _, action := range actions {
+		if action.Status != StatusSuccess {
+			t.Fatalf("expected success, got %v (%s)", action.Status, action.Error)
+		}
 	}
 
 	for _, deleted := range mock.GetDeleted() {
@@ -104,13 +106,13 @@ func TestEnsureRecord_CompanionHTTPSDoesNotBlockUpdate(t *testing.T) {
 
 // Dual-stack: an AAAA instance and an A instance share every hostname, and
 // neither may treat the other's record as a conflict.
-func TestEnsureRecord_DualStackCoexists(t *testing.T) {
+func TestReconcileClaim_DualStackCoexists(t *testing.T) {
 	r, cache, _ := newCoexistenceReconciler(t, provider.RecordTypeAAAA, "2001:db8::1",
 		provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "10.0.0.1", TTL: 300},
 		provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeHTTPS, Target: ".", TTL: 300},
 	)
 
-	actions := r.ensureRecord(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
+	actions := r.reconcileClaim(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
 
 	if len(actions) != 1 {
 		t.Fatalf("expected 1 action, got %d", len(actions))
@@ -121,12 +123,12 @@ func TestEnsureRecord_DualStackCoexists(t *testing.T) {
 }
 
 // An existing CNAME still blocks address records: that conflict is real.
-func TestEnsureRecord_ExistingCNAMEStillConflicts(t *testing.T) {
+func TestReconcileClaim_ExistingCNAMEStillConflicts(t *testing.T) {
 	r, cache, _ := newCoexistenceReconciler(t, provider.RecordTypeA, "10.0.0.1",
 		provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeCNAME, Target: "proxy.example.com", TTL: 300},
 	)
 
-	actions := r.ensureRecord(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
+	actions := r.reconcileClaim(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
 
 	if len(actions) != 1 {
 		t.Fatalf("expected 1 action, got %d", len(actions))
@@ -138,12 +140,12 @@ func TestEnsureRecord_ExistingCNAMEStillConflicts(t *testing.T) {
 
 // A desired CNAME is exclusive, so any pre-existing record blocks it — including
 // an HTTPS record left behind by an older dnsweaver release.
-func TestEnsureRecord_DesiredCNAMEConflictsWithHTTPS(t *testing.T) {
+func TestReconcileClaim_DesiredCNAMEConflictsWithHTTPS(t *testing.T) {
 	r, cache, _ := newCoexistenceReconciler(t, provider.RecordTypeCNAME, "proxy.example.com",
 		provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeHTTPS, Target: ".", TTL: 300},
 	)
 
-	actions := r.ensureRecord(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
+	actions := r.reconcileClaim(context.Background(), &source.Hostname{Name: "app.example.com", Source: "test"}, cache)
 
 	if len(actions) != 1 {
 		t.Fatalf("expected 1 action, got %d", len(actions))
@@ -155,10 +157,10 @@ func TestEnsureRecord_DesiredCNAMEConflictsWithHTTPS(t *testing.T) {
 
 // A CNAME whose target is the hostname itself is a resolution loop; it must be
 // skipped rather than retried against the provider every interval.
-func TestEnsureRecord_SkipsSelfReferentialCNAME(t *testing.T) {
+func TestReconcileClaim_SkipsSelfReferentialCNAME(t *testing.T) {
 	r, cache, mock := newCoexistenceReconciler(t, provider.RecordTypeCNAME, "proxy.example.com")
 
-	actions := r.ensureRecord(context.Background(), &source.Hostname{Name: "proxy.example.com", Source: "test"}, cache)
+	actions := r.reconcileClaim(context.Background(), &source.Hostname{Name: "proxy.example.com", Source: "test"}, cache)
 
 	if len(actions) != 1 {
 		t.Fatalf("expected 1 action, got %d", len(actions))

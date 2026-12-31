@@ -45,13 +45,20 @@ workflow:
   image: golang:1.26.12-alpine3.24
   cache:
     key:
-      prefix: "go-1.26.12"
+      prefix: "go-1.26.12-bounded"
       files: [go.sum]
     paths: [.cache/go/pkg/mod, .cache/go/bin, .cache/go-build, .cache/golangci-lint]
   before_script:
     - export PATH="$GOPATH/bin:$PATH"
     - apk add --no-cache git
     - go mod download
+  after_script:
+    # Every job saves the shared cache again with its own output added.
+    - |
+      for dir in .cache/go-build .cache/golangci-lint; do
+        size=$(du -sm "$dir" 2>/dev/null | cut -f1)
+        if [ "${size:-0}" -gt 3072 ]; then echo "emptying $dir ($size MB)"; rm -rf "$dir"; fi
+      done
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Validate

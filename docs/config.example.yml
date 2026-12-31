@@ -35,9 +35,10 @@
 #    Example: provider "my-dns" → DNSWEAVER_MY_DNS_TOKEN
 #
 # Secret fields supporting _FILE suffix:
-#   TOKEN, API_KEY, AUTH_TOKEN, PASSWORD, TSIG_SECRET, SSH_PASSWORD
+#   TOKEN, API_KEY, API_SECRET, AUTH_TOKEN, PASSWORD, SSH_PASSWORD, TSIG_SECRET,
+#   DNSUPDATE_TSIG_SECRET, APPLICATION_KEY, APPLICATION_SECRET, CONSUMER_KEY
 #
-# Non-secret fields (env var override only, no _FILE):
+# Non-secret fields, for example (env var override only, no _FILE):
 #   URL, ZONE, ZONE_ID, API_EMAIL, TARGET, TTL, MODE, ADOPT_EXISTING,
 #   ADOPT_EXISTING_ALLOW_OVERRIDES
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -60,6 +61,7 @@ reconciler:
 # Multi-instance coordination
 # Unique identifier for this dnsweaver instance (for shared zone management)
 # instance_id: ""          # e.g., "node-1", "k8s-prod" (1-63 chars, alphanumeric/hyphens/dots)
+# claim_untagged_records: false # When first setting instance_id, transfer markers for still-desired answers.
 
 # Docker connection settings
 docker:
@@ -70,12 +72,13 @@ docker:
 # "docker" (default) — Docker/Swarm only
 # "kubernetes" — Kubernetes only
 # "both" — Docker and Kubernetes simultaneously
+# "none" — No container runtime; use the Proxmox, Incus, Caddy API or file sources
 platform: docker
 
 # Kubernetes settings (only used when platform is "kubernetes" or "both")
 kubernetes:
   # kubeconfig: ""            # Path to kubeconfig; empty = in-cluster
-  # namespaces: ""            # Comma-separated namespace filter; empty = all
+  # namespaces: []            # List of namespaces to watch; empty = all
   watch_ingress: true         # networking.k8s.io/v1 Ingress resources
   watch_ingressroute: true    # traefik.io/v1alpha1 IngressRoute CRDs
   watch_httproute: true       # gateway.networking.k8s.io/v1 HTTPRoute CRDs
@@ -92,7 +95,8 @@ server:
   interval: 30s  # How often readiness checks run
 
 # Hostname sources
-# Order matters: first source with matching hostname wins
+# When sources claim the same hostname, a claim with record options beats a
+# bare one; among bare claims the first is kept.
 sources:
   # Traefik source with optional file-based discovery
   - name: traefik
@@ -101,7 +105,7 @@ sources:
         - /config/traefik/dynamic
       pattern: "*.yml"
       poll_interval: 60s
-      watch_method: auto  # auto, inotify, or poll
+      watch_method: auto  # accepted but unused; files are always polled
 
   # Native dnsweaver labels (no additional config needed)
   - name: dnsweaver
@@ -159,7 +163,7 @@ providers:
     config:
       url: http://pihole.example.com
       access_mode: api        # api (default) or file
-      token: ${PIHOLE_TOKEN}
+      password: ${PIHOLE_PASSWORD}
 
   # Webhook provider for custom integrations
   - name: custom
@@ -200,8 +204,8 @@ providers:
   #   target: 192.168.1.1
   #   config:
   #     config_dir: /etc/dnsmasq.d
-  #     config_file: dnsweaver.conf
-  #     reload_command: systemctl reload dnsmasq
+  #     # config_file defaults to dnsweaver-<instance ID>.conf
+  #     reload_command: /usr/local/sbin/apply-dnsmasq-config  # required for writes
   #     zone: lan.example.com
 
 # Advanced: Using regex for domain matching

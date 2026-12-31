@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -117,8 +118,7 @@ func TestSafetyNoTXTComparerUsesLiveMemory(t *testing.T) {
 	}
 }
 
-// Stale ownership markers remain a characterized backend limitation.
-func TestSafetyStaleMarkerCanReclaimExactManualRecreation(t *testing.T) {
+func TestSafetyMarkerFailureHoldsAnswerBeforeDeletion(t *testing.T) {
 	old := provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.10", TTL: 300}
 	marker := safetyMarker(old)
 	r, m, set, cache := setTestHarness(t, provider.ModeManaged, setTestCapabilities(true, false), []provider.Record{old, marker}, hintedA(old.Hostname, old.Target))
@@ -129,19 +129,14 @@ func TestSafetyStaleMarkerCanReclaimExactManualRecreation(t *testing.T) {
 		}
 		return nil
 	}
-	r.reconcileDesiredSet(context.Background(), set, cache, nil)
-	safetyRecords(t, m, marker)
-	m.AddRecord(old)
-	m.deleteFn = nil
-	cache = newRecordCache(context.Background(), r.providers, quietLogger())
-	if !r.mayDeleteMember(set.Instance, old, cache, nil, false) {
-		t.Fatal("stale marker behavior changed; review the backend limitation expectation")
+	actions := r.reconcileDesiredSet(t.Context(), set, cache, nil)
+	if len(actions) != 1 || actions[0].Status != StatusFailed || len(m.GetDeleted()) != 0 {
+		t.Fatalf("failed marker withdrawal must be visible without data writes: %+v", actions)
 	}
-	r.reconcileDesiredSet(context.Background(), set, cache, nil)
-	safetyRecords(t, m)
+	safetyRecords(t, m, old, marker)
 }
 
-func TestSafetyCrossTypeFailureMatrix(t *testing.T) {
+func TestSafetyReplacementFailureMatrix(t *testing.T) {
 	for _, transition := range []struct {
 		from, to string
 		old, new []string
@@ -150,6 +145,7 @@ func TestSafetyCrossTypeFailureMatrix(t *testing.T) {
 		{"AAAA", "CNAME", []string{"2001:db8::10", "2001:db8::11"}, []string{"new.example.com"}},
 		{"CNAME", "A", []string{"old.example.com"}, []string{"192.0.2.10", "192.0.2.11"}},
 		{"CNAME", "AAAA", []string{"old.example.com"}, []string{"2001:db8::10", "2001:db8::11"}},
+		{"CNAME", "CNAME", []string{"old.example.com"}, []string{"new.example.com"}},
 	} {
 		for _, mode := range []provider.OperationalMode{provider.ModeManaged, provider.ModeAuthoritative, provider.ModeAdditive} {
 			for _, restart := range []bool{false, true} {
@@ -187,6 +183,50 @@ func TestSafetyCrossTypeFailureMatrix(t *testing.T) {
 	}
 }
 
+func TestSafetyCrossTypeKnownForeignClaimKeepsEveryOldMember(t *testing.T) {
+	first := provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.10", TTL: 300}
+	second := provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.11", TTL: 300}
+	records := []provider.Record{
+		first,
+		second,
+		provider.MemberOwnershipRecord(first.Hostname, 300, "test-instance", first, nil),
+		provider.MemberOwnershipRecord(second.Hostname, 300, "test-instance", second, nil),
+		provider.MemberOwnershipRecord(second.Hostname, 300, "another-instance", second, nil),
+	}
+	r, backend, set, cache := setTestHarness(t, provider.ModeManaged, setTestCapabilities(true, false),
+		records, safetyClaim("CNAME", "new.example.com"))
+	actions := r.reconcileDesiredSet(t.Context(), set, cache, nil)
+	if len(actions) != 1 || actions[0].Status != StatusFailed || len(backend.GetDeleted()) != 0 || len(backend.GetCreated()) != 0 {
+		t.Fatalf("known foreign claim must hold the complete replacement before writes: %+v", actions)
+	}
+	safetyRecords(t, backend, records...)
+}
+
+type failedPostMarkerRead struct{ *testMockProvider }
+
+func (p failedPostMarkerRead) List(ctx context.Context) ([]provider.Record, error) {
+	if len(p.GetDeleted()) != 0 {
+		return nil, errors.New("ownership readback unavailable")
+	}
+	return p.testMockProvider.List(ctx)
+}
+
+func TestSafetyCrossTypeReadbackFailureRetainsLaterClaim(t *testing.T) {
+	first := provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.10", TTL: 300}
+	second := provider.Record{Hostname: "app.example.com", Type: provider.RecordTypeA, Target: "192.0.2.11", TTL: 300}
+	firstClaim := provider.MemberOwnershipRecord(first.Hostname, 300, "test-instance", first, nil)
+	secondClaim := provider.MemberOwnershipRecord(second.Hostname, 300, "test-instance", second, nil)
+	r, backend, set, cache := setTestHarness(t, provider.ModeManaged, setTestCapabilities(true, false),
+		[]provider.Record{first, second, firstClaim, secondClaim}, safetyClaim("CNAME", "new.example.com"))
+	set.Instance.Provider = failedPostMarkerRead{backend}
+	actions := r.reconcileDesiredSet(t.Context(), set, cache, nil)
+	if len(actions) != 1 || actions[0].Status != StatusFailed || len(backend.GetDeleted()) != 1 ||
+		!provider.SameRecordMember(backend.GetDeleted()[0], firstClaim) || len(backend.GetCreated()) != 0 {
+		t.Fatalf("failed first readback must stop before retiring the next claim: %+v", actions)
+	}
+	safetyRecords(t, backend, first, second, secondClaim)
+}
+
 func TestSafetyTXTLegacyAndCacheMiss(t *testing.T) {
 	for _, mode := range []provider.OperationalMode{provider.ModeManaged, provider.ModeAuthoritative, provider.ModeAdditive} {
 		for _, adopt := range []bool{false, true} {
@@ -199,11 +239,11 @@ func TestSafetyTXTLegacyAndCacheMiss(t *testing.T) {
 					if !cached {
 						cache = nil
 					}
-					r.ensureRecordForProvider(context.Background(), claim, set.Instance, cache)
+					r.reconcileClaim(context.Background(), claim, cache)
 					desired := set.Members[0].Record
 					safetyRecords(t, m, manual, desired, safetyMarker(desired))
 					// Repeat through the public single-host entry point's no-cache path.
-					r.ensureRecordForProvider(context.Background(), claim, set.Instance, nil)
+					r.reconcileClaim(context.Background(), claim, nil)
 					safetyRecords(t, m, manual, desired, safetyMarker(desired))
 				})
 			}
@@ -236,11 +276,11 @@ func TestSafetyTXTMatchingForeignAndLegacyMarkers(t *testing.T) {
 }
 
 func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
-	for _, failure := range []string{"old-delete", "restore", "new-delete", "new-marker-delete", "new-marker-create"} {
+	for _, failure := range []string{"old-delete", "restore", "new-delete", "new-delete-refused", "new-marker-delete", "new-marker-create"} {
 		t.Run(failure, func(t *testing.T) {
 			from, to := "A", "CNAME"
 			oldTargets, newTargets := []string{"192.0.2.10", "192.0.2.11"}, []string{"new.example.com"}
-			if failure == "new-delete" || failure == "new-marker-delete" {
+			if strings.HasPrefix(failure, "new-delete") || failure == "new-marker-delete" {
 				from, to = "CNAME", "A"
 				oldTargets = []string{"old.example.com"}
 				newTargets = []string{"192.0.2.10", "192.0.2.11"}
@@ -259,7 +299,14 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 				s.hostnames = append(s.hostnames, *safetyClaim(to, target))
 			}
 			m.createFn = func(_ context.Context, rec provider.Record) error {
-				if failure == "new-marker-create" && provider.IsOwnershipRecord(rec.Hostname) {
+				if failure == "new-marker-create" && provider.MatchesMemberOwnership(rec.Target, "test-instance",
+					provider.Record{Type: provider.RecordType(to), Target: newTargets[0]}) {
+					// A compact ownership backend can queue repair following
+					// this same marker failure.
+					instance := r.providers.All()[0]
+					answer := desiredRecordForClaim(&s.hostnames[0], instance)
+					key := memberOwnershipRepairKey{provider.IdentityOf(instance.Provider), recordKey(answer)}
+					r.pendingMemberOwnership = map[memberOwnershipRepairKey]memberOwnershipRepair{key: {Instance: instance, Record: answer}}
 					return errors.New("new marker rejected")
 				}
 				if failure != "new-marker-create" && string(rec.Type) == to && rec.Target == newTargets[len(newTargets)-1] {
@@ -274,8 +321,13 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 				if failure == "old-delete" && rec.Target == oldTargets[len(oldTargets)-1] {
 					return errors.New("old delete rejected")
 				}
-				if failure == "new-delete" && string(rec.Type) == to {
-					return errors.New("new delete rejected")
+				if string(rec.Type) == to {
+					switch failure {
+					case "new-delete":
+						return provider.OutcomeUnknown(errors.New("connection reset"))
+					case "new-delete-refused":
+						return errors.New("new delete rejected")
+					}
 				}
 				if failure == "new-marker-delete" && provider.MatchesMemberOwnership(rec.Target, "test-instance", provider.Record{Type: provider.RecordTypeA, Target: newTargets[0]}) {
 					return errors.New("new marker delete rejected")
@@ -291,6 +343,9 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 			}
 			if failure == "old-delete" || failure == "new-marker-create" {
 				safetyRecords(t, m, before...)
+				if len(r.pendingMemberOwnership) != 0 {
+					t.Fatal("rollback retained ownership repair authority")
+				}
 				return
 			}
 			if len(r.pendingReplacements) != 1 {
@@ -320,6 +375,17 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 				t.Fatalf("partial discovery ran pending recovery: writes %d -> %d, pending %d", writes, got, len(r.pendingReplacements))
 			}
 			incomplete.SetListError(nil)
+			if failure == "new-delete" {
+				held := safetyReconcile(t, r)
+				if !held.HasErrors() || len(m.GetCreated())+len(m.GetDeleted()) != writes {
+					t.Fatalf("an uncertain rollback delete was replayed: %+v", held.Actions)
+				}
+				// Simulate an operator resolving the ambiguous replacement.
+				rec := desiredRecordForClaim(&s.hostnames[0], r.providers.All()[0])
+				if err := m.Delete(t.Context(), rec); err != nil {
+					t.Fatal(err)
+				}
+			}
 			result, err = r.Reconcile(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -349,7 +415,7 @@ func TestSafetyCrossTypeRecoveryFailures(t *testing.T) {
 	}
 }
 
-func TestSafetyPartialDiscoveryDefersCNAMEFallbackUpdate(t *testing.T) {
+func TestSafetyCNAMEReplacementWaitsForCompleteDiscovery(t *testing.T) {
 	old := safetyClaim("CNAME", "old.example.com")
 	next := safetyClaim("CNAME", "new.example.com")
 	src := newTestMockSource("native", *old)
@@ -372,7 +438,7 @@ func TestSafetyPartialDiscoveryDefersCNAMEFallbackUpdate(t *testing.T) {
 	incomplete.SetListError(nil)
 	safetyReconcile(t, r)
 	safetyRecords(t, backend, provider.Record{
-		Hostname: next.Name, Type: provider.RecordTypeCNAME, Target: next.RecordHints.Target, TTL: 300,
+		Hostname: old.Name, Type: provider.RecordTypeCNAME, Target: next.RecordHints.Target, TTL: 300,
 	})
 }
 
@@ -410,6 +476,99 @@ func TestSafetyPartialDiscoveryTracksNewMembersWithoutOwnershipTXT(t *testing.T)
 	src.hostnames = []source.Hostname{*steady}
 	safetyReconcile(t, r)
 	safetyRecords(t, backend, oldRecord)
+}
+
+type pendingPublishProvider struct {
+	*testMockProvider
+	retries int
+	pending bool
+	err     error
+}
+
+func (p *pendingPublishProvider) PublishPending() bool { return p.pending }
+
+func (p *pendingPublishProvider) RetryPendingPublishWithOutcome(context.Context) error {
+	p.retries++
+	p.pending = p.err != nil
+	return p.err
+}
+
+func TestPartialDiscoveryCannotPublishEarlierChangeByCreatingANewMember(t *testing.T) {
+	claim := hintedA("new.example.com", "192.0.2.10")
+	s := newTestMockSource("native", *claim)
+	r, m, registry := liveSetHarness(t, setTestCapabilities(false, false), s, []workload.Workload{{ID: "one", Platform: workload.PlatformDocker}})
+	partial := newTestMockWorkloadLister(workload.PlatformProxmox)
+	partial.SetListError(workload.ErrIncompleteListing)
+	r.listers = append(r.listers, partial)
+	instance, ok := registry.Get("dns")
+	if !ok {
+		t.Fatal("missing fixture provider")
+	}
+	p := &pendingPublishProvider{testMockProvider: m, pending: true}
+	instance.Provider = p
+	safetyReconcile(t, r)
+	safetyRecords(t, m)
+	if !p.pending || p.retries != 0 {
+		t.Fatal("partial cycle published pending changes")
+	}
+	partial.SetListError(nil)
+	safetyReconcile(t, r)
+	safetyRecords(t, m, provider.Record{Hostname: claim.Name, Type: provider.RecordTypeA, Target: "192.0.2.10", TTL: 300})
+}
+
+// The records are all there, so nothing else in the cycle would show that DNS
+// does not answer with them.
+func TestAFailedPublishRetryFailsTheCycle(t *testing.T) {
+	r, m, registry := liveSetHarness(t, setTestCapabilities(true, false), newTestMockSource("native", *safetyClaim("A", "192.0.2.10")),
+		[]workload.Workload{{ID: "one", Platform: workload.PlatformDocker}})
+	safetyReconcile(t, r)
+	instance, ok := registry.Get("dns")
+	if !ok {
+		t.Fatal("missing fixture provider")
+	}
+	p := &pendingPublishProvider{testMockProvider: m, pending: true, err: errors.New("resolver reload refused")}
+	instance.Provider = p
+
+	failing, err := r.Reconcile(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.err = nil
+	recovered, err := r.Reconcile(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if failing.FailedCount() != 1 || recovered.FailedCount() != 0 || p.pending {
+		t.Errorf("failed actions = %d, then %d, pending %t; want 1, then none", failing.FailedCount(), recovered.FailedCount(), p.pending)
+	}
+}
+
+func TestPendingPublishRequiresCompleteWritableCycle(t *testing.T) {
+	s := newTestMockSource("native", *safetyClaim("A", "192.0.2.10"))
+	r, m, registry := liveSetHarness(t, setTestCapabilities(true, false), s, []workload.Workload{{ID: "one", Platform: workload.PlatformDocker}})
+	instance, ok := registry.Get("dns")
+	if !ok {
+		t.Fatal("missing fixture provider")
+	}
+	p := &pendingPublishProvider{testMockProvider: m}
+	instance.Provider = p
+	r.SetDryRun(true)
+	safetyReconcile(t, r)
+	r.SetDryRun(false)
+	s.err = errors.New("partial discovery")
+	safetyReconcile(t, r)
+	s.err = nil
+	m.listErr = errors.New("inventory unavailable")
+	safetyReconcile(t, r)
+	if p.retries != 0 {
+		t.Fatalf("pending publish attempts during preview or partial discovery = %d", p.retries)
+	}
+	m.listErr = nil
+	safetyReconcile(t, r)
+	if p.retries != 1 {
+		t.Fatalf("pending publish attempts after recovery = %d, want 1", p.retries)
+	}
 }
 
 func TestSafetyIncompleteAndUnavailableSnapshots(t *testing.T) {

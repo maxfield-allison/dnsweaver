@@ -276,3 +276,73 @@ func TestLoadConfigFromMap(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_FilterListPaths(t *testing.T) {
+	tests := []struct {
+		name           string
+		config         Config
+		wantPath       string
+		wantRegistered string
+	}{
+		{
+			name:           "defaults write where AdGuard Home reads user lists",
+			config:         Config{},
+			wantPath:       "/opt/adguardhome/work/userfilters/dnsweaver-default.txt",
+			wantRegistered: "/opt/adguardhome/work/userfilters/dnsweaver-default.txt",
+		},
+		{
+			name:           "the instance ID names the file",
+			config:         Config{InstanceID: "prod-01"},
+			wantPath:       "/opt/adguardhome/work/userfilters/dnsweaver-prod-01.txt",
+			wantRegistered: "/opt/adguardhome/work/userfilters/dnsweaver-prod-01.txt",
+		},
+		{
+			name:           "a shared volume mounted at different paths",
+			config:         Config{FilterDir: "/lists", AdGuardDir: "/opt/adguardhome/work/userfilters", FilterFile: "mine.txt"},
+			wantPath:       "/lists/mine.txt",
+			wantRegistered: "/opt/adguardhome/work/userfilters/mine.txt",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.config.ListPath(); got != tt.wantPath {
+				t.Errorf("ListPath() = %q, want %q", got, tt.wantPath)
+			}
+			if got := tt.config.RegisteredPath(); got != tt.wantRegistered {
+				t.Errorf("RegisteredPath() = %q, want %q", got, tt.wantRegistered)
+			}
+		})
+	}
+}
+
+func TestConfig_FilterListSettingsAreValidated(t *testing.T) {
+	base := Config{URL: "http://adguard.local:3000", Username: "admin", Password: "secret"}
+	for name, mutate := range map[string]func(*Config){
+		"file with a directory":    func(c *Config) { c.FilterFile = "../x.txt" },
+		"file that is a directory": func(c *Config) { c.FilterFile = ".." },
+		"relative directory":       func(c *Config) { c.FilterDir = "lists" },
+		"relative AdGuard path":    func(c *Config) { c.AdGuardDir = "lists" },
+	} {
+		cfg := base
+		mutate(&cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: Validate() succeeded, want an error", name)
+		}
+	}
+	if err := base.Validate(); err != nil {
+		t.Errorf("a config without list settings is valid: %v", err)
+	}
+}
+
+func TestLoadConfigFromMap_FilterListSettings(t *testing.T) {
+	cfg, err := LoadConfigFromMap("adguard", map[string]string{
+		"URL": "http://adguard.local:3000", "USERNAME": "admin", "PASSWORD": "secret",
+		"FILTER_DIR": "/lists", "FILTER_FILE": "mine.txt", "FILTER_ADGUARD_DIR": "/opt/adguardhome/work/userfilters",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ListPath() != "/lists/mine.txt" || cfg.RegisteredPath() != "/opt/adguardhome/work/userfilters/mine.txt" {
+		t.Errorf("paths = %q, %q", cfg.ListPath(), cfg.RegisteredPath())
+	}
+}

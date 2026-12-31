@@ -4,6 +4,7 @@ package dnsmasq
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,7 +15,9 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/maxfield-allison/dnsweaver/pkg/ownedfile"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 	"github.com/maxfield-allison/dnsweaver/pkg/source"
 )
@@ -35,6 +38,16 @@ type Client struct {
 	logger        *slog.Logger
 	mu            sync.RWMutex
 
+	// owner is the dnsweaver instance that owns the managed file. When it is
+	// set the file is an owned container: its first line names the owner,
+	// writes take the cross-process lock and refuse a file that is not ours,
+	// and ListOwned lists the file's records. When it is empty the file is a
+	// shared legacy file and none of that applies.
+	owner string
+	// warnedUnowned remembers which not-ours state was last logged, so a file
+	// that stays foreign logs once and not on every cycle.
+	warnedUnowned atomic.Int32
+
 	// FileSystem abstraction for testing and remote (SFTP) operation.
 	fs FileSystem
 
@@ -43,69 +56,12 @@ type Client struct {
 	runner CommandRunner
 }
 
-// FileSystem abstracts file operations for testing.
-type FileSystem interface {
-	ReadFile(path string) ([]byte, error)
-	WriteFileAtomic(path string, data []byte, perm os.FileMode) error
-	Stat(path string) (os.FileInfo, error)
-	MkdirAll(path string, perm os.FileMode) error
-}
+// FileSystem is the file access of an owned file: local, or over SFTP in SSH
+// mode. See ownedfile.FileSystem.
+type FileSystem = ownedfile.FileSystem
 
-// osFileSystem implements FileSystem using the real OS.
-type osFileSystem struct{}
-
-func (osFileSystem) ReadFile(path string) ([]byte, error) {
-	return os.ReadFile(path)
-}
-
-func (osFileSystem) WriteFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) {
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("managed path %q is not a regular file", path)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("checking managed path %q: %w", path, err)
-	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".dnsweaver-*")
-	if err != nil {
-		return fmt.Errorf("creating temporary managed file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if retErr != nil {
-			_ = tmp.Close()
-		}
-		_ = os.Remove(tmpPath)
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		return fmt.Errorf("setting temporary managed file mode: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("writing temporary managed file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("syncing temporary managed file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing temporary managed file: %w", err)
-	}
-	// A same-directory rename replaces the managed directory entry itself. It
-	// never follows a symlink introduced after the Lstat check.
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replacing managed file: %w", err)
-	}
-	return nil
-}
-
-func (osFileSystem) Stat(path string) (os.FileInfo, error) {
-	return os.Stat(path)
-}
-
-func (osFileSystem) MkdirAll(path string, perm os.FileMode) error {
-	return os.MkdirAll(path, perm)
-}
+// osFileSystem is the FileSystem for files this process can reach directly.
+type osFileSystem = ownedfile.OS
 
 // CommandRunner abstracts command execution for testing.
 type CommandRunner interface {
@@ -154,6 +110,17 @@ func WithFileSystem(fs FileSystem) ClientOption {
 	}
 }
 
+// WithOwner makes the managed file an owned container for the dnsweaver
+// instance with this ID: the file starts with a header naming the instance,
+// writes take the cross-process lock and are refused when the header names
+// anyone else or has gone, and ListOwned lists the records inside. An empty ID
+// means the instance is the default one.
+func WithOwner(instanceID string) ClientOption {
+	return func(c *Client) {
+		c.owner = ownedfile.Owner(instanceID)
+	}
+}
+
 // WithCommandRunner sets a custom command runner for executing the reload
 // command. When SSH mode is enabled, this is an SSH-backed runner so the
 // reload executes on the remote host instead of inside the dnsweaver container.
@@ -188,6 +155,12 @@ func NewClient(configDir, configFile, reloadCommand, zone string, opts ...Client
 	return c
 }
 
+// Owned reports whether the managed file is an owned container, that is,
+// whether the client was given an owner.
+func (c *Client) Owned() bool {
+	return c.owner != ""
+}
+
 // ConfigFilePath returns the full path to the dnsweaver config file.
 // The result is validated to ensure configFile doesn't escape configDir
 // via path traversal (e.g., "../../etc/passwd").
@@ -214,7 +187,7 @@ func (c *Client) ConfigFilePath() string {
 func (c *Client) Ping(ctx context.Context) error {
 	info, err := c.fs.Stat(c.configDir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("config directory does not exist: %s", c.configDir)
 		}
 		return fmt.Errorf("checking config directory: %w", err)
@@ -235,7 +208,7 @@ func (c *Client) List(ctx context.Context) ([]dnsmasqRecord, error) {
 	configPath := c.ConfigFilePath()
 	content, err := c.fs.ReadFile(configPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			// No config file yet, return empty list
 			c.logger.Debug("config file does not exist, returning empty list",
 				slog.String("path", configPath))
@@ -245,6 +218,46 @@ func (c *Client) List(ctx context.Context) ([]dnsmasqRecord, error) {
 	}
 
 	return c.parseConfigContent(string(content))
+}
+
+// ListOwned reads the records this instance owns: those in the managed file,
+// when its header names this instance. A file that is absent has none. A file
+// with another instance's header, with no header (written by dnsweaver 3.x or
+// by hand) or with an edited header is not this instance's, so nothing in it is
+// listed and the reason is logged. An unreadable file is an error, because
+// ownership is then unknown. Without an owner there is no owned set.
+func (c *Client) ListOwned(ctx context.Context) ([]dnsmasqRecord, error) {
+	if c.owner == "" {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	configPath := c.ConfigFilePath()
+	content, err := c.fs.ReadFile(configPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading config file: %w", err)
+	}
+	inspection := ownedfile.Inspect(content, headerComment, c.owner)
+	switch inspection.Status {
+	case ownedfile.Ours:
+		c.warnedUnowned.Store(int32(ownedfile.Ours))
+		return c.parseConfigContent(string(content))
+	case ownedfile.Absent:
+		return nil, nil
+	case ownedfile.Foreign, ownedfile.Unmarked:
+	}
+	if c.warnedUnowned.Swap(int32(inspection.Status)) != int32(inspection.Status) {
+		c.logger.Warn("the managed file is not owned by this instance, so none of its records are treated as dnsweaver's",
+			slog.String("reason", inspection.Check(configPath, c.owner).Error()))
+	}
+	return nil, nil
 }
 
 // parseConfigContent parses dnsmasq config content into records.
@@ -270,7 +283,7 @@ func (c *Client) parseConfigContent(content string) ([]dnsmasqRecord, error) {
 
 		if record != nil {
 			// Filter by zone if configured
-			if c.zone != "" && !strings.HasSuffix(record.Hostname, "."+c.zone) && record.Hostname != c.zone {
+			if _, inZone := provider.ZoneRelativeName(c.zone, record.Hostname); c.zone != "" && !inZone {
 				continue
 			}
 			records = append(records, *record)
@@ -332,32 +345,46 @@ func (c *Client) parseLine(line string) (*dnsmasqRecord, error) {
 
 // Create adds a DNS record to the config file.
 func (c *Client) Create(ctx context.Context, record dnsmasqRecord) error {
+	_, err := c.createWithOutcome(ctx, record)
+	return err
+}
+
+func (c *Client) createWithOutcome(ctx context.Context, record dnsmasqRecord) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Read existing content
-	configPath := c.ConfigFilePath()
-	existingContent, err := c.fs.ReadFile(configPath)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("reading config file: %w", err)
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
 	// Generate the new line
 	newLine, err := c.formatRecord(record)
 	if err != nil {
-		return fmt.Errorf("formatting record: %w", err)
+		return false, fmt.Errorf("formatting record: %w", err)
 	}
 
-	// Check if record already exists
-	if strings.Contains(string(existingContent), newLine) {
-		c.logger.Debug("record already exists, skipping",
-			slog.String("hostname", record.Hostname))
-		return nil
+	configPath := c.ConfigFilePath()
+	existingContent, release, err := c.openForWrite(ctx, configPath)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+
+	// Match the same whole directives Delete would remove.
+	for line := range strings.Lines(string(existingContent)) {
+		if strings.TrimSpace(line) == newLine {
+			c.logger.Debug("record already exists, skipping", slog.String("hostname", record.Hostname))
+			return false, nil
+		}
+	}
+
+	if err := c.checkAliases(configPath, existingContent, []dnsmasqRecord{record}); err != nil {
+		return false, err
 	}
 
 	// Append the new record
 	var newContent string
-	if len(existingContent) > 0 {
+	if len(strings.TrimSpace(string(existingContent))) > 0 {
 		// Ensure existing content ends with newline
 		existing := string(existingContent)
 		if !strings.HasSuffix(existing, "\n") {
@@ -369,14 +396,14 @@ func (c *Client) Create(ctx context.Context, record dnsmasqRecord) error {
 		newContent = c.fileHeader() + newLine + "\n"
 	}
 
-	// Ensure directory exists
-	if err := c.fs.MkdirAll(c.configDir, 0755); err != nil {
-		return fmt.Errorf("creating config directory: %w", err)
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
 	// Write updated content
+	provider.ReportWrite(ctx)
 	if err := c.fs.WriteFileAtomic(configPath, []byte(newContent), 0644); err != nil {
-		return fmt.Errorf("writing config file: %w", err)
+		return false, &uncertainWrite{before: existingContent, after: []byte(newContent), cause: err}
 	}
 
 	c.logger.Debug("created record",
@@ -384,29 +411,39 @@ func (c *Client) Create(ctx context.Context, record dnsmasqRecord) error {
 		slog.String("type", string(record.Type)),
 		slog.String("target", record.Target))
 
-	return nil
+	return true, nil
 }
 
 // Delete removes a DNS record from the config file.
 func (c *Client) Delete(ctx context.Context, record dnsmasqRecord) error {
+	_, err := c.deleteWithOutcome(ctx, record)
+	return err
+}
+
+func (c *Client) deleteWithOutcome(ctx context.Context, record dnsmasqRecord) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	configPath := c.ConfigFilePath()
-	content, err := c.fs.ReadFile(configPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// File doesn't exist, nothing to delete
-			return nil
+	// A file that does not exist has nothing to delete, and needs no lock.
+	if _, err := c.fs.ReadFile(configPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		return fmt.Errorf("reading config file: %w", err)
+		return false, fmt.Errorf("reading config file: %w", err)
 	}
 
 	// Generate the line to remove
 	targetLine, err := c.formatRecord(record)
 	if err != nil {
-		return fmt.Errorf("formatting record: %w", err)
+		return false, fmt.Errorf("formatting record: %w", err)
 	}
+
+	content, release, err := c.openForWrite(ctx, configPath)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 
 	// Remove matching lines
 	var newLines []string
@@ -422,13 +459,13 @@ func (c *Client) Delete(ctx context.Context, record dnsmasqRecord) error {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scanning config content: %w", err)
+		return false, fmt.Errorf("scanning config content: %w", err)
 	}
 
 	if !removed {
 		c.logger.Debug("record not found, nothing to delete",
 			slog.String("hostname", record.Hostname))
-		return nil
+		return false, nil
 	}
 
 	// Write updated content
@@ -437,15 +474,51 @@ func (c *Client) Delete(ctx context.Context, record dnsmasqRecord) error {
 		newContent += "\n"
 	}
 
+	provider.ReportWrite(ctx)
 	if err := c.fs.WriteFileAtomic(configPath, []byte(newContent), 0644); err != nil {
-		return fmt.Errorf("writing config file: %w", err)
+		return false, &uncertainWrite{before: content, after: []byte(newContent), cause: err}
 	}
 
 	c.logger.Debug("deleted record",
 		slog.String("hostname", record.Hostname),
 		slog.String("type", string(record.Type)))
 
-	return nil
+	return true, nil
+}
+
+// openForWrite starts one read-modify-write of the managed file. It creates the
+// directory, takes the cross-process lock when the file is owned, reads the
+// file, and refuses one that this instance does not own. The caller writes
+// while holding the lock and calls release when finished. A file that does not
+// exist yet reads as empty.
+func (c *Client) openForWrite(ctx context.Context, configPath string) (content []byte, release func(), err error) {
+	if mkdirErr := c.fs.MkdirAll(c.configDir, 0755); mkdirErr != nil {
+		return nil, nil, fmt.Errorf("creating config directory: %w", mkdirErr)
+	}
+	release = func() {}
+	if c.owner != "" {
+		unlock, lockErr := c.fs.Lock(ctx, configPath)
+		if lockErr != nil {
+			return nil, nil, fmt.Errorf("locking config file: %w", lockErr)
+		}
+		release = func() {
+			if unlockErr := unlock(); unlockErr != nil {
+				c.logger.Warn("could not release the config file lock", slog.String("error", unlockErr.Error()))
+			}
+		}
+	}
+	content, err = c.fs.ReadFile(configPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		release()
+		return nil, nil, fmt.Errorf("reading config file: %w", err)
+	}
+	if c.owner != "" {
+		if checkErr := ownedfile.Inspect(content, headerComment, c.owner).Check(configPath, c.owner); checkErr != nil {
+			release()
+			return nil, nil, checkErr
+		}
+	}
+	return content, release, nil
 }
 
 // formatRecord formats a record as a dnsmasq config line.
@@ -483,9 +556,17 @@ func (c *Client) formatRecord(record dnsmasqRecord) (string, error) {
 	}
 }
 
-// fileHeader returns the header comment for the config file.
+// headerComment is the comment marker of a dnsmasq config file.
+const headerComment = "#"
+
+// fileHeader returns the header comment for the config file. An owned file
+// starts with the line that names its owner.
 func (c *Client) fileHeader() string {
-	return `# Managed by dnsweaver - DO NOT EDIT MANUALLY
+	var owner string
+	if c.owner != "" {
+		owner = ownedfile.HeaderLine(headerComment, c.owner) + "\n"
+	}
+	return owner + `# Managed by dnsweaver - DO NOT EDIT MANUALLY
 # This file is automatically generated and any manual changes will be overwritten.
 # See https://github.com/maxfield-allison/dnsweaver for more information.
 
@@ -523,12 +604,18 @@ func (c *Client) WriteRecords(ctx context.Context, records []dnsmasqRecord) erro
 		content += "\n"
 	}
 
-	// Ensure directory exists
-	if err := c.fs.MkdirAll(c.configDir, 0755); err != nil {
-		return fmt.Errorf("creating config directory: %w", err)
+	configPath := c.ConfigFilePath()
+	_, release, err := c.openForWrite(ctx, configPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	if err := c.checkAliases(configPath, nil, records); err != nil {
+		return err
 	}
 
-	configPath := c.ConfigFilePath()
+	provider.ReportWrite(ctx)
 	if err := c.fs.WriteFileAtomic(configPath, []byte(content), 0644); err != nil {
 		return fmt.Errorf("writing config file: %w", err)
 	}
@@ -547,7 +634,7 @@ func (c *Client) ReadAll(ctx context.Context) (io.Reader, error) {
 
 	content, err := c.fs.ReadFile(c.ConfigFilePath())
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return strings.NewReader(""), nil
 		}
 		return nil, err

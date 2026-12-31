@@ -80,10 +80,32 @@ func TestExtractTLSConfig_SkipVerifySpellings(t *testing.T) {
 	}
 }
 
-func TestTLSInvalidBooleanDiagnostic(t *testing.T) {
-	const raw = "unexpected-test-input"
-	_, err := extractTLSConfig(map[string]string{"TLS_SKIP_VERIFY": raw}, "demo")
-	if err == nil || strings.Contains(err.Error(), raw) || !strings.Contains(err.Error(), "TLS_SKIP_VERIFY") || !strings.Contains(err.Error(), "demo") {
-		t.Fatal("expected the instance and setting without the invalid TLS value")
+func TestExtractTLSConfig_EffectiveSkipVerifyAlias(t *testing.T) {
+	const invalid = "misplaced-sensitive-value"
+	for _, tt := range []struct {
+		name           string
+		config         map[string]string
+		wantSkip       bool
+		wantErrorField string
+	}{
+		{name: "legacy applies when canonical is absent", config: map[string]string{TLSLegacyKeySkipVerify: " On "}, wantSkip: true},
+		{name: "empty canonical masks legacy", config: map[string]string{tlsKeySkipVerify: "", TLSLegacyKeySkipVerify: "on"}},
+		{name: "invalid legacy is ignored when canonical is present", config: map[string]string{tlsKeySkipVerify: "off", TLSLegacyKeySkipVerify: invalid}},
+		{name: "invalid legacy names the alias", config: map[string]string{TLSLegacyKeySkipVerify: invalid}, wantErrorField: TLSLegacyKeySkipVerify},
+		{name: "invalid canonical cannot fall back to legacy", config: map[string]string{tlsKeySkipVerify: invalid, TLSLegacyKeySkipVerify: "off"}, wantErrorField: tlsKeySkipVerify},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := extractTLSConfig(tt.config, "fixture")
+			if tt.wantErrorField != "" {
+				if cfg != nil || err == nil || !strings.Contains(err.Error(), tt.wantErrorField+": invalid boolean") ||
+					!strings.Contains(err.Error(), `instance "fixture"`) || strings.Contains(err.Error(), invalid) {
+					t.Fatalf("expected a redacted error naming instance fixture and %s", tt.wantErrorField)
+				}
+				return
+			}
+			if err != nil || (cfg != nil && cfg.InsecureSkip) != tt.wantSkip {
+				t.Errorf("extractTLSConfig() = (%+v, %v), want skipVerify=%v", cfg, err, tt.wantSkip)
+			}
+		})
 	}
 }

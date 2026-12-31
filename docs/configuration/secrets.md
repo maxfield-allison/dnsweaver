@@ -59,9 +59,9 @@ services:
 
 secrets:
   technitium_token:
-    external: true
+    file: ./secrets/technitium_token
   cloudflare_token:
-    external: true
+    file: ./secrets/cloudflare_token
 ```
 
 ## Docker Swarm Example
@@ -74,7 +74,7 @@ echo "your-technitium-token" | docker secret create technitium_token -
 echo "your-cloudflare-token" | docker secret create cloudflare_token -
 ```
 
-Then reference them in your stack file exactly as shown above.
+Then reference them in your stack file as shown above, with `external: true` in place of each `file:` line.
 
 ## Supported Variables
 
@@ -87,6 +87,15 @@ The following provider credential settings support the `_FILE` suffix:
 | `DNSWEAVER_{NAME}_TOKEN` | `DNSWEAVER_{NAME}_TOKEN_FILE` |
 | `DNSWEAVER_{NAME}_PASSWORD` | `DNSWEAVER_{NAME}_PASSWORD_FILE` |
 | `DNSWEAVER_{NAME}_AUTH_TOKEN` | `DNSWEAVER_{NAME}_AUTH_TOKEN_FILE` |
+| `DNSWEAVER_{NAME}_API_KEY` | `DNSWEAVER_{NAME}_API_KEY_FILE` |
+| `DNSWEAVER_{NAME}_API_SECRET` | `DNSWEAVER_{NAME}_API_SECRET_FILE` |
+| `DNSWEAVER_{NAME}_TSIG_SECRET` | `DNSWEAVER_{NAME}_TSIG_SECRET_FILE` |
+| `DNSWEAVER_{NAME}_DNSUPDATE_TSIG_SECRET` | `DNSWEAVER_{NAME}_DNSUPDATE_TSIG_SECRET_FILE` |
+| `DNSWEAVER_{NAME}_APPLICATION_KEY` | `DNSWEAVER_{NAME}_APPLICATION_KEY_FILE` |
+| `DNSWEAVER_{NAME}_APPLICATION_SECRET` | `DNSWEAVER_{NAME}_APPLICATION_SECRET_FILE` |
+| `DNSWEAVER_{NAME}_CONSUMER_KEY` | `DNSWEAVER_{NAME}_CONSUMER_KEY_FILE` |
+
+The Proxmox source also accepts `DNSWEAVER_PROXMOX_TOKEN_SECRET_FILE`.
 
 ### SSH Authentication
 
@@ -94,9 +103,9 @@ Providers that support SSH remote management (e.g., [dnsmasq](../providers/dnsma
 
 | Variable | File Suffix | Description |
 |----------|-------------|-------------|
-| `DNSWEAVER_{NAME}_SSH_KEY_FILE` | `DNSWEAVER_{NAME}_SSH_KEY_FILE_FILE` | Path to SSH private key |
+| `DNSWEAVER_{NAME}_SSH_KEY_FILE` | Use the mounted path directly | Path to SSH private key |
 | `DNSWEAVER_{NAME}_SSH_PASSWORD` | `DNSWEAVER_{NAME}_SSH_PASSWORD_FILE` | SSH password |
-| `DNSWEAVER_{NAME}_SSH_KNOWN_HOSTS_FILE` | `DNSWEAVER_{NAME}_SSH_KNOWN_HOSTS_FILE_FILE` | Path to OpenSSH `known_hosts` file |
+| `DNSWEAVER_{NAME}_SSH_KNOWN_HOSTS_FILE` | Use the mounted path directly | Path to OpenSSH `known_hosts` file |
 
 ### SSH Key via Docker Secret
 
@@ -116,7 +125,7 @@ secrets:
     file: ./ssh_keys/router_id_ed25519
 ```
 
-`SSH_KEY_FILE` is the path to the key file. Use `SSH_KEY_FILE_FILE` only when the first file contains a path to a separate key file, not the private key contents.
+`SSH_KEY_FILE`, `SSH_KNOWN_HOSTS_FILE` and `TLS_CA_FILE` take paths directly. Adding another `_FILE` suffix has no effect.
 
 ## Secret File Format
 
@@ -207,4 +216,4 @@ dnsweaver works with any Kubernetes secrets operator that produces standard Secr
 Simply reference the generated Secret name in your dnsweaver configuration.
 
 !!! tip "Helm chart secrets"
-    The dnsweaver Helm chart has built-in support for creating Secrets from values and referencing existing Secrets. See the [Kubernetes deployment guide](../deployment/kubernetes.md) for details.
+    The 4.0 Helm chart can load keys from a Secret in the release namespace with `existingSecret`. See [how to name the keys and reference the Secret](../deployment/kubernetes.md#use-an-existing-secret-with-the-40-chart). For 3.7.1, use the [`extraEnv` example](../deployment/kubernetes.md#helm).

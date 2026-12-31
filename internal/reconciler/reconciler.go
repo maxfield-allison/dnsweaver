@@ -25,10 +25,12 @@ const (
 	errSelfReferentialCNAME = "self-referential CNAME (target equals hostname)"
 	errMultipleCNAMEMembers = "CNAME record set cannot contain multiple members"
 	errCNAMEWithOtherTypes  = "CNAME cannot share a name with other desired record types"
+	errSharedCNAMETargets   = "instances of one server want CNAMEs with different targets"
 	errAddressesUnavailable = "workload addresses unavailable; keeping existing records"
 	// A name can be held for a CNAME conflict, an unreadable workload or a
 	// storage or selection hold; the hold's own skip action names the cause.
-	errReplacementHeld = "replacement recovery held while the name is held this cycle"
+	errReplacementHeld     = "replacement recovery held while the name is held this cycle"
+	errOwnershipRepairHeld = "member ownership repair held while the name is held this cycle"
 )
 
 // Reconciliation-level outcome labels used for the reconciliations_total metric.
@@ -66,6 +68,12 @@ type Config struct {
 	// Used for multi-instance coordination to scope ownership records.
 	// Empty string means single-instance mode (legacy behavior).
 	InstanceID string
+
+	// ClaimUntaggedRecords transfers exact, still-desired TXT claims at a full cycle.
+	ClaimUntaggedRecords bool
+
+	// DockerCompatibilityRoutes includes configured destinations even when their backends are unavailable.
+	DockerCompatibilityRoutes []provider.RoutingRule
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -80,6 +88,10 @@ func DefaultConfig() Config {
 	}
 }
 
+// ErrListingWorkloads means discovery failed before any provider mutations.
+// A later full scan may retry safely, even if periodic polling is disabled.
+var ErrListingWorkloads = errors.New("listing workloads")
+
 // Reconciler coordinates DNS record synchronization between sources and providers.
 //
 // The reconciler:
@@ -89,11 +101,15 @@ func DefaultConfig() Config {
 //  4. Ensures DNS records exist for discovered hostnames
 //  5. Optionally removes orphan records (hostnames no longer in workloads)
 type Reconciler struct {
-	listers   []workload.Lister
-	sources   *source.Registry
-	providers *provider.Registry
-	config    Config
-	logger    *slog.Logger
+	dockerScope      string
+	dockerLegacyAuto bool
+	dockerScopeErr   error
+	listers          []workload.Lister
+	sources          *source.Registry
+	providers        *provider.Registry
+	config           Config
+	upgradeEvidence  upgradeEvidencePolicy
+	logger           *slog.Logger
 
 	// enabled and dryRun are the runtime-mutable copies of config.Enabled
 	// and config.DryRun. They use atomic.Bool for safe concurrent access
@@ -102,11 +118,12 @@ type Reconciler struct {
 	enabled atomic.Bool
 	dryRun  atomic.Bool
 
-	// mu protects knownHostnames, recoveredMetadata, and warnedOnce during
-	// concurrent access
+	// mu protects knownHostnames, warnedOnce and the in-memory ownership state
+	// during concurrent access
 	mu sync.RWMutex
-	// knownHostnames tracks hostnames discovered in the last reconciliation.
-	// Used for orphan detection.
+	// knownHostnames tracks hostnames discovered in the last reconciliation, or
+	// recovered from ownership records after a restart. ReconcileHostname
+	// leaves a known hostname to the next full reconciliation.
 	knownHostnames map[string]struct{}
 
 	// warnedOnce tracks conditions already reported at warn level, keyed by
@@ -116,16 +133,16 @@ type Reconciler struct {
 	// lazily; see warnOnce.
 	warnedOnce map[string]struct{}
 
-	// hostnameProviders tracks which provider(s) each hostname was routed to
-	// in the previous reconciliation. Used by orphan cleanup to delete records
-	// from the correct provider even when domain patterns have changed (#51).
-	hostnameProviders map[string][]string
+	// upgradeWaiting records why each unfinished upgrade candidate holds
+	// nothing on its provider. It is empty after a restart, until a cycle with
+	// complete discovery has judged the candidates again.
+	upgradeWaiting map[upgradeCandidateKey]string
 
 	// previousDesired retains the last complete provider-routed member set.
 	// Providers without durable TXT ownership use it to make safe removals
 	// during this process lifetime; it is deliberately empty after restart.
 	previousDesired     map[desiredSetKey]previousDesiredSet
-	pendingReplacements map[replacementKey]replacementRecovery
+	pendingReplacements map[replacementKey]*replacementRecovery
 	// A confirmed answer write whose ownership publication failed may be
 	// repaired by this process. This proof is disposable and empty after restart.
 	pendingMemberOwnership map[memberOwnershipRepairKey]memberOwnershipRepair
@@ -133,18 +150,21 @@ type Reconciler struct {
 	// reconcileMu serializes full Reconcile() calls to prevent concurrent
 	// reconciliation cycles from interleaving (e.g., periodic timer firing
 	// while a Docker/K8s event-triggered reconciliation is still running).
-	reconcileMu sync.Mutex
+	reconcileMu    sync.Mutex
+	activeCycle    atomic.Pointer[reconciliationPolicy]
+	claimSummaries map[string]untaggedClaimSummary // protected by reconcileMu
+	// strayTags are markers a takeover wrote whose evidence was withdrawn or
+	// never confirmed, by provider name. Protected by reconcileMu.
+	strayTags map[string][]strayTag
+	// standingOutcomes are the held changes and unowned records the previous
+	// cycle reported, so an unchanged one is not reported as new. Protected by
+	// reconcileMu.
+	standingOutcomes map[string]struct{}
+}
 
-	// Protected by reconcileMu. A saved ledger is reloaded on process restart.
-	upgradeEvidenceVersion string
-	upgradeProvidersReady  func() bool
-	upgradeEvidenceSaved   map[*provider.ProviderInstance]bool
-
-	// recoveredMetadata stores per-hostname metadata recovered from ownership
-	// TXT records on startup. This is populated by RecoverOwnership and consumed
-	// by the first reconciliation cycle. After the first cycle completes, this
-	// map is cleared — sources become the authoritative metadata source.
-	recoveredMetadata map[string]map[string]string
+type reconciliationPolicy struct {
+	dryRun    bool
+	providers provider.RoutingView
 }
 
 // Option is a functional option for configuring the Reconciler.
@@ -176,15 +196,17 @@ func New(
 	providers *provider.Registry,
 	opts ...Option,
 ) *Reconciler {
+	scope, scopeErr := dockerScope(listers)
 	r := &Reconciler{
-		listers:           listers,
-		sources:           sources,
-		providers:         providers,
-		config:            DefaultConfig(),
-		logger:            slog.Default(),
-		knownHostnames:    make(map[string]struct{}),
-		hostnameProviders: make(map[string][]string),
-		previousDesired:   make(map[desiredSetKey]previousDesiredSet),
+		dockerScope: scope, dockerScopeErr: scopeErr,
+		dockerLegacyAuto: usesLegacyDockerAuto(listers),
+		listers:          listers,
+		sources:          sources,
+		providers:        providers,
+		config:           DefaultConfig(),
+		logger:           slog.Default(),
+		knownHostnames:   make(map[string]struct{}),
+		previousDesired:  make(map[desiredSetKey]previousDesiredSet),
 	}
 
 	for _, opt := range opts {
@@ -223,19 +245,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		return result, nil
 	}
 
-	// Serialize full reconciliation cycles to prevent concurrent runs from
-	// interleaving (e.g., periodic timer + Docker/K8s event handler).
-	r.reconcileMu.Lock()
-	defer r.reconcileMu.Unlock()
-
-	dryRun := r.dryRun.Load()
-	var captureRoster []*provider.ProviderInstance
-	if r.upgradeEvidenceVersion != "" && !dryRun {
-		captureRoster = r.providers.All()
-		if !r.upgradeEvidenceProvidersReady() {
-			captureRoster = nil
-		}
-	}
+	dryRun := r.beginCycle()
+	defer r.endCycle()
 
 	r.logger.Info("starting reconciliation",
 		slog.Bool("dry_run", dryRun),
@@ -243,7 +254,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	)
 
 	result := NewResult(dryRun)
+	upgradeRoster := r.providersForCycle().All()
+	upgradeReady := r.upgradeRosterReady(upgradeRoster)
 
+	if r.dockerScopeErr != nil {
+		return nil, r.dockerScopeErr
+	}
 	// Step 1: List all workloads from all platform listers
 	var allWorkloads []workload.Workload
 	listingComplete := true
@@ -251,7 +267,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		workloads, err := lister.ListWorkloads(ctx)
 		if err != nil {
 			if !errors.Is(err, workload.ErrIncompleteListing) {
-				return nil, fmt.Errorf("listing workloads from %s: %w", lister.Platform(), err)
+				return nil, fmt.Errorf("%w from %s: %w", ErrListingWorkloads, lister.Platform(), err)
 			}
 			listingComplete = false
 			r.logger.Warn("platform discovery incomplete",
@@ -279,21 +295,24 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	)
 
 	discoveryComplete := listingComplete && extracted.Complete
-	heldStorage, err := r.prepareOwnershipStorage(ctx, discoveryComplete && !dryRun && r.config.OwnershipTracking)
-	if err != nil {
-		return nil, err
-	}
+	heldStorage, storageErr := r.prepareOwnershipStorage(ctx, discoveryComplete && !dryRun)
 
 	// Step 3: Build record cache for all providers (single List() call per provider).
 	// Built even in dry-run mode so orphan cleanup can report accurate record counts.
-	cache := newRecordCache(ctx, r.providers, r.logger)
+	cache := r.snapshot(ctx, discoveryComplete && !dryRun)
+	if r.dockerScope != "" {
+		r.retainStorageLayout(ctx, cache, heldStorage)
+	}
 
 	// Step 4: Compile provider-routed desired sets, then reconcile every set
 	// once. Previous in-memory sets and durable member markers contribute empty
 	// desired sets so removed routes and post-restart orphans are handled by the
 	// same exact-member diff.
-	compiled := r.compileDesiredRecordSetsWithTTLs(extracted.Claims, extracted.CollapsedTTLs)
-	r.holdDockerDowngradeNames(&compiled, cache)
+	unstarted := r.unstartedSiblings()
+	compiled := r.compileClaims(extracted)
+	r.retainUnverifiedScopes(&compiled, cache, extracted.Unlabeled)
+	compiled.retainUnselectedRoutes(cache)
+	r.holdUnqualifiedDockerNames(&compiled, cache, extracted)
 	result.DesiredMembers = desiredMemberCount(compiled)
 	for _, action := range compiled.Skipped {
 		result.AddAction(action)
@@ -301,17 +320,40 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	complete := discoveryComplete && compiled.RoutingComplete
 	// A destination that could not be read cannot establish a safe route move.
 	// Preserve the old route until every provider snapshot is available.
-	for _, instance := range r.providers.All() {
+	for _, instance := range upgradeRoster {
 		complete = complete && cache.providerAvailable(instance.Name())
 	}
+	upgradeWritable := upgradeReady && complete && !dryRun && storageErr == nil &&
+		len(compiled.RejectedNames) == 0 && len(compiled.Unselected) == 0 && len(heldStorage) == 0
+	namesHeld := len(compiled.RejectedNames) != 0
+	heldStorage = r.consumeUpgradeEvidence(ctx, cache, &compiled, upgradeRoster, upgradeWritable, discoveryComplete && compiled.RoutingComplete, heldStorage)
+	for _, instance := range upgradeRoster {
+		complete = complete && cache.providerAvailable(instance.Name())
+	}
+	// Only a cycle that adopts candidates decides about a pending publication
+	// itself. In any other, a candidate that holds its own name does not matter.
+	namesHeld = namesHeld || upgradeWritable && len(compiled.RejectedNames) != 0
+	if !dryRun {
+		publishReady := complete && storageErr == nil && !namesHeld
+		if publishReady && len(heldStorage) != 0 {
+			r.warnPendingPublishHolds(cache, heldStorage)
+		}
+		r.retryPendingPublishes(ctx, result, cache, heldStorage, publishReady && len(heldStorage) == 0)
+	}
+	cache.wanted, cache.sharedWanted = compiled.wantedRecords(), compiled.sharedWanted(r.providersForCycle())
+	cache.leftBehind, cache.unstarted = compiled.leftBehind(r.unfinishedReplacements()), unstarted
+	cache.published = func(wanted destination) bool { return r.published(wanted, cache) }
 	// A contradictory name keeps every record it has until its sources agree,
 	// so pending recovery and repair writes at that name wait as well.
 	blockedReplacements := r.retryReplacements(ctx, cache, result, compiled.RejectedNames, heldStorage, complete)
-	for key := range r.retryMemberOwnership(ctx, cache, result, compiled.RejectedNames, heldStorage, complete) {
+	for key := range r.retryMemberOwnership(ctx, cache, result, compiled.RejectedNames, heldStorage, unstarted, complete) {
 		blockedReplacements[key] = true
 	}
 	for name := range compiled.RejectedNames {
 		blockedReplacements[name] = true
+	}
+	if r.config.ClaimUntaggedRecords && r.config.InstanceID != "" {
+		r.claimUntaggedRecords(ctx, cache, compiled, extracted.Unlabeled, heldStorage, blockedReplacements, unstarted, complete && storageErr == nil)
 	}
 	sets, previous := r.reconciliationSets(compiled, cache)
 	nextPrevious := make(map[desiredSetKey]previousDesiredSet, len(previous)+len(compiled.Sets))
@@ -320,11 +362,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	}
 	allowRemovals := r.config.CleanupOrphans && complete
 	if allowRemovals {
-		allowRemovals = r.memberRemovalsAllowed(compiled, cache, previous, heldStorage)
+		allowRemovals = r.memberRemovalsAllowed(compiled, cache, previous, heldStorage, unstarted)
 	} else if r.config.CleanupOrphans && !complete {
 		r.logger.Warn("desired-state snapshot is partial; suppressing member removals")
 	}
 	failedDestinations := make(map[string]bool)
+	unowned := make(map[string]int)
 	// A rejected destination publishes nothing, so its hostname's old route on
 	// another backend must not be retired as if the move had succeeded.
 	for name := range compiled.RejectedNames {
@@ -333,7 +376,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 	for _, set := range sets {
 		replacement := replacementKey{set.Key.Identity, set.Key.Hostname}
 		if reason := heldStorage[replacement.Identity]; reason != "" {
-			failedDestinations[set.Key.Hostname] = true
+			if len(set.Members) != 0 {
+				failedDestinations[set.Key.Hostname] = true
+			}
 			result.AddAction(Action{Type: ActionSkip, Status: StatusSkipped, Provider: set.Instance.Name(),
 				Hostname: set.Key.Hostname, Error: reason})
 			continue
@@ -351,8 +396,24 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		// reconciliationSets places desired destinations before empty retired
 		// routes. Preserve the old route if a destination write was rejected,
 		// including policy skips and failed ownership-marker creation.
-		setRemovals := allowRemovals && (len(set.Members) != 0 || !failedDestinations[set.Key.Hostname])
-		actions, managed := r.reconcileDesiredSetWithState(ctx, set, cache, priorRecords, complete, setRemovals)
+		_, unselected := compiled.Unselected[replacement]
+		setComplete := complete && unstarted[set.Instance.Name()] == "" && !compiled.Awaiting[replacement]
+		setRemovals := allowRemovals && setComplete && !unselected
+		if setRemovals && len(set.Members) == 0 {
+			servedElsewhere := compiled.servedElsewhere(replacement)
+			if failedDestinations[set.Key.Hostname] && !servedElsewhere {
+				r.warnWebhookHeldRetiredSet(set, cache, priorRecords)
+			}
+			setRemovals = !failedDestinations[set.Key.Hostname] && !servedElsewhere
+		}
+		var observed []provider.Record
+		if len(set.Members) != 0 && r.tracksUnownedMembers(set.Instance) {
+			observed, _ = cache.getExistingRecords(set.Instance.Name(), set.Key.Hostname, set.Key.RecordType)
+		}
+		actions, managed := r.reconcileDesiredSetWithState(ctx, set, cache, priorRecords, setComplete, setRemovals)
+		if len(observed) != 0 {
+			unowned[set.Instance.Name()] += r.countUnownedMembers(set, cache, observed, managed)
+		}
 		for _, action := range actions {
 			if action.Status == StatusFailed || (action.Status == StatusSkipped && action.Error != "" && action.Error != errRecordAlreadyExists) {
 				failedDestinations[set.Key.Hostname] = true
@@ -362,10 +423,14 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 			}
 		}
 		if !dryRun {
+			if len(set.Members) != 0 && cache.awaitsPublication(set.Instance) {
+				failedDestinations[set.Key.Hostname] = true
+			}
 			for _, member := range set.Members {
 				_, durable := cache.memberOwnershipRecord(set.Instance.Name(), member.Record, set.Instance.InstanceID)
 				needsDurable := r.config.OwnershipTracking && set.Instance.Mode.RequiresOwnership() && set.Instance.Provider.Capabilities().SupportsOwnershipTXT
-				if !recordMemberPresent(managed, member.Record) || (needsDurable && !durable) {
+				_, served := compiled.UpgradeServed[replacement]
+				if !served && (!recordMemberPresent(managed, member.Record) || (needsDurable && !durable)) {
 					failedDestinations[set.Key.Hostname] = true
 				}
 			}
@@ -381,7 +446,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 			result.AddAction(action)
 		}
 		if !dryRun {
-			if !complete {
+			if !setComplete {
 				// Partial discovery can prove new writes, but cannot retire
 				// ownership evidence from a previous cycle.
 				for _, prior := range previous[set.Key].Records {
@@ -394,30 +459,45 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 				nextPrevious[set.Key] = previousDesiredSet{
 					ProviderName: set.Instance.Name(),
 					Records:      managed,
+					DockerIDs:    set.dockerIDs(previous[set.Key].DockerIDs, setComplete && !blockedReplacements[replacement] && len(cache.moving(replacement)) == 0),
 				}
 			}
 		}
 	}
 
-	// Update known hostnames and provider mapping for next orphan check
+	if r.config.OwnershipTracking {
+		for _, instance := range r.providersForCycle().All() {
+			if instance.Type() == webhookProviderType {
+				for markerName := range cache.records[instance.Name()] {
+					if provider.IsOwnershipRecord(markerName) {
+						r.warnWebhookUnprovenMembers(instance, cache, provider.ExtractHostnameFromOwnership(markerName))
+					}
+				}
+			}
+		}
+	}
+
+	// Remember the discovered hostnames so ReconcileHostname can tell an
+	// event for a known name from a new one.
 	r.mu.Lock()
 	r.knownHostnames = make(map[string]struct{}, len(extracted.Unique))
 	for name := range extracted.Unique {
 		r.knownHostnames[name] = struct{}{}
 	}
-	r.hostnameProviders = compiled.HostnameProviders
 	r.mu.Unlock()
 	if !dryRun {
 		r.rememberDesired(nextPrevious)
 	}
 
-	captureComplete := complete && len(heldStorage) == 0 && len(blockedReplacements) == 0
-	r.captureUpgradeEvidence(ctx, compiled, result, captureRoster, captureComplete)
 	result.Complete()
 
 	// Record metrics
 	r.recordMetrics(result)
+	if discoveryComplete && ctx.Err() == nil {
+		r.recordUnownedMembers(upgradeRoster, unowned, cache, result, heldStorage, waitingStores(sets, blockedReplacements, compiled.Unselected))
+	}
 
+	r.logOutcomes(ctx, result)
 	r.logger.Info("reconciliation complete",
 		slog.Int("created", result.CreatedCount()),
 		slog.Int("updated", result.UpdatedCount()),
@@ -427,7 +507,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (*Result, error) {
 		slog.Duration("duration", result.Duration()),
 	)
 
-	return result, nil
+	return result, storageErr
 }
 
 // mergeDuplicateHostname resolves a collision between an already-selected
@@ -472,7 +552,6 @@ func mergeInstanceMetadata(winner, loser map[string]string) map[string]string {
 
 // ReconcileHostname performs reconciliation for a single hostname.
 // This is useful for event-driven updates when a specific workload changes.
-// Note: This does not use the record cache since it's a single hostname operation.
 func (r *Reconciler) ReconcileHostname(ctx context.Context, hostnameStr string) (*Result, error) {
 	if !r.enabled.Load() {
 		r.logger.Debug("reconciliation disabled, skipping hostname",
@@ -483,60 +562,139 @@ func (r *Reconciler) ReconcileHostname(ctx context.Context, hostnameStr string) 
 		return result, nil
 	}
 
+	dryRun := r.beginCycle()
+	defer r.endCycle()
 	r.logger.Debug("reconciling single hostname",
 		slog.String("hostname", hostnameStr),
-		slog.Bool("dry_run", r.dryRun.Load()),
+		slog.Bool("dry_run", dryRun),
 	)
 
-	result := NewResult(r.dryRun.Load())
+	result := NewResult(dryRun)
 	result.HostnamesDiscovered = 1
 
-	// No cache for single-hostname reconciliation (not worth it for one query)
-	// Create a hostname without hints since we only have the name
-	hostname := &source.Hostname{Name: hostnameStr, Source: "api"}
-	actions := r.ensureRecord(ctx, hostname, nil)
-	for _, action := range actions {
+	// A bare name cannot reproduce an existing workload's selectors or hints.
+	// Only a full reconciliation may change a route we have already observed.
+	r.mu.RLock()
+	_, known := r.knownHostnames[source.NormalizeHostname(hostnameStr)]
+	pendingRepairs := len(r.pendingMemberOwnership) != 0
+	r.mu.RUnlock()
+	if known {
+		if pendingRepairs {
+			cache := r.snapshot(ctx, false)
+			r.holdEventOwnershipRepairs(cache, hostnameStr)
+		}
+		result.AddAction(Action{Type: ActionSkip, Status: StatusSkipped, Hostname: hostnameStr, Error: "known hostname requires full reconciliation"})
+		result.Complete()
+		return result, nil
+	}
+	cache := r.snapshot(ctx, false)
+	repairsHeld := r.holdEventOwnershipRepairs(cache, hostnameStr)
+	heldStorage := r.ownershipStorageHolds(ctx, cache)
+	unstarted := r.unstartedSiblings()
+	cache.unstarted = unstarted
+	hostname := &source.Hostname{Name: source.NormalizeHostname(hostnameStr), Source: "api"}
+	compiled := r.compileDesiredRecordSets([]*source.Hostname{hostname})
+	result.DesiredMembers = desiredMemberCount(compiled)
+	for _, action := range compiled.Skipped {
 		result.AddAction(action)
+	}
+	for _, set := range compiled.Sets {
+		if r.upgradeEventHeld(ctx, set.Instance, hostname.Name) {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, set.Instance, set.Members[0].Record, "upgrade evidence requires full reconciliation"))
+			continue
+		}
+		if set.Instance.RequiresAtomicMemberOwnership() {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, set.Instance, set.Members[0].Record, errAtomicLegacyPath))
+			continue
+		}
+		if reason := heldStorage[set.Key.Identity]; reason != "" {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, set.Instance, set.Members[0].Record, "ownership storage migration held: "+reason))
+			continue
+		}
+		key := replacementKey{set.Key.Identity, set.Key.Hostname}
+		priorRecords, priorDockerScope, replacementPending := r.singleHostnameState(key)
+		if priorDockerScope || r.eventHasUnverifiedDockerOwnership(cache, set.Instance.Name(), hostname.Name) {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, set.Instance, set.Members[0].Record, errEventDockerScope))
+			continue
+		}
+		if replacementPending || repairsHeld[key] {
+			result.AddAction(memberAction(ActionSkip, StatusSkipped, set.Instance, set.Members[0].Record, "replacement recovery pending"))
+			continue
+		}
+		// An event describes the complete target only for a single-valued
+		// CNAME. It can replace exact conflicts without retiring other
+		// desired memberships or upgrading their legacy markers.
+		settled := unstarted[set.Instance.Name()] == ""
+		complete := settled && set.Key.RecordType == provider.RecordTypeCNAME
+		actions, _ := r.reconcileDesiredSetWithPolicy(ctx, set, cache, priorRecords, complete, false, settled)
+		if r.config.OwnershipTracking {
+			r.warnWebhookUnprovenMembers(set.Instance, cache, set.Key.Hostname)
+		}
+		for _, action := range actions {
+			result.AddAction(action)
+		}
 	}
 
 	// Track this hostname as known (normalized for case-insensitive comparison)
 	normalizedHostname := source.NormalizeHostname(hostnameStr)
 	r.mu.Lock()
-	r.knownHostnames[normalizedHostname] = struct{}{}
+	if result.FailedCount() == 0 && !result.DryRun && result.CreatedCount()+result.UpdatedCount() > 0 {
+		r.knownHostnames[normalizedHostname] = struct{}{}
+	}
 	r.mu.Unlock()
 
 	result.Complete()
 	return result, nil
 }
 
-// RemoveHostname removes DNS records for a hostname that is no longer needed.
-// This is useful for event-driven cleanup when a workload is removed.
+// unstartedSiblings names the missing instance for each running one that can
+// share its backend. Removals there wait, since nobody knows which records the
+// missing instance wants. Other backends, and writes that only add, go on.
+func (r *Reconciler) unstartedSiblings() map[string]string {
+	unstarted := r.providersForCycle().UnstartedSiblings()
+	for running, missing := range unstarted {
+		r.warnOnce("unstarted-sibling|"+running+"|"+missing,
+			"another provider instance of the same type has not started; no record is removed here until it has, because it can want records on the same server",
+			slog.String("provider", running),
+			slog.String("missing", missing),
+		)
+	}
+	return unstarted
+}
+
+func (r *Reconciler) singleHostnameState(key replacementKey) ([]provider.Record, bool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, replacementPending := r.pendingReplacements[key]
+	var priorRecords []provider.Record
+	priorDockerScope := false
+	for priorKey, prior := range r.previousDesired {
+		if priorKey.Identity == key.Identity && priorKey.Hostname == key.Hostname {
+			priorRecords = append(priorRecords, prior.Records...)
+			priorDockerScope = priorDockerScope || prior.DockerIDs != ""
+		}
+	}
+	return priorRecords, priorDockerScope, replacementPending
+}
+
+// RemoveHostname cannot infer record ownership or source completeness from
+// a name. Report a skip so the event handler can request a full Reconcile.
+//
+// Deprecated: use Reconcile for all removals.
 func (r *Reconciler) RemoveHostname(ctx context.Context, hostname string) (*Result, error) {
-	if !r.enabled.Load() {
-		result := NewResult(r.dryRun.Load())
-		result.Complete()
-		return result, nil
+	result := NewResult(r.dryRun.Load())
+	if r.enabled.Load() {
+		r.reconcileMu.Lock()
+		r.mu.RLock()
+		pendingRepairs := len(r.pendingMemberOwnership) != 0
+		r.mu.RUnlock()
+		if pendingRepairs {
+			cache := r.snapshot(ctx, false)
+			r.holdEventOwnershipRepairs(cache, hostname)
+		}
+		r.reconcileMu.Unlock()
+		result.AddAction(Action{Type: ActionSkip, Status: StatusSkipped, Hostname: source.NormalizeHostname(hostname), Error: "removal requires full reconciliation"})
 	}
-
-	hostname = source.NormalizeHostname(hostname)
-
-	r.logger.Debug("removing hostname",
-		slog.String("hostname", hostname),
-		slog.Bool("dry_run", r.isDryRun()),
-	)
-
-	result := NewResult(r.isDryRun())
-
-	actions := r.deleteRecord(ctx, hostname)
-	for _, action := range actions {
-		result.AddAction(action)
-	}
-
-	// Remove from known hostnames
-	r.mu.Lock()
-	delete(r.knownHostnames, hostname)
-	r.mu.Unlock()
-
 	result.Complete()
 	return result, nil
 }
@@ -546,14 +704,38 @@ func (r *Reconciler) Config() Config {
 	return r.config
 }
 
-// isDryRun returns the current dry-run state (thread-safe).
-func (r *Reconciler) isDryRun() bool {
-	return r.dryRun.Load()
+// beginCycle pins the execution mode and provider roster before discovery.
+// Providers that become ready during the cycle enter routing in the next one.
+func (r *Reconciler) beginCycle() bool {
+	r.reconcileMu.Lock()
+	policy := &reconciliationPolicy{dryRun: r.dryRun.Load()}
+	if r.providers != nil {
+		policy.providers = r.providers.SnapshotRouting()
+	}
+	r.activeCycle.Store(policy)
+	return policy.dryRun
 }
 
-// isEnabled returns the current enabled state (thread-safe).
-func (r *Reconciler) isEnabled() bool {
-	return r.enabled.Load()
+func (r *Reconciler) endCycle() {
+	r.activeCycle.Store(nil)
+	r.reconcileMu.Unlock()
+}
+
+// providersForCycle keeps routing, storage holds, and deletion counts on the
+// same roster. Operations outside a cycle read the current registry.
+func (r *Reconciler) providersForCycle() provider.RoutingView {
+	if policy := r.activeCycle.Load(); policy != nil {
+		return policy.providers
+	}
+	return r.providers
+}
+
+// isDryRun returns the mode of the active cycle, or the requested mode when idle.
+func (r *Reconciler) isDryRun() bool {
+	if policy := r.activeCycle.Load(); policy != nil {
+		return policy.dryRun
+	}
+	return r.dryRun.Load()
 }
 
 // SetEnabled enables or disables reconciliation.
@@ -564,10 +746,10 @@ func (r *Reconciler) SetEnabled(enabled bool) {
 	)
 }
 
-// SetDryRun enables or disables dry-run mode.
+// SetDryRun sets the dry-run mode for subsequent reconciliation cycles.
 func (r *Reconciler) SetDryRun(dryRun bool) {
 	r.dryRun.Store(dryRun)
-	r.logger.Info("dry-run mode changed",
+	r.logger.Info("dry-run mode requested",
 		slog.Bool("dry_run", dryRun),
 	)
 }
@@ -585,47 +767,11 @@ func (r *Reconciler) KnownHostnames() []string {
 	return hostnames
 }
 
-// RecoveredMetadata returns a copy of the recovered metadata map.
-// This is primarily useful for debugging and testing.
-func (r *Reconciler) RecoveredMetadata() map[string]map[string]string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.recoveredMetadata == nil {
-		return nil
-	}
-
-	// Return a shallow copy to prevent mutation
-	result := make(map[string]map[string]string, len(r.recoveredMetadata))
-	for k, v := range r.recoveredMetadata {
-		result[k] = v
-	}
-	return result
-}
-
-// getRecoveredMetadata returns recovered metadata for a hostname and clears
-// it from the map. This implements "use once" semantics — after the first
-// reconciliation consumes the recovered metadata, it's gone.
-func (r *Reconciler) getRecoveredMetadata(hostname string) map[string]string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if r.recoveredMetadata == nil {
-		return nil
-	}
-
-	normalized := source.NormalizeHostname(hostname)
-	meta, ok := r.recoveredMetadata[normalized]
-	if !ok {
-		return nil
-	}
-	delete(r.recoveredMetadata, normalized)
-	return meta
-}
-
-// RecoverOwnership scans all providers for ownership TXT records and populates
-// the knownHostnames map. This should be called once on startup before the first
-// reconciliation to enable orphan cleanup for records created before a restart.
+// RecoverOwnership scans all providers for ownership TXT records and seeds the
+// known hostnames with the names they claim, so that after a restart an event
+// for a name this instance already manages waits for a full reconciliation
+// instead of being handled as a new name. Withdrawal after a restart does not
+// depend on it: each full reconciliation reads the durable markers itself.
 //
 // Only runs if both CleanupOrphans and OwnershipTracking are enabled.
 func (r *Reconciler) RecoverOwnership(ctx context.Context) error {
@@ -640,7 +786,6 @@ func (r *Reconciler) RecoverOwnership(ctx context.Context) error {
 	r.logger.Info("recovering ownership state from DNS providers")
 
 	totalRecovered := 0
-	recoveredMeta := make(map[string]map[string]string)
 	var failedProviders []string
 
 	for _, inst := range r.providers.All() {
@@ -660,14 +805,6 @@ func (r *Reconciler) RecoverOwnership(ctx context.Context) error {
 				// Normalize hostname for case-insensitive comparison (RFC 1035)
 				normalized := source.NormalizeHostname(rh.Hostname)
 				r.knownHostnames[normalized] = struct{}{}
-				// Track which provider this hostname was recovered from (#51).
-				// This seeds the provider mapping so orphan cleanup can target
-				// the correct provider even on the first reconciliation after restart.
-				r.hostnameProviders[normalized] = appendUnique(r.hostnameProviders[normalized], inst.Name())
-				// Store recovered metadata if present
-				if len(rh.Metadata) > 0 {
-					recoveredMeta[normalized] = rh.Metadata
-				}
 			}
 			r.mu.Unlock()
 
@@ -679,14 +816,8 @@ func (r *Reconciler) RecoverOwnership(ctx context.Context) error {
 		}
 	}
 
-	// Store recovered metadata for use in first reconciliation cycle
-	r.mu.Lock()
-	r.recoveredMetadata = recoveredMeta
-	r.mu.Unlock()
-
 	r.logger.Info("ownership recovery complete",
 		slog.Int("total_hostnames", totalRecovered),
-		slog.Int("hostnames_with_metadata", len(recoveredMeta)),
 		slog.Int("failed_providers", len(failedProviders)),
 	)
 
@@ -738,6 +869,8 @@ func (r *Reconciler) recordMetrics(result *Result) {
 			if action.Status == StatusFailed {
 				metrics.RecordsFailedTotal.WithLabelValues(action.Provider, "update").Inc()
 			}
+		case ActionPublish:
+			// Provider activation failures contribute to the overall outcome.
 		case ActionSkip:
 			reason := "unknown"
 			if action.Error != "" {

@@ -11,12 +11,14 @@
 #   2. Sources: Traefik labels, Traefik files, dnsweaver native labels
 #   3. Record types: A, AAAA, SRV, CNAME, TXT ownership
 #   4. Reconciler: create, update, delete, orphan cleanup
-#   5. Provider matching: wildcards, excludes, first-match-wins
+#   5. Provider matching: wildcards, excludes, records on every match
 #   6. Edge cases: duplicates, no-match, invalid labels
 #
 # USAGE:
 #   1. Create secrets: echo "your-token" | docker secret create technitium_token -
-#   2. Create config: Prepare config.yml (see config.example.yml)
+#   2. Create config: Prepare config.yml (see config.example.yml). Name the
+#      provider "test-dns", enable the dnsweaver source and point Traefik file
+#      discovery at /traefik-rules
 #   3. Deploy: docker stack deploy -c docker-stack-testing.example.yml dnsweaver-test
 #   4. Logs: docker service logs -f dnsweaver-test_dnsweaver
 #   5. Health: curl http://<swarm-ip>:8089/health (test-only network listener below)
@@ -70,6 +72,8 @@ services:
       DNSWEAVER_TEST_DNS_TOKEN_FILE: "/run/secrets/technitium_token"
       TZ: "America/Chicago"
     volumes:
+      # Service discovery reads the Docker API on this manager node
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       # Mount your config file
       - /path/to/config:/config:ro
       # Mount traefik rules for file discovery testing
@@ -118,7 +122,7 @@ services:
       mode: replicated
       replicas: 1
       labels:
-        dnsweaver.hostname: "multi-1.test.example.com,multi-2.test.example.com"
+        dnsweaver.hostnames: "multi-1.test.example.com,multi-2.test.example.com"
         dnsweaver.records.third.hostname: "multi-3.test.example.com"
 
   # ===========================================================================
@@ -250,7 +254,7 @@ services:
 
   # ===========================================================================
   # TEST CASE 10: No Matching Provider (edge case)
-  # Expected: No record created, warning logged "no matching providers"
+  # Expected: No record created, debug log "no matching providers for hostname"
   # ===========================================================================
   test-no-match:
     image: traefik/whoami:latest
@@ -322,9 +326,10 @@ services:
         dnsweaver.records.mc.weight: "100"
 
   # ===========================================================================
-  # TEST CASE 14: Orphan Test Service (scale to 0 to test cleanup)
-  # Deploy with replicas=1, then scale to 0 to test orphan deletion:
-  #   docker service scale dnsweaver-test_test-orphan=0
+  # TEST CASE 14: Orphan Test Service (remove it to test cleanup)
+  # Deploy with replicas=1, then remove the service to test orphan deletion.
+  # Scaling to 0 keeps the service labels, so the record stays.
+  #   docker service rm dnsweaver-test_test-orphan
   # ===========================================================================
   test-orphan:
     image: traefik/whoami:latest

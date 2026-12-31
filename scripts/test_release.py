@@ -21,14 +21,14 @@ OLD = "sha256:" + "c" * 64
 REPOS = ["ghcr.io/example/dnsweaver", "docker.io/example/dnsweaver"]
 
 
-def metadata_fixture(arch="amd64", history=None):
+def metadata_fixture(arch="amd64", history=None, version="v3.0.0"):
     config = {
         "architecture": arch,
         "os": "linux",
         "config": {
             "Labels": {
                 "org.opencontainers.image.revision": SOURCE,
-                "org.opencontainers.image.version": "v3.0.0",
+                "org.opencontainers.image.version": version,
                 "org.opencontainers.image.source": "https://github.com/maxfield-allison/dnsweaver",
             }
         },
@@ -46,7 +46,7 @@ def metadata_fixture(arch="amd64", history=None):
     ).encode()
     image = {
         "source": SOURCE,
-        "version": "v3.0.0",
+        "version": version,
         "arch": arch,
         "digest": r.digest(manifest_bytes),
         "image": "staging.invalid/example/dnsweaver@" + r.digest(manifest_bytes),
@@ -864,6 +864,18 @@ class SBOMScanTests(unittest.TestCase):
             self.scan()
         self.assertFalse((self.directory / "amd64/qualified.json").exists())
 
+    def test_scan_does_not_normalize_duplicate_image_receipt_keys(self):
+        path = self.directory / "amd64/image.json"
+        path.write_text('{"version": "incorrect",' + path.read_text()[1:])
+        with (
+            patch.object(r, "OUT", self.directory),
+            patch.object(r, "run") as run,
+            self.assertRaisesRegex(ValueError, "duplicate JSON object keys"),
+        ):
+            r.scan("amd64")
+        run.assert_not_called()
+        self.assertFalse((self.directory / "amd64/qualified.json").exists())
+
 
 class ImageMetadataTests(unittest.TestCase):
     def test_known_staging_metadata_in_config_is_rejected(self):
@@ -999,22 +1011,35 @@ class QualificationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.directory = Path(self.tmp.name)
+        self.root = Path(self.tmp.name) / "source"
+        self.root.mkdir()
+        self.directory = Path(self.tmp.name) / "release"
+        self.directory.mkdir()
+        self.inputs = {**r.read_json(r.ROOT / "ci/release-inputs.json"), "warning_producers": []}
+        shutil.copyfile(r.ROOT / ".trivyignore", self.root / ".trivyignore")
+        self.enterContext(patch.object(r, "ROOT", self.root))
         self.records = {}
+        self.write_records("v3.0.0")
+
+    def write_records(self, version: str) -> None:
+        """Set up both native receipts and their associated artifacts."""
+        r.write_json(self.root / "ci/release-inputs.json", self.inputs)
         for arch in r.ARCHES:
             folder = self.directory / arch
-            folder.mkdir()
+            folder.mkdir(exist_ok=True)
             (folder / f"sbom-{arch}.cdx.json").write_text('{}\n')
             (folder / "scan.private.json").write_text('{}\n')
-            manifest, config, identity = metadata_fixture(arch)
+            manifest, config, identity = metadata_fixture(arch, version=version)
             (folder / "manifest.private.json").write_bytes(manifest)
             (folder / "config.private.json").write_bytes(config)
-            native_name = r.linux_archive_name("v3.0.0", arch)
+            native_name = r.linux_archive_name(version, arch)
             (folder / native_name).write_bytes(arch.encode())
             record = {**identity,
                 "metadata": r.image_metadata(manifest, config, identity),
-                "inputs": r.read_json(r.ROOT / "ci/release-inputs.json"),
-                "runtime": {"architecture": arch, "version": "v3.0.0", "health": "passed", "pending_provider_readiness": "passed", "loopback_and_network_opt_in": "passed", "user_override": "passed"},
+                "inputs": self.inputs,
+                "runtime": {"architecture": arch, "version": version, "health": "passed", "pending_provider_readiness": "passed", "loopback_and_network_opt_in": "passed", "user_override": "passed",
+                            "upgrade_producers": {"version": version, "warning_producers": self.inputs["warning_producers"],
+                                                  "reviewed_import_producer": "reviewed-import/v1"}},
                 "scan": {"status": "passed", "ignore_sha256": r.digest((r.ROOT / ".trivyignore").read_bytes()), "report_sha256": r.digest(b'{}\n')},
                 "sbom": {"file": f"sbom-{arch}.cdx.json", "sha256": r.digest(b'{}\n')},
                 "native_archive": {"file": native_name, "sha256": r.digest(arch.encode())}}
@@ -1039,6 +1064,58 @@ class QualificationTests(unittest.TestCase):
         self.records["amd64"]["runtime"].pop("user_override")
         r.write_json(self.directory / "amd64/qualified.json", self.records["amd64"])
         with self.assertRaisesRegex(ValueError, "candidate checks did not pass"):
+            self.check()
+
+    def test_unbound_private_candidate_can_qualify(self):
+        version = "sha-" + SOURCE[:12]
+        self.write_records(version)
+        self.assertEqual(len(r.qualification(self.directory, SOURCE, version)), 2)
+
+    def test_unbound_four_and_later_tags_cannot_qualify(self):
+        for version in ("v4.0.0-beta.1", "v4.0.0-rc.1", "v4.0.0", "v5.0.0"):
+            with self.subTest(version=version):
+                self.write_records(version)
+                with self.assertRaisesRegex(ValueError, "require a warning producer binding"):
+                    r.qualification(self.directory, SOURCE, version)
+
+    def test_tag_cannot_qualify_with_a_private_warning_binding(self):
+        self.inputs["warning_producers"] = ["sha-0123456789ab"]
+        self.write_records("v4.0.0")
+        with self.assertRaisesRegex(ValueError, "require a warning producer binding to release tags"):
+            r.qualification(self.directory, SOURCE, "v4.0.0")
+
+    def test_tag_with_matching_warning_binding_can_qualify(self):
+        self.inputs["warning_producers"] = ["v3.7.99"]
+        self.write_records("v4.0.0-rc.1")
+        self.assertEqual(len(r.qualification(self.directory, SOURCE, "v4.0.0-rc.1")), 2)
+
+    def test_one_architecture_cannot_qualify_without_a_matching_producer_receipt(self):
+        for receipt in (None, {"version": "v3.0.0", "warning_producers": ["v2.9.99"],
+                               "reviewed_import_producer": "reviewed-import/v1"}):
+            with self.subTest(receipt=receipt):
+                record = copy.deepcopy(self.records["arm64"])
+                if receipt is None:
+                    record["runtime"].pop("upgrade_producers")
+                else:
+                    record["runtime"]["upgrade_producers"] = receipt
+                r.write_json(self.directory / "arm64/qualified.json", record)
+                with self.assertRaisesRegex(ValueError, "runtime upgrade producers do not match"):
+                    self.check()
+
+    def test_duplicate_producer_inputs_cannot_qualify(self):
+        path = self.root / "ci/release-inputs.json"
+        data = path.read_text()
+        path.write_text('{"warning_producers": ["v3.7.98"],' + data[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object keys"):
+            self.check()
+
+    def test_duplicate_nested_producer_receipt_cannot_qualify(self):
+        path = self.directory / "arm64/qualified.json"
+        data = path.read_text().replace(
+            '"upgrade_producers": {', '"upgrade_producers": {"warning_producers": ["v3.7.98"],', 1,
+        )
+        path.write_text(data)
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object keys"):
             self.check()
 
     def test_tampered_identity_runtime_inputs_policy_and_path(self):
@@ -1102,12 +1179,70 @@ class RuntimeOwnershipTests(unittest.TestCase):
                 output = "amd64\n"
             elif args[-1] == "--version":
                 output = "dnsweaver v3.0.0 (built test)\n"
+            elif args[-2:] == ("upgrade", "producers"):
+                output = '{"version":"v3.0.0","warning_producers":[],"reviewed_import_producer":"reviewed-import/v1"}'
             return subprocess.CompletedProcess(args, 0, output, "")
 
         with patch.object(r, "run", side_effect=fake_run):
-            with self.assertRaises(RuntimeError):
-                r.runtime_checks("test@" + NEW, "amd64", "v3.0.0")
+            with self.assertRaisesRegex(RuntimeError, "container name already exists"):
+                r.runtime_checks("test@" + NEW, "amd64", "v3.0.0", {
+                    "version": "v3.0.0", "warning_producers": [], "reviewed_import_producer": "reviewed-import/v1",
+                })
         self.assertFalse(any(c[:2] == ("docker", "rm") for c in calls))
+
+    def test_producer_probe_requires_exact_version_list_and_import_identity(self):
+        expected = r.expected_upgrade_producers({"warning_producers": ["v3.7.99"]}, "v4.0.0")
+        self.assertEqual(expected, {
+            "version": "v4.0.0", "warning_producers": ["v3.7.99"], "reviewed_import_producer": "reviewed-import/v1",
+        })
+        for diagnostic in (
+            json.dumps({**expected, "version": "v4.0.1"}),
+            json.dumps({**expected, "warning_producers": []}),
+            json.dumps({**expected, "warning_producers": ["v3.7.98"]}),
+            json.dumps({**expected, "reviewed_import_producer": None}),
+            "producers unavailable",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                results = [
+                    subprocess.CompletedProcess([], 0, "", ""),
+                    subprocess.CompletedProcess([], 0, "amd64\n", ""),
+                    subprocess.CompletedProcess([], 0, "dnsweaver v4.0.0 (built test)\n", ""),
+                    subprocess.CompletedProcess([], 0, diagnostic, ""),
+                ]
+                with patch.object(r, "run", side_effect=results) as run:
+                    with self.assertRaisesRegex(ValueError, "upgrade producers (do not match|diagnostic is not JSON)"):
+                        r.runtime_checks("test@" + NEW, "amd64", "v4.0.0", expected)
+                run.assert_called_with("docker", "run", "--rm", "--network", "none", "test@" + NEW, "upgrade", "producers")
+
+    def test_producer_probe_rejects_duplicate_keys_before_health_checks(self):
+        expected = {
+            "version": "v4.0.0", "warning_producers": ["v3.7.99"], "reviewed_import_producer": "reviewed-import/v1",
+        }
+        diagnostic = '{"warning_producers":["v3.7.98"],' + json.dumps(expected)[1:]
+        results = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "amd64\n", ""),
+            subprocess.CompletedProcess([], 0, "dnsweaver v4.0.0 (built test)\n", ""),
+            subprocess.CompletedProcess([], 0, diagnostic, ""),
+        ]
+        with patch.object(r, "run", side_effect=results) as run:
+            with self.assertRaisesRegex(ValueError, "duplicate JSON object keys"):
+                r.runtime_checks("test@" + NEW, "amd64", "v4.0.0", expected)
+        run.assert_called_with("docker", "run", "--rm", "--network", "none", "test@" + NEW, "upgrade", "producers")
+
+    def test_missing_or_invalid_producer_list_is_refused(self):
+        for inputs in (
+            {},
+            {"warning_producers": None},
+            {"warning_producers": "v3.7.99"},
+            {"warning_producers": [True]},
+            {"warning_producers": ["v3.7.99", "v3.7.99"]},
+            {"warning_producers": ["v3.7.99\n"]},
+            {"warning_producers": ["reviewed-import/v1"]},
+        ):
+            with self.subTest(inputs=inputs):
+                with self.assertRaisesRegex(ValueError, "must declare an exact warning producer list"):
+                    r.expected_upgrade_producers(inputs, "sha-" + SOURCE[:12])
 
 
     def test_shell_checks_do_not_clean_up_failed_create(self):

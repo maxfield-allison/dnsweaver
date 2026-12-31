@@ -11,9 +11,11 @@ import (
 )
 
 type extractedClaims struct {
-	Claims []*source.Hostname
-	// TTLs of equivalent declarations discarded during source selection.
+	// TTLs of equivalent explicit declarations collapsed by selection.
 	CollapsedTTLs map[*source.Hostname][]int
+	Claims        []*source.Hostname
+	DockerIDs     map[*source.Hostname]string
+	Unlabeled     map[string]bool
 	Unique        map[string]*source.Hostname
 	Complete      bool
 }
@@ -22,19 +24,35 @@ func (r *Reconciler) extractClaims(ctx context.Context, workloads []workload.Wor
 	extracted := extractedClaims{
 		Unique:        make(map[string]*source.Hostname),
 		CollapsedTTLs: make(map[*source.Hostname][]int),
-		Complete:      true,
+		DockerIDs:     make(map[*source.Hostname]string), Unlabeled: make(map[string]bool),
+		Complete: true,
 	}
 	origins := make(map[string]string)
 	reportedDuplicates := make(map[string]struct{})
 
 	for _, currentWorkload := range workloads {
+		var dockerID string
+		if r.dockerScope != "" && currentWorkload.Platform == workload.PlatformDocker {
+			dockerID = dockerWorkloadKey(currentWorkload.ID)
+			if currentWorkload.Labels == nil {
+				extracted.Unlabeled[dockerID] = true
+			}
+		}
 		hostnames, complete := r.sources.ExtractAllWithStatus(ctx, currentWorkload)
+		if currentWorkload.IsKubernetes() {
+			var routingComplete bool
+			hostnames, routingComplete = suppressKubernetesNativeDuplicates(hostnames)
+			complete = complete && routingComplete
+		}
 		if !complete {
 			extracted.Complete = false
 		}
 		valid := r.validateClaims(hostnames, currentWorkload.Name, false, result)
-		selected := selectClaimsWithinWorkload(valid, extracted.CollapsedTTLs)
+		selected := selectClaimsWithTTLs(valid, r.dockerScope != "", extracted.CollapsedTTLs)
 		for _, claim := range selected {
+			if dockerID != "" {
+				extracted.DockerIDs[claim] = dockerID
+			}
 			normalized := claim.NormalizedName()
 			if firstWorkload, exists := origins[normalized]; exists && firstWorkload != currentWorkload.Name {
 				duplicateKey := normalized + "\x00" + currentWorkload.Name
@@ -60,12 +78,49 @@ func (r *Reconciler) extractClaims(ctx context.Context, workloads []workload.Wor
 		extracted.Complete = false
 	}
 	validFiles := r.validateClaims(fileHostnames, "", true, result)
-	for _, claim := range selectClaimsWithinWorkload(validFiles, extracted.CollapsedTTLs) {
+	for _, claim := range selectClaimsWithTTLs(validFiles, r.dockerScope != "", extracted.CollapsedTTLs) {
 		extracted.Claims = append(extracted.Claims, claim)
 		extracted.addUnique(claim)
 	}
 
 	return extracted
+}
+
+// An explicit Kubernetes route governs the matching simple native declaration
+// on the same workload. Resolve that duplicate before validation so rejecting
+// the explicit record cannot publish the simple declaration elsewhere.
+func suppressKubernetesNativeDuplicates(hostnames source.Hostnames) (source.Hostnames, bool) {
+	// A present key fences the native claim. Its value records whether at
+	// least one explicit claim for that name passed hostname validation.
+	var explicit map[string]bool
+	for _, claim := range hostnames {
+		if claim.Source != "kubernetes" || claim.RecordHints == nil || claim.RecordHints.Provider == "" {
+			continue
+		}
+		if explicit == nil {
+			explicit = make(map[string]bool)
+		}
+		name := claim.NormalizedName()
+		explicit[name] = explicit[name] || claim.IsValid()
+	}
+	if len(explicit) == 0 {
+		return hostnames, true
+	}
+
+	complete := true
+	retained := hostnames[:0]
+	for _, claim := range hostnames {
+		if claim.Source == "dnsweaver" && claim.Router == "" && (claim.RecordHints == nil || claim.RecordHints.Provider == "") {
+			if valid, found := explicit[claim.NormalizedName()]; found {
+				// A rejected explicit declaration is insufficient evidence
+				// to withdraw records that a valid simple claim had covered.
+				complete = complete && (valid || !claim.IsValid())
+				continue
+			}
+		}
+		retained = append(retained, claim)
+	}
+	return retained, complete
 }
 
 func (r *Reconciler) validateClaims(hostnames source.Hostnames, workloadName string, fromFile bool, result *Result) source.Hostnames {
@@ -98,10 +153,18 @@ func (e *extractedClaims) addUnique(claim *source.Hostname) {
 	e.Unique[normalized] = claim
 }
 
-// selectClaimsWithinWorkload preserves distinct record members declared by one
-// workload while retaining the existing precedence rule between a bare source
-// claim and a record-specific claim for the same hostname.
-func selectClaimsWithinWorkload(hostnames source.Hostnames, collapsedTTLs map[*source.Hostname][]int) []*source.Hostname {
+// SelectRoutingClaims applies the same workload precedence to the offline
+// routing check. The first entrypoint wins when a source emits several
+// bare claims for one name.
+func SelectRoutingClaims(hostnames source.Hostnames) []*source.Hostname {
+	return selectClaims(hostnames, false)
+}
+
+func selectClaims(hostnames source.Hostnames, keepExplicit bool) []*source.Hostname {
+	return selectClaimsWithTTLs(hostnames, keepExplicit, nil)
+}
+
+func selectClaimsWithTTLs(hostnames source.Hostnames, keepExplicit bool, collapsedTTLs map[*source.Hostname][]int) []*source.Hostname {
 	selected := make([]*source.Hostname, 0, len(hostnames))
 	for i := range hostnames {
 		candidate := &hostnames[i]
@@ -133,6 +196,11 @@ func selectClaimsWithinWorkload(hostnames source.Hostnames, collapsedTTLs map[*s
 			existing := selected[index]
 			switch {
 			case sameDeclaredMember(existing, candidate):
+				// Keep both explicit declarations until their routed values and
+				// defaults are known. Otherwise the first source can hide a conflict.
+				if keepExplicit && existing.RecordHints != nil && candidate.RecordHints != nil {
+					continue
+				}
 				if collapsedTTLs != nil && existing.RecordHints != nil && candidate.RecordHints != nil &&
 					existing.RecordHints.TTL != candidate.RecordHints.TTL {
 					collapsedTTLs[existing] = append(collapsedTTLs[existing], candidate.RecordHints.TTL)

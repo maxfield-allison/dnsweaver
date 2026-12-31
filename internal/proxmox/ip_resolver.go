@@ -44,10 +44,8 @@ type ResolveOptions struct {
 	// work and the LXC interfaces fallback is only consulted for a missing V4.
 	WantV6 bool
 
-	// SkipV4 reports that IPv4 is not wanted (IP_VERSION=ipv6). The resolver
-	// still reads an IPv4 address when it finds one; this only tells the
-	// static fallback for a running VM that an IPv6 address alone is a
-	// complete answer.
+	// SkipV4 reports that IPv4 is not required (IP_VERSION=ipv6), so a
+	// static IPv6 address can satisfy the requested families on its own.
 	SkipV4 bool
 
 	// StaticOnly restricts resolution to addresses written in the guest
@@ -117,7 +115,7 @@ func resolveLXCIPs(ctx context.Context, client *Client, resource ClusterResource
 	}
 
 	resolved := resolveLXCFromConfig(cfg, opts)
-	if opts.StaticOnly || !needsLiveLookup(resolved, opts) {
+	if opts.StaticOnly || opts.coversWantedFamilies(resolved) {
 		return resolved, nil
 	}
 
@@ -135,6 +133,12 @@ func resolveLXCIPs(ctx context.Context, client *Client, resource ClusterResource
 		return resolved, fmt.Errorf("fetching live interfaces for LXC %d on %s: %w", resource.VMID, resource.Node, err)
 	}
 
+	// PVE may lose the container PID after the cluster inventory reported it
+	// running. A null live response cannot establish that its addresses are gone.
+	if ifaces == nil {
+		return resolved, fmt.Errorf("live interfaces unavailable for LXC %d on %s", resource.VMID, resource.Node)
+	}
+
 	live := resolveLXCFromInterfaces(ifaces, opts)
 	if resolved.V4 == "" {
 		resolved.V4 = live.V4
@@ -143,15 +147,6 @@ func resolveLXCIPs(ctx context.Context, client *Client, resource ClusterResource
 		resolved.V6 = live.V6
 	}
 	return resolved, nil
-}
-
-// needsLiveLookup reports whether the interfaces endpoint should be consulted
-// to fill in addresses the container config did not provide.
-func needsLiveLookup(resolved ResolvedIPs, opts ResolveOptions) bool {
-	if resolved.V4 == "" {
-		return true
-	}
-	return opts.WantV6 && resolved.V6 == ""
 }
 
 // resolveLXCFromConfig extracts statically configured addresses from every
@@ -282,7 +277,7 @@ func resolveVMFromConfig(cfg *VMConfig, opts ResolveOptions) ResolvedIPs {
 // answer would turn a missing family into a deleted record.
 //
 // An empty or unreadable fallback would let orphan cleanup delete records for
-// a running VM. Return the cause so the caller can hold this VM's names.
+// a running VM. Return the cause so the caller can hold that guest's records.
 func resolveVMAgentFailure(ctx context.Context, client *Client, resource ClusterResource, logger *slog.Logger, opts ResolveOptions, agentErr error) (ResolvedIPs, error) {
 	var notRunning *ErrAgentNotRunning
 	if !errors.As(agentErr, &notRunning) {

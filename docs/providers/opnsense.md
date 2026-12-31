@@ -48,35 +48,41 @@ environment:
 | `RECONFIGURE_MODE` | No | `per_write` | `per_write` (reload after every change) or `never` |
 | `TLS_CA_FILE` | No | – | Path to a PEM CA bundle (for private CA on OPNsense) |
 | `TLS_SKIP_VERIFY` | No | `false` | Bypass certificate verification (**insecure**) |
-| `RECORD_TYPE` | Yes | – | `A` or `AAAA` |
-| `TARGET` | Yes | – | IP address |
-| `DOMAINS` | Yes | – | Glob patterns to match |
+| `RECORD_TYPE` | No | `A` | `A` or `AAAA` |
+| `TARGET` | Yes, unless `TARGET_MODE` is set | – | IP address |
+| `DOMAINS` | Yes, or `DOMAINS_REGEX` | – | Glob patterns to match |
 | `EXCLUDE_DOMAINS` | No | – | Patterns to exclude |
 
-## Record Types (v1)
+## Record Types
 
-Both engines support **A** and **AAAA** host overrides. CNAME and other record types are not implemented in the first release.
+Both engines support **A** and **AAAA** host overrides. CNAME and other record types are not supported.
 
 ## Ownership Marking
 
 Neither Unbound nor Dnsmasq host overrides expose TXT records, so dnsweaver cannot write its usual `_dnsweaver.*` ownership record.
 
-Instead, every record dnsweaver creates carries a marker in the OPNsense **description** field:
+Instead, dnsweaver writes a marker in the OPNsense **description** field in the same API call that adds the row, so a row never exists without it:
 
 ```
-dnsweaver:{provider-name}
+dnsweaver:v2|{DNSWEAVER_INSTANCE_ID}|{provider-name}
 ```
 
-Two consequences:
+With no `DNSWEAVER_INSTANCE_ID` set, the instance part is `default`. dnsweaver keeps the UUID OPNsense returns for the new row and reads the marker back after a restart, so it removes the records it added when their workloads go away, with no adoption step. After a lost reply the row is still there with its marker, so the next cycle owns it.
 
-1. **Deletion requires the exact description of the current local provider.** dnsweaver checks the current row before deleting it. Rows with edited descriptions, including annotations after the marker, remain in place.
-2. **Creating records requires a provider name without whitespace or pipe characters.** Older descriptions can contain either a longer provider name or an annotation. dnsweaver holds these rows for operator review because it cannot distinguish the two formats safely.
+Before deleting by UUID, dnsweaver checks that the current inventory still shows a matching UUID, owner marker, name and address. The API delete takes the UUID and cannot check for edits made after that read. Manual rows and rows with annotated descriptions are excluded from ownership, including a manual override with the same name and address.
 
-If the provider name is valid, verify the override's owner in OPNsense before removing an annotation to restore the exact marker.
+**Single writer.** A row with the exact 3.x description `dnsweaver:{provider-name}` remains managed. After a successful add or delete, dnsweaver tries to rewrite the remaining exact legacy descriptions in `ZONE` (or across the firewall when no zone is set). It logs a failed rewrite and continues to recognize the old description. The API rewrites the description by UUID using the earlier inventory. An annotation added after that inventory read can be overwritten. Pause writers before editing managed descriptions.
+
+**Writers sharing a provider name.** Distinct, stable `DNSWEAVER_INSTANCE_ID` values separate rows carrying the 4.x marker. Every writer sharing the name can still manage and delete rows with the exact 3.x description. Before upgrading writers that share a name or adding a writer, pause all same-name writers
+and follow the [firewall upgrade steps](../upgrading/4.0.md#firewall-pi-hole-api-unifi-and-ovhcloud-rows-are-marked-with-the-instance).
+
+**First explicit ID.** Even a lone writer must pause and follow those steps to verify and relabel
+its exact `dnsweaver:v2|default|<provider name>` descriptions before restarting. Leave ambiguous
+and annotated rows untouched.
+
+Creating managed overrides requires a provider name without whitespace or pipe characters. If you intend to manage an annotated row, verify its owner before editing the description.
 
 If the configured provider name itself contains whitespace or `|`, restoring its old description will not resume management. Choose a valid new name, update the configuration and only verified rows to match, and check routing and scopes before restarting.
-
-The description marker does not contain `DNSWEAVER_INSTANCE_ID`. Separate processes using the same provider name against one firewall can treat each other's rows as their own. Keep their scopes separate and use distinct provider names; the names alone do not make overlapping scopes safe.
 
 ## Reconfigure Semantics
 
@@ -86,6 +92,8 @@ OPNsense requires an explicit "reconfigure" call to reload the resolver after a 
 |------|----------|-------------|
 | `per_write` (default) | Reconfigure after every Create/Delete | Small deployments; correctness over throughput |
 | `never` | Never auto-reconfigure | Large deployments; you reload externally (cron, orchestration) |
+
+If the firewall is unavailable or does not answer the reload, the change is already saved in its configuration. dnsweaver reports an error, tries the reload again on each complete, writable reconciliation until it works, and counts every reconciliation that cannot reload as failed. Until then it changes no other names on that instance; the remaining rows of the name it was working on can still be saved. A dnsweaver restart forgets the pending reload. The reload after the next change applies everything saved so far. If you need the saved changes before then, reconfigure the resolver in OPNsense and check the DNS answers.
 
 Batched/debounced reconfigure is a planned follow-up.
 
@@ -104,12 +112,14 @@ For reference (all POST):
 - `/api/unbound/settings/searchHostOverride` — list rows
 - `/api/unbound/settings/addHostOverride` — create
 - `/api/unbound/settings/delHostOverride/{uuid}` — delete
+- `/api/unbound/settings/setHostOverride/{uuid}` — rewrite a 3.x marker
 - `/api/unbound/service/reconfigure` — reload resolver
 
 **Dnsmasq (OPNsense 24.7+):**
 - `/api/dnsmasq/settings/searchHost`
 - `/api/dnsmasq/settings/addHost`
 - `/api/dnsmasq/settings/delHost/{uuid}`
+- `/api/dnsmasq/settings/setHost/{uuid}` (rewrite a 3.x marker)
 - `/api/dnsmasq/service/reconfigure`
 
 ## Troubleshooting

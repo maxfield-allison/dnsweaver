@@ -3,24 +3,49 @@ package technitium
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"strings"
+	"sync"
 
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
 // Provider implements provider.Provider for Technitium DNS Server.
+//
+// It reads the zone through the HTTP API and writes every record, ownership
+// claim and companion HTTPS record included, as a TSIG-signed DNS UPDATE over
+// TCP to the same server. The HTTP API also prepares the update path when
+// auto-provisioning is on. Nothing is written until the startup check has
+// proved that path (see updatepath.go).
 type Provider struct {
 	name             string
 	url              string // Technitium API URL (recorded for Identity reporting)
 	zone             string
 	ttl              int
-	autoHTTPSRecords bool   // Create companion HTTPS records for A/AAAA records
+	autoHTTPSRecords bool   // Keep companion HTTPS records beside A/AAAA records
 	autoHTTPSALPN    string // ALPN value for companion HTTPS records (e.g., "h2")
 	client           *Client
 	logger           *slog.Logger
+	httpClient       *http.Client
+
+	// DNS UPDATE path settings, fixed at construction.
+	updateServer         string
+	keyName              string
+	tsigSecret           string
+	tsigAlgorithm        string
+	disableAutoProvision bool
+	dryRun               bool
+	// legacyWrites is set when claims are stored as per-host TXT records, the
+	// layout in which an answer and its claim can go out as one update.
+	legacyWrites bool
+
+	pathMu sync.Mutex
+	path   updatePath
 }
 
 // ProviderOption is a functional option for configuring the Provider.
@@ -35,54 +60,78 @@ func WithProviderLogger(logger *slog.Logger) ProviderOption {
 	}
 }
 
-// New creates a new Technitium provider instance.
-func New(name string, config *Config, opts ...ProviderOption) (*Provider, error) {
+// WithProviderHTTPClient sets a pre-configured HTTP client (shared TLS/timeout/UA).
+func WithProviderHTTPClient(client *http.Client) ProviderOption {
+	return func(p *Provider) {
+		if client != nil {
+			p.httpClient = client
+		}
+	}
+}
+
+// newProvider builds the provider fields every constructor shares.
+func newProvider(name string, config *Config) (*Provider, error) {
 	if config == nil {
 		return nil, fmt.Errorf("config is required")
 	}
-
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-
-	p := &Provider{
-		name:             name,
-		url:              config.URL,
-		zone:             config.Zone,
-		ttl:              config.TTL,
-		autoHTTPSRecords: config.AutoHTTPSRecords,
-		autoHTTPSALPN:    config.AutoHTTPSALPN,
-		logger:           slog.Default(),
+	algorithm := config.TSIGAlgorithm
+	if algorithm == "" {
+		algorithm = DefaultTSIGAlgorithm
 	}
+	updateServer, err := config.dnsUpdateAddress()
+	if err != nil {
+		return nil, err
+	}
+	return &Provider{
+		name:                 name,
+		url:                  config.URL,
+		zone:                 config.Zone,
+		ttl:                  config.TTL,
+		autoHTTPSRecords:     config.AutoHTTPSRecords,
+		autoHTTPSALPN:        config.AutoHTTPSALPN,
+		logger:               slog.Default(),
+		updateServer:         updateServer,
+		keyName:              config.tsigKeyName(name),
+		tsigSecret:           config.TSIGSecret,
+		tsigAlgorithm:        algorithm,
+		disableAutoProvision: config.DisableAutoProvision,
+	}, nil
+}
 
+// New creates a new Technitium provider instance.
+func New(name string, config *Config, opts ...ProviderOption) (*Provider, error) {
+	p, err := newProvider(name, config)
+	if err != nil {
+		return nil, err
+	}
 	for _, opt := range opts {
 		opt(p)
 	}
+	p.logCompanionSetting()
 
-	if p.autoHTTPSRecords {
-		p.logger.Info("companion HTTPS records enabled (disable with AUTO_HTTPS_RECORDS=false)",
-			slog.String("provider", name),
-			slog.String("alpn", p.autoHTTPSALPN),
-		)
-	} else {
-		p.logger.Debug("companion HTTPS records disabled",
-			slog.String("provider", name),
-		)
-	}
-
-	// Build client options
 	clientOpts := []ClientOption{WithLogger(p.logger)}
-
-	// Create the API client with the same logger.
+	if p.httpClient != nil {
+		clientOpts = append(clientOpts, WithHTTPClient(p.httpClient))
+	}
 	// NOTE: TLS settings (custom CA, mTLS, skip-verify) are configured at
 	// the framework level via FactoryConfig.HTTP.TLS and applied to the
-	// shared HTTP client constructed in the factory. The legacy path
-	// (calling New() directly with InsecureSkipVerify in Config) used to
-	// override the client here; that bespoke knob was removed in v1.5 in
-	// favor of the unified httputil.TLSConfig.
+	// shared HTTP client constructed in the factory.
 	p.client = NewClient(config.URL, config.Token, clientOpts...)
-
 	return p, nil
+}
+
+func (p *Provider) logCompanionSetting() {
+	if p.autoHTTPSRecords {
+		p.logger.Info("companion HTTPS records enabled (disable with AUTO_HTTPS_RECORDS=false)",
+			slog.String("provider", p.name),
+			slog.String("alpn", p.autoHTTPSALPN),
+		)
+		return
+	}
+	p.logger.Debug("companion HTTPS records disabled", slog.String("provider", p.name))
 }
 
 // NewFromEnv creates a new Technitium provider from environment variables.
@@ -113,7 +162,7 @@ func (p *Provider) Identity() provider.ProviderIdentity {
 	return provider.ProviderIdentity{
 		Type:     "technitium",
 		Endpoint: p.url,
-		Zone:     p.zone,
+		Zone:     provider.NormalizeZone(p.zone),
 	}
 }
 
@@ -139,9 +188,20 @@ func (p *Provider) Zone() string {
 	return p.zone
 }
 
-// Ping checks connectivity to the Technitium server.
+// Ping checks API connectivity and then runs the startup check of the DNS
+// UPDATE path until it has passed once. Dry run checks inventory access
+// instead of the write path. A failed check is the instance's
+// readiness failure: the provider manager keeps the instance pending and /ready
+// reports it, with the specific error.
 func (p *Provider) Ping(ctx context.Context) error {
-	return p.client.Ping(ctx)
+	if err := p.client.Ping(ctx); err != nil {
+		return err
+	}
+	if p.dryRun {
+		_, err := p.client.ListZoneRecords(ctx, p.zone)
+		return err
+	}
+	return p.verifyUpdatePath(ctx)
 }
 
 // List returns all managed records in the zone.
@@ -202,15 +262,20 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 				},
 			})
 		case "HTTPS":
+			// Technitium 15.6 lists the "." target (the owner name) as "".
+			target := r.RData.SvcTargetName
+			if selfTarget(target) {
+				target = companionHTTPSTargetName
+			}
 			records = append(records, provider.Record{
 				Hostname:   r.Name,
 				Type:       provider.RecordTypeHTTPS,
-				Target:     r.RData.SvcTargetName,
+				Target:     target,
 				TTL:        r.TTL,
-				ProviderID: fmt.Sprintf("%s:%s:%d:%s:%s", r.Name, r.Type, r.RData.SvcPriority, r.RData.SvcTargetName, r.RData.SvcParams),
+				ProviderID: fmt.Sprintf("%s:%s:%d:%s:%s", r.Name, r.Type, r.RData.SvcPriority, target, r.RData.SvcParams),
 				HTTPS: &provider.HTTPSData{
 					Priority:   uint16(min(max(0, r.RData.SvcPriority), math.MaxUint16)),
-					TargetName: r.RData.SvcTargetName,
+					TargetName: target,
 					ALPN:       extractALPN(string(r.RData.SvcParams)),
 				},
 			})
@@ -247,216 +312,177 @@ func (p *Provider) List(ctx context.Context) ([]provider.Record, error) {
 	return records, nil
 }
 
-// Create adds a new DNS record.
+// mapInsertError reports a failed prerequisite as a conflict, the way the
+// reconciler expects a lost race to look.
+func mapInsertError(action, hostname string, err error) error {
+	if errors.Is(err, dnsupdate.ErrCreatePrecondition) || errors.Is(err, dnsupdate.ErrRecordNotFound) {
+		return fmt.Errorf("%s record %s: %w: %w", action, hostname, provider.ErrConflict, err)
+	}
+	return fmt.Errorf("%s record %s: %w", action, hostname, err)
+}
+
+// toWireRecord converts a record to the form a DNS UPDATE carries.
+func (p *Provider) toWireRecord(record provider.Record) (dnsupdate.Record, error) {
+	if err := p.ReservedWorkloadName(record.Hostname); err != nil {
+		return dnsupdate.Record{}, err
+	}
+	return dnsupdate.WireRecord(record, p.zoneName(), p.ttl)
+}
+
+// ReservedWorkloadName keeps the startup check separate from workload records.
+func (p *Provider) ReservedWorkloadName(name string) error {
+	if strings.EqualFold(dnsupdate.AbsoluteName(p.zone, name), dnsupdate.AbsoluteName(p.zone, probeName)) {
+		return fmt.Errorf("hostname %s is reserved for the Technitium startup check", name)
+	}
+	return nil
+}
+
+// effectiveTTL is the TTL a record is written with.
+func (p *Provider) effectiveTTL(record provider.Record) int {
+	if record.TTL > 0 {
+		return record.TTL
+	}
+	return p.ttl
+}
+
+// insertOptions are the options of a conditional insert: the companion that
+// goes in the same update as an address record, when one applies.
+func (p *Provider) insertOptions(ctx context.Context, record provider.Record) ([]dnsupdate.ClaimOption, error) {
+	if !needsCompanionHTTPS(record.Type) {
+		return nil, nil
+	}
+	companion, ok, err := p.companionFor(ctx, record.Hostname, record.Type, p.effectiveTTL(record), false)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return []dnsupdate.ClaimOption{dnsupdate.WithCompanion(companion)}, nil
+}
+
+// Create adds a record with a signed DNS UPDATE. A record already present is a
+// no-op. Supported data records join their RRset with a conditional insert
+// that keeps its TTL. An address carries its companion HTTPS in the same update.
 func (p *Provider) Create(ctx context.Context, record provider.Record) error {
-	ttl := record.TTL
-	if ttl <= 0 {
-		ttl = p.ttl
+	stateTXT := record.Type == provider.RecordTypeTXT && provider.IsOwnershipStateRecord(record.Hostname)
+	if provider.IsOwnershipRecord(record.Hostname) || stateTXT || !p.CanConfirmInsertionFor(record.Type) {
+		return p.createPlain(ctx, record)
 	}
-
-	switch record.Type {
-	case provider.RecordTypeA:
-		if err := p.client.AddARecord(ctx, p.zone, record.Hostname, record.Target, ttl); err != nil {
-			return fmt.Errorf("creating A record: %w", err)
-		}
-	case provider.RecordTypeAAAA:
-		if err := p.client.AddAAAARecord(ctx, p.zone, record.Hostname, record.Target, ttl); err != nil {
-			return fmt.Errorf("creating AAAA record: %w", err)
-		}
-	case provider.RecordTypeCNAME:
-		if err := p.client.AddCNAMERecord(ctx, p.zone, record.Hostname, record.Target, ttl); err != nil {
-			return fmt.Errorf("creating CNAME record: %w", err)
-		}
-	case provider.RecordTypeTXT:
-		if err := p.client.AddTXTRecord(ctx, p.zone, record.Hostname, record.Target, ttl); err != nil {
-			return fmt.Errorf("creating TXT record: %w", err)
-		}
-	case provider.RecordTypeSRV:
-		if record.SRV == nil {
-			return fmt.Errorf("creating SRV record: SRV data is required")
-		}
-		if err := p.client.AddSRVRecord(ctx, p.zone, record.Hostname, int(record.SRV.Priority), int(record.SRV.Weight), int(record.SRV.Port), record.Target, ttl); err != nil {
-			return fmt.Errorf("creating SRV record: %w", err)
-		}
-	case provider.RecordTypeHTTPS:
-		if record.HTTPS == nil {
-			return fmt.Errorf("creating HTTPS record: HTTPS data is required")
-		}
-		svcParams := buildSvcParams(record.HTTPS.ALPN)
-		if err := p.client.AddHTTPSRecord(ctx, p.zone, record.Hostname, int(record.HTTPS.Priority), record.HTTPS.TargetName, svcParams, ttl); err != nil {
-			return fmt.Errorf("creating HTTPS record: %w", err)
-		}
-	default:
-		return fmt.Errorf("unsupported record type: %s", record.Type)
+	inserted, err := p.CreateWithOutcome(ctx, record)
+	if err != nil || inserted || !needsCompanionHTTPS(record.Type) {
+		return err
 	}
-
-	p.logger.Info("created record",
-		slog.String("provider", p.name),
-		slog.String("hostname", record.Hostname),
-		slog.String("type", string(record.Type)),
-		slog.String("target", record.Target),
-		slog.Int("ttl", ttl),
-	)
-
-	// Auto-create companion HTTPS record for A/AAAA records when enabled.
-	// This prevents ECH fallback errors in split-horizon DNS environments.
-	if err := p.createCompanionHTTPS(ctx, record.Hostname, record.Type, ttl); err != nil {
+	// The address was already there, so no companion rode with it: bring the
+	// companion in line, as a create always has.
+	client, err := p.writer(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.syncCompanion(ctx, client, record.Hostname, record.Type, p.effectiveTTL(record), false); err != nil {
 		p.logger.Warn("companion HTTPS record creation failed (non-fatal)",
 			slog.String("hostname", record.Hostname),
 			slog.String("error", err.Error()),
 		)
 	}
-
 	return nil
 }
 
-// Delete removes a DNS record.
-func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
-	switch record.Type {
-	case provider.RecordTypeA:
-		if err := p.client.DeleteARecord(ctx, p.zone, record.Hostname, record.Target); err != nil {
-			return fmt.Errorf("deleting A record: %w", err)
-		}
-	case provider.RecordTypeAAAA:
-		if err := p.client.DeleteAAAARecord(ctx, p.zone, record.Hostname, record.Target); err != nil {
-			return fmt.Errorf("deleting AAAA record: %w", err)
-		}
-	case provider.RecordTypeCNAME:
-		if err := p.client.DeleteCNAMERecord(ctx, p.zone, record.Hostname, record.Target); err != nil {
-			return fmt.Errorf("deleting CNAME record: %w", err)
-		}
-	case provider.RecordTypeTXT:
-		if err := p.client.DeleteTXTRecord(ctx, p.zone, record.Hostname, record.Target); err != nil {
-			return fmt.Errorf("deleting TXT record: %w", err)
-		}
-	case provider.RecordTypeSRV:
-		if record.SRV == nil {
-			return fmt.Errorf("deleting SRV record: SRV data is required")
-		}
-		if err := p.client.DeleteSRVRecord(ctx, p.zone, record.Hostname, int(record.SRV.Priority), int(record.SRV.Weight), int(record.SRV.Port), record.Target); err != nil {
-			return fmt.Errorf("deleting SRV record: %w", err)
-		}
-	case provider.RecordTypeHTTPS:
-		if record.HTTPS == nil {
-			return fmt.Errorf("deleting HTTPS record: HTTPS data is required")
-		}
-		svcParams := buildSvcParams(record.HTTPS.ALPN)
-		if err := p.client.DeleteHTTPSRecord(ctx, p.zone, record.Hostname, int(record.HTTPS.Priority), record.HTTPS.TargetName, svcParams); err != nil {
-			return fmt.Errorf("deleting HTTPS record: %w", err)
-		}
-	default:
-		return fmt.Errorf("unsupported record type: %s", record.Type)
+func (p *Provider) createPlain(ctx context.Context, record provider.Record) error {
+	wire, err := p.toWireRecord(record)
+	if err != nil {
+		return fmt.Errorf("encoding %s record: %w", record.Type, err)
 	}
+	client, err := p.writer(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.holdForDisabled(ctx, record.Hostname, record.Type); err != nil {
+		return err
+	}
+	if err := client.Create(ctx, wire); err != nil {
+		return fmt.Errorf("creating %s record: %w", record.Type, err)
+	}
+	p.logRecord("created record", record)
+	return nil
+}
 
-	p.logger.Info("deleted record",
+func (p *Provider) logRecord(message string, record provider.Record) {
+	p.logger.Info(message,
 		slog.String("provider", p.name),
 		slog.String("hostname", record.Hostname),
 		slog.String("type", string(record.Type)),
 		slog.String("target", record.Target),
+		slog.Int("ttl", p.effectiveTTL(record)),
 	)
+}
 
-	// Auto-delete companion HTTPS record when an A/AAAA record is removed.
-	// Uses best-effort: companion may already be gone or manually deleted.
-	if err := p.deleteCompanionHTTPS(ctx, record.Hostname, record.Type); err != nil {
-		p.logger.Warn("companion HTTPS record deletion failed (non-fatal)",
+// Delete removes one exact record with a signed DNS UPDATE. An absent record is
+// a no-op, and siblings in the RRset are untouched. When the last address
+// record at a name goes, a companion HTTPS record dnsweaver generated goes too.
+func (p *Provider) Delete(ctx context.Context, record provider.Record) error {
+	wire, err := p.toWireRecord(record)
+	if err != nil {
+		return fmt.Errorf("encoding %s record: %w", record.Type, err)
+	}
+	client, err := p.writer(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.holdForDisabled(ctx, record.Hostname, record.Type); err != nil {
+		return err
+	}
+	if err := client.Delete(ctx, wire); err != nil {
+		return fmt.Errorf("deleting %s record: %w", record.Type, err)
+	}
+	p.logRecord("deleted record", record)
+
+	// Best effort: the companion may already be gone or manually deleted, and a
+	// failure here must not make a deleted record look undeleted.
+	if err := p.syncCompanion(ctx, client, record.Hostname, record.Type, p.effectiveTTL(record), true); err != nil {
+		p.logger.Warn("companion HTTPS record removal failed (non-fatal)",
 			slog.String("hostname", record.Hostname),
 			slog.String("error", err.Error()),
 		)
 	}
-
 	return nil
 }
 
-// Update modifies an existing DNS record in place.
-// This implements the provider.Updater interface for native update support.
+// Update swaps the existing record for the desired one in a single signed
+// DNS UPDATE that removes the old value and adds the new one. A CNAME or
+// TXT update requires the exact old record to remain. Siblings in the RRset are
+// untouched. It then brings the companion HTTPS record in line.
 func (p *Provider) Update(ctx context.Context, existing, desired provider.Record) error {
-	ttl := desired.TTL
-	if ttl <= 0 {
-		ttl = p.ttl
+	oldWire, err := p.toWireRecord(existing)
+	if err != nil {
+		return fmt.Errorf("encoding existing %s record: %w", existing.Type, err)
 	}
-
-	// Technitium's update API requires identifying the old record and specifying new values
-	switch desired.Type {
-	case provider.RecordTypeA:
-		if existing.Target != desired.Target || existing.TTL != ttl {
-			if err := p.client.UpdateARecord(ctx, p.zone, existing.Hostname, existing.Target, desired.Target, ttl); err != nil {
-				return fmt.Errorf("updating A record: %w", err)
-			}
-		}
-	case provider.RecordTypeAAAA:
-		if existing.Target != desired.Target || existing.TTL != ttl {
-			if err := p.client.UpdateAAAARecord(ctx, p.zone, existing.Hostname, existing.Target, desired.Target, ttl); err != nil {
-				return fmt.Errorf("updating AAAA record: %w", err)
-			}
-		}
-	case provider.RecordTypeCNAME:
-		if err := p.client.UpdateCNAMERecord(ctx, p.zone, existing.Hostname, existing.Target, desired.Target, ttl); err != nil {
-			return fmt.Errorf("updating CNAME record: %w", err)
-		}
-	case provider.RecordTypeSRV:
-		// SRV records need special handling - for now, fall back to delete+create
-		// Technitium doesn't have a straightforward SRV update API
-		if existing.SRV == nil || desired.SRV == nil {
-			return fmt.Errorf("updating SRV record: SRV data is required")
-		}
-		// Delete old record
-		if err := p.client.DeleteSRVRecord(ctx, p.zone, existing.Hostname, int(existing.SRV.Priority), int(existing.SRV.Weight), int(existing.SRV.Port), existing.Target); err != nil {
-			return fmt.Errorf("deleting old SRV record for update: %w", err)
-		}
-		// Create new record
-		if err := p.client.AddSRVRecord(ctx, p.zone, desired.Hostname, int(desired.SRV.Priority), int(desired.SRV.Weight), int(desired.SRV.Port), desired.Target, ttl); err != nil {
-			return fmt.Errorf("creating new SRV record for update: %w", err)
-		}
-	case provider.RecordTypeHTTPS:
-		// Explicit HTTPS records use the existing delete+create path.
-		if existing.HTTPS == nil || desired.HTTPS == nil {
-			return fmt.Errorf("updating HTTPS record: HTTPS data is required")
-		}
-		oldParams := buildSvcParams(existing.HTTPS.ALPN)
-		if err := p.client.DeleteHTTPSRecord(ctx, p.zone, existing.Hostname, int(existing.HTTPS.Priority), existing.HTTPS.TargetName, oldParams); err != nil {
-			return fmt.Errorf("deleting old HTTPS record for update: %w", err)
-		}
-		newParams := buildSvcParams(desired.HTTPS.ALPN)
-		if err := p.client.AddHTTPSRecord(ctx, p.zone, desired.Hostname, int(desired.HTTPS.Priority), desired.HTTPS.TargetName, newParams, ttl); err != nil {
-			return fmt.Errorf("creating new HTTPS record for update: %w", err)
-		}
-	case provider.RecordTypeTXT:
-		// TXT records (ownership markers) don't typically need updates
-		// If value changes, delete and recreate
-		if err := p.client.DeleteTXTRecord(ctx, p.zone, existing.Hostname, existing.Target); err != nil {
-			return fmt.Errorf("deleting old TXT record for update: %w", err)
-		}
-		if err := p.client.AddTXTRecord(ctx, p.zone, desired.Hostname, desired.Target, ttl); err != nil {
-			return fmt.Errorf("creating new TXT record for update: %w", err)
-		}
-	default:
-		return fmt.Errorf("unsupported record type: %s", desired.Type)
+	newWire, err := p.toWireRecord(desired)
+	if err != nil {
+		return fmt.Errorf("encoding desired %s record: %w", desired.Type, err)
 	}
-
-	if err := p.createCompanionHTTPS(ctx, desired.Hostname, desired.Type, ttl); err != nil {
-		return fmt.Errorf("reconciling companion HTTPS record: %w", err)
+	client, err := p.writer(ctx)
+	if err != nil {
+		return err
 	}
-
+	if err := p.holdForDisabled(ctx, desired.Hostname, desired.Type); err != nil {
+		return err
+	}
+	if err := client.Update(ctx, oldWire, newWire); err != nil {
+		return mapInsertError("updating", desired.Hostname, err)
+	}
 	p.logger.Info("updated record",
 		slog.String("provider", p.name),
 		slog.String("hostname", desired.Hostname),
 		slog.String("type", string(desired.Type)),
 		slog.String("old_target", existing.Target),
 		slog.String("new_target", desired.Target),
-		slog.Int("ttl", ttl),
+		slog.Int("ttl", p.effectiveTTL(desired)),
 	)
 
-	return nil
-}
-
-// CanUpdateInPlace reports which records Technitium updates without first deleting them.
-func (p *Provider) CanUpdateInPlace(recordType provider.RecordType) bool {
-	switch recordType {
-	case provider.RecordTypeA, provider.RecordTypeAAAA, provider.RecordTypeCNAME:
-		return true
-	default:
-		return false
+	if needsCompanionHTTPS(desired.Type) {
+		if err := p.syncCompanion(ctx, client, desired.Hostname, desired.Type, p.effectiveTTL(desired), false); err != nil {
+			return fmt.Errorf("reconciling companion HTTPS record: %w", err)
+		}
 	}
+	return nil
 }
 
 // extractALPN extracts the ALPN value from Technitium's svcParams format.
@@ -487,3 +513,6 @@ var _ provider.Provider = (*Provider)(nil)
 
 // Ensure Provider implements provider.Updater at compile time.
 var _ provider.Updater = (*Provider)(nil)
+
+// ReportsWrites implements provider.WriteReporter.
+func (p *Provider) ReportsWrites() {}

@@ -227,6 +227,16 @@ func TestMalformedProgressFailsClosed(t *testing.T) {
 		"duplicate verified": `"verified":[0],"verified":[],"finished":false`,
 		"duplicate finished": `"verified":[],"finished":true,"finished":false`,
 		"mixed case alias":   `"verified":[],"finished":true,"Finished":false`,
+		"null skipped":       `"verified":[],"skipped":null,"finished":false`,
+		"null skip index":    `"verified":[],"skipped":[null],"finished":false`,
+		"duplicate skipped":  `"verified":[],"skipped":[0],"skipped":[],"finished":false`,
+		"mixed case skipped": `"verified":[],"Skipped":[0],"finished":false`,
+		"unsorted skipped":   `"verified":[],"skipped":[1,0],"finished":true`,
+		"repeated skip":      `"verified":[],"skipped":[0,0],"finished":true`,
+		"skip out of range":  `"verified":[],"skipped":[2],"finished":false`,
+		"negative skip":      `"verified":[],"skipped":[-1],"finished":false`,
+		"skipped verified":   `"verified":[0],"skipped":[0],"finished":true`,
+		"skips unfinished":   `"verified":[0],"skipped":[1],"finished":false`,
 	}
 	for name, progress := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -243,6 +253,94 @@ func TestMalformedProgressFailsClosed(t *testing.T) {
 				t.Fatalf("malformed progress verify = %v", err)
 			}
 		})
+	}
+}
+
+func TestSkipRetiresCandidateForGood(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evidence.json")
+	l := testLedger(t, path)
+	capture, err := l.CaptureOnce(t.Context(), producer, testCandidates())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipErr := l.Skip(t.Context(), capture.CaptureID, 1); skipErr != nil {
+		t.Fatal(skipErr)
+	}
+	l = testLedger(t, path)
+	got, err := l.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Finished || !slices.Equal(got.Skipped, []int{1}) || !slices.Equal(got.Pending(), []int{0}) || got.CaptureID != capture.CaptureID {
+		t.Fatalf("skip was not saved: %+v", got)
+	}
+	if err = l.Verify(t.Context(), capture.CaptureID, 1, func(Candidate) error {
+		t.Fatal("skipped candidate reached adoption")
+		return nil
+	}); err == nil {
+		t.Fatal("skipped candidate was verified")
+	}
+	if err = l.Verify(t.Context(), capture.CaptureID, 0, func(Candidate) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.Skip(t.Context(), capture.CaptureID, 0); err == nil {
+		t.Fatal("verified candidate was skipped")
+	}
+	got, err = l.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Finished || !slices.Equal(got.Verified, []int{0}) || !slices.Equal(got.Skipped, []int{1}) {
+		t.Fatalf("verified and skipped candidates did not finish the ledger: %+v", got)
+	}
+}
+
+// A 3.7.1 build refuses a field it does not know, so a rollback depends on
+// these exact bytes.
+func TestLedgerWithoutSkipsKeepsItsOriginalBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evidence.json")
+	l := testLedger(t, path)
+	capture, err := l.CaptureOnce(t.Context(), producer, testCandidates()[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = l.Verify(t.Context(), capture.CaptureID, 0, func(Candidate) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{
+  "format": "dnsweaver-upgrade-evidence/v1",
+  "producer_version": "3.12.0",
+  "instance_id": "dnsweaver-east",
+  "provider": {
+    "type": "pihole",
+    "endpoint": "https://dns.example",
+    "zone": "example"
+  },
+  "candidates": [
+    {
+      "section": "hosts",
+      "raw": "MTkyLjAuMi4xMCAgb25lLmV4YW1wbGUNCg==",
+      "member": {
+        "hostname": "one.example",
+        "type": "A",
+        "target": "192.0.2.10",
+        "ttl": 0
+      }
+    }
+  ],
+  "capture_id": "bf36169313c50c5dae2d9483df73ee9e3cb509af43d9b3cca5856b44ef84018e",
+  "verified": [
+    0
+  ],
+  "finished": true
+}
+`
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("ledger bytes changed:\n%s", got)
 	}
 }
 
@@ -396,22 +494,4 @@ type notifyLockFS struct {
 func (fs notifyLockFS) Lock(ctx context.Context, path string) (func() error, error) {
 	close(fs.attempted)
 	return fs.OS.Lock(ctx, path)
-}
-
-func TestLoadReportsTheSavedInstanceID(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "evidence.json")
-	if _, err := testLedger(t, path).CaptureOnce(t.Context(), producer, testCandidates()); err != nil {
-		t.Fatal(err)
-	}
-	other, err := Open(path, "another", testIdentity())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = other.Load(t.Context())
-
-	var mismatch *InstanceMismatchError
-	if !errors.As(err, &mismatch) || mismatch.SavedID != "dnsweaver-east" {
-		t.Fatalf("error = %v, want the saved instance ID", err)
-	}
 }

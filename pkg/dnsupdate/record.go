@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/miekg/dns"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
 // Record represents a DNS record for RFC 2136 operations.
@@ -33,6 +35,11 @@ type Record struct {
 
 	// Port is used for SRV records.
 	Port uint16
+
+	// Params holds the SVCB or HTTPS parameters in presentation form, such as
+	// "alpn=h2". For those types Priority is the SvcPriority and RData the
+	// target name.
+	Params string
 }
 
 // TypeString returns the string representation of the record type.
@@ -80,17 +87,10 @@ func (r Record) ToRR() (dns.RR, error) {
 		return &dns.CNAME{Hdr: header, Target: target}, nil
 
 	case dns.TypeTXT:
-		if !ownershipTXTName(r.Name) {
-			return &dns.TXT{Hdr: header, Txt: []string{r.RData}}, nil
+		parts, err := txtStrings(r.RData)
+		if err != nil {
+			return nil, err
 		}
-		// One TXT RR may contain multiple wire strings, each at most 255 bytes.
-		text := r.RData
-		var parts []string
-		for len(text) > 255 {
-			parts = append(parts, text[:255])
-			text = text[255:]
-		}
-		parts = append(parts, text)
 		return &dns.TXT{Hdr: header, Txt: parts}, nil
 
 	case dns.TypeMX:
@@ -126,6 +126,9 @@ func (r Record) ToRR() (dns.RR, error) {
 			ns += "."
 		}
 		return &dns.NS{Hdr: header, Ns: ns}, nil
+
+	case dns.TypeHTTPS:
+		return r.httpsRR(header)
 
 	case dns.TypeCAA:
 		// CAA format: flag tag value (e.g., "0 issue letsencrypt.org")
@@ -169,11 +172,15 @@ func RecordFromRR(rr dns.RR) (Record, error) {
 		record.RData = v.Target
 
 	case *dns.TXT:
-		separator := " "
-		if ownershipTXTName(header.Name) {
-			separator = ""
+		if catalogRecordName(header.Name) {
+			record.RData = strings.Join(v.Txt, " ")
+		} else {
+			var err error
+			record.RData, err = txtPayload(v.Txt)
+			if err != nil {
+				return Record{}, err
+			}
 		}
-		record.RData = strings.Join(v.Txt, separator)
 
 	case *dns.MX:
 		record.RData = v.Mx
@@ -194,6 +201,11 @@ func RecordFromRR(rr dns.RR) (Record, error) {
 	case *dns.CAA:
 		record.RData = fmt.Sprintf("%d %s %s", v.Flag, v.Tag, v.Value)
 
+	case *dns.HTTPS:
+		record.Priority = v.Priority
+		record.RData = v.Target
+		record.Params = svcbParams(v.Value)
+
 	default:
 		return record, fmt.Errorf("unsupported record type: %s", dns.TypeToString[header.Rrtype])
 	}
@@ -201,9 +213,80 @@ func RecordFromRR(rr dns.RR) (Record, error) {
 	return record, nil
 }
 
+// httpsRR builds an HTTPS record. The text form goes through the DNS library's
+// own parser, so the parameters are checked as the wire format needs them.
+func (r Record) httpsRR(header dns.RR_Header) (dns.RR, error) {
+	target := r.RData
+	if target == "" {
+		target = "."
+	}
+	text := fmt.Sprintf("%s %d IN HTTPS %d %s %s", header.Name, header.Ttl, r.Priority, target, r.Params)
+	rr, err := dns.NewRR(text)
+	if err != nil {
+		return nil, fmt.Errorf("invalid HTTPS record %q: %w", text, err)
+	}
+	https, ok := rr.(*dns.HTTPS)
+	if !ok {
+		return nil, fmt.Errorf("invalid HTTPS record %q", text)
+	}
+	return https, nil
+}
+
+// svcbParams renders SVCB parameters as "key=value" pairs in key order.
+func svcbParams(values []dns.SVCBKeyValue) string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		parts = append(parts, value.Key().String()+"="+value.String())
+	}
+	return strings.Join(parts, " ")
+}
+
 func ownershipTXTName(name string) bool {
-	name = strings.ToLower(name)
-	return strings.HasPrefix(name, "_dnsweaver-state.") || strings.HasPrefix(name, "_dw-p.") || strings.HasPrefix(name, "_dnsweaver.")
+	return provider.IsOwnershipStateRecord(name) || provider.IsOwnershipRecord(name)
+}
+
+const txtStringBytes = 255
+
+func txtStrings(payload string) ([]string, error) {
+	chunks := max(1, (len(payload)+txtStringBytes-1)/txtStringBytes)
+	if len(payload)+chunks > dns.MaxMsgSize {
+		return nil, fmt.Errorf("TXT value cannot fit in one DNS record (%d bytes)", len(payload))
+	}
+	parts := make([]string, 0, chunks)
+	for {
+		count := min(len(payload), txtStringBytes)
+		parts = append(parts, escapeTXTString(payload[:count]))
+		if len(payload) == count {
+			return parts, nil
+		}
+		payload = payload[count:]
+	}
+}
+
+// Escape bytes as miekg/dns returns them from Unpack, so the same RR can be
+// recognized and removed later. Chunk boundaries count payload bytes.
+func escapeTXTString(payload string) string {
+	escaped := make([]byte, 0, len(payload))
+	for i := 0; i < len(payload); i++ {
+		b := payload[i]
+		switch {
+		case b == '\\' || b == '"':
+			escaped = append(escaped, '\\', b)
+		case b < ' ' || b > '~':
+			escaped = fmt.Appendf(escaped, "\\%03d", b)
+		default:
+			escaped = append(escaped, b)
+		}
+	}
+	return string(escaped)
+}
+
+func txtPayload(parts []string) (string, error) {
+	quoted := "\"" + strings.Join(parts, "\" \"") + "\""
+	if decoded, ok := provider.DecodeTXTStrings(quoted); ok {
+		return decoded, nil
+	}
+	return "", fmt.Errorf("decoding TXT character strings")
 }
 
 // NewARecord creates a new A record.
@@ -311,6 +394,7 @@ func SupportedTypes() []uint16 {
 		dns.TypePTR,
 		dns.TypeNS,
 		dns.TypeCAA,
+		dns.TypeHTTPS,
 	}
 }
 

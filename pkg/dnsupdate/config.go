@@ -1,6 +1,7 @@
 package dnsupdate
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -49,8 +50,10 @@ const (
 
 // Config holds RFC 2136 Dynamic DNS client configuration.
 type Config struct {
+	TransportConfig
+
 	// Server is the DNS server address in host:port format (required).
-	// If port is omitted, defaults to 53.
+	// If port is omitted, defaults to 853 for TLS and 53 otherwise.
 	Server string
 
 	// Zone is the DNS zone to update (required).
@@ -79,6 +82,9 @@ type Config struct {
 // Validate checks that all required configuration is present and valid.
 func (c *Config) Validate() error {
 	var errs []string
+	if err := c.TransportConfig.Validate(c.Server, c.UseTCP); err != nil {
+		errs = append(errs, err.Error())
+	}
 
 	if c.Server == "" {
 		errs = append(errs, "server is required")
@@ -102,11 +108,8 @@ func (c *Config) Validate() error {
 			errs = append(errs, "tsig_secret is required when using TSIG authentication")
 		}
 
-		if c.TSIGAlgorithm != "" {
-			alg := c.GetTSIGAlgorithm()
-			if alg != TSIGAlgorithmMD5 && alg != TSIGAlgorithmSHA256 && alg != TSIGAlgorithmSHA512 {
-				errs = append(errs, fmt.Sprintf("unsupported tsig_algorithm: %s (supported: hmac-md5, hmac-sha256, hmac-sha512)", c.TSIGAlgorithm))
-			}
+		if err := c.ValidateTSIGAlgorithm(); err != nil {
+			errs = append(errs, err.Error())
 		}
 	}
 
@@ -122,27 +125,23 @@ func (c *Config) Validate() error {
 }
 
 // GetServer returns the server address with port.
-// If no port is specified, appends the default DNS port (53).
-// Handles IPv6 addresses correctly (e.g., "[::1]:53", "[::1]").
+// The default port is 853 for TLS and 53 otherwise.
 func (c *Config) GetServer() string {
 	if c.Server == "" {
 		return ""
 	}
-
-	// Try to split host:port — works for "host:port", "[::1]:port", etc.
-	_, _, err := net.SplitHostPort(c.Server)
-	if err == nil {
-		// Already has a port
+	if _, _, err := net.SplitHostPort(c.Server); err == nil {
 		return c.Server
 	}
-
-	// No port specified — append default.
-	// For bare IPv6 like "::1", wrap in brackets first.
-	if strings.Contains(c.Server, ":") {
-		return fmt.Sprintf("[%s]:%d", c.Server, DefaultPort)
+	port := DefaultPort
+	if c.Transport == transportTLS {
+		port = defaultTLSPort
 	}
-
-	return fmt.Sprintf("%s:%d", c.Server, DefaultPort)
+	host := c.Server
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // GetTimeout returns the configured timeout or the default.
@@ -174,6 +173,15 @@ func (c *Config) GetTSIGAlgorithm() string {
 	}
 }
 
+// ValidateTSIGAlgorithm checks the same normalized value for offline checks
+// and client setup. Never echo a potentially misplaced secret.
+func (c *Config) ValidateTSIGAlgorithm() error {
+	if !isValidAlgorithm(c.GetTSIGAlgorithm()) {
+		return errors.New("unsupported tsig_algorithm (supported: hmac-md5, hmac-sha256, hmac-sha512)")
+	}
+	return nil
+}
+
 // HasTSIG returns true if TSIG authentication is configured.
 func (c *Config) HasTSIG() bool {
 	return c.TSIGKeyName != "" && c.TSIGSecret != ""
@@ -189,7 +197,10 @@ func (c *Config) HasTSIG() bool {
 //   - TSIG_SECRET: TSIG secret (supports _FILE suffix for Docker secrets)
 //   - TSIG_ALGORITHM: TSIG algorithm (default: hmac-sha256)
 //   - TIMEOUT: Timeout in seconds (default: 10)
-//   - USE_TCP: Force TCP transport (default: false)
+//   - TRANSPORT: udp, tcp or tls (default: udp)
+//   - USE_TLS: compatibility alias for downstream builds
+//   - TLS_CA_FILE, TLS_SERVER_NAME, TLS_MIN_VERSION: verified TLS settings
+//   - USE_TCP: legacy TCP selection when TRANSPORT is omitted
 func LoadConfig(prefix string) (*Config, error) {
 	config := &Config{
 		Server:        getEnv(prefix + "SERVER"),
@@ -210,11 +221,15 @@ func LoadConfig(prefix string) (*Config, error) {
 
 	// Parse use_tcp
 	useTCPVar := settings.UseTCP.EnvName(prefix)
-	useTCP, err := settings.UseTCP.Read(useTCPVar, getEnv(useTCPVar), config.UseTCP)
+	useTCP, err := settings.UseTCP.ReadStrict(useTCPVar, getEnv(useTCPVar), config.UseTCP)
 	if err != nil {
 		return nil, err
 	}
 	config.UseTCP = useTCP
+	config.TransportConfig, err = TransportFromEnv(prefix)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -228,7 +243,7 @@ func LoadConfig(prefix string) (*Config, error) {
 // configuration that was already parsed from environment variables.
 //
 // Required keys: SERVER, ZONE
-// Optional keys: TSIG_KEY_NAME, TSIG_SECRET, TSIG_ALGORITHM, TIMEOUT, USE_TCP
+// Optional keys: TSIG_KEY_NAME, TSIG_SECRET, TSIG_ALGORITHM, TIMEOUT, TRANSPORT, TLS_CA_FILE, TLS_SERVER_NAME, TLS_MIN_VERSION, USE_TCP
 func LoadConfigFromMap(configMap map[string]string) (*Config, error) {
 	config := &Config{
 		Server:        configMap["SERVER"],
@@ -248,11 +263,15 @@ func LoadConfigFromMap(configMap map[string]string) (*Config, error) {
 	}
 
 	// Parse use_tcp
-	useTCP, err := settings.UseTCP.Read(settings.UseTCP.Name, configMap[settings.UseTCP.Name], config.UseTCP)
+	useTCP, err := settings.UseTCP.ReadStrict(settings.UseTCP.Name, configMap[settings.UseTCP.Name], config.UseTCP)
 	if err != nil {
 		return nil, err
 	}
 	config.UseTCP = useTCP
+	config.TransportConfig, err = TransportFromMap(configMap)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := config.Validate(); err != nil {
 		return nil, err

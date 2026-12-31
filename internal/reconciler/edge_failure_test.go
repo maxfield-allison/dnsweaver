@@ -145,14 +145,6 @@ func TestReconcile_CanceledContextDuringProviderDelete(t *testing.T) {
 		WithLogger(logger),
 	)
 
-	// Seed knownHostnames so orphan cleanup finds orphan.example.com
-	r.mu.Lock()
-	r.knownHostnames["orphan.example.com"] = struct{}{}
-	r.hostnameProviders = map[string][]string{
-		"orphan.example.com": {"test-dns"},
-	}
-	r.mu.Unlock()
-
 	result, err := r.Reconcile(context.Background())
 	if err != nil {
 		t.Fatalf("Reconcile returned hard error: %v", err)
@@ -167,8 +159,6 @@ func TestReconcile_CanceledContextDuringProviderDelete(t *testing.T) {
 // --- Provider Unavailability ---
 
 func TestReconcile_ProviderListFailureDuringCacheBuild(t *testing.T) {
-	// When provider.List() fails during cache building, the reconciler
-	// should still proceed (cache stores nil, falls back to direct query).
 	dockerMock := newTestMockWorkloadLister(workload.PlatformDocker)
 	dockerMock.AddWorkload("app", map[string]string{
 		"traefik.http.routers.app.rule": "Host(`app.example.com`)",
@@ -179,46 +169,51 @@ func TestReconcile_ProviderListFailureDuringCacheBuild(t *testing.T) {
 	sources.Register(traefik.New(traefik.WithLogger(logger)))
 
 	mockProvider := newTestMockProvider("test-dns")
-	// List fails during cache build but Create still works
-	callCount := 0
 	mockProvider.listErr = errors.New("provider temporarily unavailable")
-	mockProvider.createFn = func(_ context.Context, r provider.Record) error {
-		callCount++
-		return nil
-	}
 
 	providers := provider.NewRegistry(logger)
 	providers.RegisterFactory("mock", func(_ provider.FactoryConfig) (provider.Provider, error) {
 		return mockProvider, nil
 	})
-	_ = providers.CreateInstance(provider.ProviderInstanceConfig{
+	if err := providers.CreateInstance(provider.ProviderInstanceConfig{
 		Name:       "test-dns",
 		TypeName:   "mock",
 		RecordType: provider.RecordTypeA,
 		Target:     "10.0.0.1",
 		TTL:        300,
 		Domains:    []string{"*.example.com"},
-	})
+	}); err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
 
 	r := New([]workload.Lister{dockerMock}, sources, providers,
 		WithConfig(DefaultConfig()),
 		WithLogger(logger),
 	)
 
-	result, err := r.Reconcile(context.Background())
+	result, err := r.Reconcile(t.Context())
 	if err != nil {
 		t.Fatalf("Reconcile returned hard error: %v", err)
 	}
 
-	// Despite cache failure, reconciliation should complete
 	if result.HostnamesDiscovered != 1 {
 		t.Errorf("HostnamesDiscovered = %d, want 1", result.HostnamesDiscovered)
 	}
 
-	// The create should have gone through (fall back to direct query which also
-	// fails, but the record still gets created because List error is non-fatal)
-	if result.CreatedCount() == 0 && result.FailedCount() == 0 && len(result.Skipped()) == 0 {
-		t.Error("expected at least one action (create, fail, or skip)")
+	want := Action{
+		Type:       ActionCreate,
+		Status:     StatusFailed,
+		Provider:   "test-dns",
+		Hostname:   "app.example.com",
+		RecordType: "A",
+		Target:     "10.0.0.1",
+		Error:      "provider record snapshot unavailable",
+	}
+	if len(result.Actions) != 1 || result.Actions[0] != want {
+		t.Errorf("actions = %+v, want one action %+v", result.Actions, want)
+	}
+	if created, deleted := mockProvider.GetCreated(), mockProvider.GetDeleted(); len(created) != 0 || len(deleted) != 0 {
+		t.Errorf("failed snapshot must prevent provider writes, got creates %+v and deletes %+v", created, deleted)
 	}
 }
 

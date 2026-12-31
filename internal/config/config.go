@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/maxfield-allison/dnsweaver/internal/settings"
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 )
 
@@ -52,10 +51,15 @@ type Config struct {
 // Per DECISIONS.md: Fail fast with clear error messages. Do not start
 // with partial configuration.
 func Load() (*Config, error) {
+	return LoadAtPath(GetConfigFilePath())
+}
+
+// LoadAtPath loads the specified YAML file with the usual environment
+// overrides. An empty path loads configuration from the environment alone.
+func LoadAtPath(configPath string) (*Config, error) {
 	var allErrors []*ConfigError
 
-	// Check for config file
-	configPath := GetConfigFilePath()
+	envProviderNames := parseInstances()
 
 	var fileGlobal *GlobalConfig
 	var fileProviders []*ProviderInstanceConfig
@@ -64,7 +68,7 @@ func Load() (*Config, error) {
 	if configPath != "" {
 		// Load from file first
 		var fileErrs []*ConfigError
-		fileGlobal, fileProviders, fileSources, fileErrs = loadFromFile(configPath)
+		fileGlobal, fileProviders, fileSources, fileErrs = loadFromFile(configPath, len(envProviderNames) == 0)
 		allErrors = append(allErrors, fileErrs...)
 
 		// If file loading had errors, we still try to proceed with env vars
@@ -88,7 +92,6 @@ func Load() (*Config, error) {
 	var instances []*ProviderInstanceConfig
 
 	// Check if env vars define providers (takes precedence over file)
-	envProviderNames := parseInstances()
 	if len(envProviderNames) > 0 {
 		// Env vars define providers - use env var loading
 		providerNames = envProviderNames
@@ -112,18 +115,7 @@ func Load() (*Config, error) {
 		))
 	}
 
-	// Determine sources: env vars take precedence
-	var sources *SourceConfig
-	if getEnv("DNSWEAVER_SOURCES") != "" || getEnv("DNSWEAVER_SOURCE") != "" {
-		// Env vars define sources
-		sources = loadSourceConfig()
-	} else if fileSources != nil {
-		// Use file sources
-		sources = fileSources
-	} else {
-		// Use default source loading (which defaults to "traefik")
-		sources = loadSourceConfig()
-	}
+	sources := effectiveSources(fileSources)
 
 	cfg := &Config{
 		Global:            global,
@@ -134,24 +126,13 @@ func Load() (*Config, error) {
 	}
 
 	// Run cross-field validation
-	allErrors = append(allErrors, validateConfig(cfg)...)
+	allErrors = append(allErrors, validateConfig(cfg, allErrors...)...)
 
 	if len(allErrors) > 0 {
 		return nil, &ValidationError{Errors: allErrors}
 	}
 
 	return cfg, nil
-}
-
-// SettingFindings returns the boolean values that dnsweaver 4.0 will read
-// differently or refuse: the global settings first, then each provider instance
-// in configuration order.
-func (c *Config) SettingFindings() []settings.Finding {
-	findings := append([]settings.Finding(nil), c.Global.SettingFindings...)
-	for _, inst := range c.ProviderInstances {
-		findings = append(findings, inst.SettingFindings...)
-	}
-	return findings
 }
 
 // LogLevel returns the configured log level.
@@ -605,4 +586,21 @@ func (c *Config) String() string {
 		c.ProviderNames,
 		sourceNames,
 	)
+}
+
+func effectiveSources(fileSources *SourceConfig) *SourceConfig {
+	// Determine sources: env vars take precedence
+	var sources *SourceConfig
+	if getEnv("DNSWEAVER_SOURCES") != "" || getEnv("DNSWEAVER_SOURCE") != "" {
+		// Env vars define sources
+		sources = loadSourceConfig()
+	} else if fileSources != nil {
+		// Use file sources
+		sources = fileSources
+	} else {
+		// Use default source loading (which defaults to "traefik")
+		sources = loadSourceConfig()
+	}
+
+	return sources
 }

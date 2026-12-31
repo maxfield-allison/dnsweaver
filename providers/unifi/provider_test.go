@@ -565,8 +565,8 @@ func TestProvider_Update(t *testing.T) {
 		if stored.IPv4Address != "10.0.0.2" || stored.TTLSeconds == nil || *stored.TTLSeconds != 120 {
 			t.Errorf("stored policy = %+v, want target 10.0.0.2 ttl 120", stored)
 		}
-		if got := fake.requestCount(http.MethodGet, "/dns/policies"); got != 0 {
-			t.Errorf("expected no list lookup when ProviderID is set, got %d", got)
+		if got := fake.requestCount(http.MethodGet, "/dns/policies"); got != 1 {
+			t.Errorf("list reads before the update = %d, want 1 to check the policy", got)
 		}
 	})
 
@@ -605,6 +605,23 @@ func TestProvider_Update(t *testing.T) {
 		stored, _ := fake.get(id)
 		if stored.ServerDomain != "sip2.example.com" {
 			t.Errorf("stored server domain = %q, want sip2.example.com", stored.ServerDomain)
+		}
+	})
+
+	t.Run("leaves a policy changed since it was listed", func(t *testing.T) {
+		fake := newFakeController(t)
+		id := fake.seed(dnsPolicy{Type: policyTypeA, Enabled: true, Domain: "a.example.com", IPv4Address: "10.0.0.7", TTLSeconds: intPtr(300)})
+		server := fake.server()
+		p := newTestProvider(t, server.URL, "")
+
+		existing := provider.Record{Hostname: "a.example.com", Type: provider.RecordTypeA, Target: "10.0.0.1", TTL: 300, ProviderID: id}
+		desired := provider.Record{Hostname: "a.example.com", Type: provider.RecordTypeA, Target: "10.0.0.2", TTL: 300}
+		err := p.Update(context.Background(), existing, desired)
+		if !errors.Is(err, provider.ErrConflict) {
+			t.Fatalf("Update() error = %v, want ErrConflict", err)
+		}
+		if stored, _ := fake.get(id); stored.IPv4Address != "10.0.0.7" {
+			t.Errorf("stored target = %q, want the console edit 10.0.0.7 kept", stored.IPv4Address)
 		}
 	})
 

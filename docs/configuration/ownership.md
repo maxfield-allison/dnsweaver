@@ -1,6 +1,6 @@
 # Ownership storage and active writers
 
-dnsweaver stores ownership in the DNS zone. A replacement process needs the provider configuration and credentials, with no persistent volume or separate database. `legacy` per-member TXT markers remain the default in the first release with compact storage. Set `DNSWEAVER_OWNERSHIP_STORAGE=compact` to opt in on TXT-capable providers with zone discovery after upgrading every writer in the zone.
+On providers with TXT records, dnsweaver stores ownership in the DNS zone, and that needs no local volume or separate database. UniFi and OVHcloud also need a persistent `STATE_DIR` before dnsweaver adds new workload records there. They still read existing TXT markers without it. dnsmasq, Pi-hole file mode and AdGuard Home keep ownership in their managed file, which must survive a restart. `legacy` per-member TXT markers remain the default. Before setting `DNSWEAVER_OWNERSHIP_STORAGE=compact`, check the [migration and rollback requirements](#migration-and-rollback). The provider must support TXT records and zone discovery.
 
 ```yaml
 instance_id: docker-host-a
@@ -10,6 +10,31 @@ reconciler:
 ```
 
 The environment variable overrides `reconciler.ownership_storage`. `--validate` prints the configured mode. Startup logs report which providers use it. Webhooks without zone enumeration retain their existing behavior. Providers without TXT support retain their documented ownership limitations.
+
+Cloudflare can also keep ownership in [record comments](../providers/cloudflare.md#keeping-ownership-in-record-comments), with no TXT records. An instance set up that way ignores the storage mode and does not write in a zone that still holds compact claims.
+
+The [Route 53 provider](../providers/route53.md) supports only `legacy` ownership storage. Do not enable compact storage or a compact writer in its hosted zone; its inventory preflight cannot prevent another principal from adding compact state during a change.
+
+## Taking over untagged markers
+
+When you set an instance ID for the first time, you can temporarily enable
+`DNSWEAVER_CLAIM_UNTAGGED_RECORDS` (YAML `claim_untagged_records`) to keep control of answers the
+process still wants. A complete full reconciliation confirms the tagged marker before removing
+the untagged marker, in both legacy and compact storage. CNAME answers are eligible under the same
+rules as address records. RFC 2136 checks the TXT marker at its exact name. The transfer changes
+only TXT ownership. Later workload changes use the provider's usual reconciliation rules.
+
+In Docker `auto` mode a marker moves only if it records the current Docker host, or records that
+the answer did not come from Docker. The
+[takeover steps](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time) explain what
+happens to markers from 3.x.
+
+For webhooks, a hostname-only marker can't prove who added an existing A, AAAA, CNAME or SRV
+record. [Review these records](../providers/webhook.md#review-records-with-hostname-only-ownership)
+before relying on ownership tracking after an upgrade or after tracking has been off.
+
+If several processes shared a zone without IDs, the markers cannot tell you which process wrote
+them. Enable the setting for one process at a time, check the results and turn it off.
 
 ## Record overhead
 
@@ -27,19 +52,23 @@ Cleanup removes obsolete pages and their manifests. A failed cleanup leaves enou
 
 ## Active/active operation
 
-Assign a stable `DNSWEAVER_INSTANCE_ID` to each independent source scope. For example, a Docker host and a Kubernetes watcher can use different IDs while managing the same zone. Replacing a process keeps its ID. Provider instance names don't determine TXT ownership. On pfSense and OPNsense, the provider name identifies the owner of a host override. Give independent writers distinct provider names and separate scopes. If a process has run without an ID, read [the warning about adding one](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time) first.
+Assign a stable `DNSWEAVER_INSTANCE_ID` to each independent source scope. For example, a Docker host and a Kubernetes watcher can use different IDs while managing the same zone. Replacing a process keeps its ID. Provider instance names do not determine TXT ownership. New pfSense and OPNsense host overrides carry both the provider name and the instance ID. Legacy overrides carry only the provider name. Keep the writers' scopes separate, and follow the [firewall upgrade steps](../upgrading/4.0.md#firewall-pi-hole-api-unifi-and-ovhcloud-rows-are-marked-with-the-instance) if they share a provider name. If a process has run without an ID, read [the steps for keeping TXT ownership](../upgrading/4.0.md#setting-an-instance-id-for-the-first-time) before adding one.
 
-Distinct owners publish separate page sets. Their claims remain present while a process is offline or its source is unavailable. Incomplete discovery suppresses removals. Identical, unchanged members may have multiple owners: withdrawing one claim retains the answer, and the last claimant can remove it. Changes to shared members are rejected. Agree on their TTL and provider options before sharing them. Legacy hostname claims remain conservative and cannot grant a new shared claim. Simultaneous withdrawals can conservatively leave an unclaimed answer that needs explicit adoption or manual review.
+Distinct owners publish separate page sets. Their claims remain present while a process is offline or its source is unavailable. Incomplete discovery suppresses removals. Identical, unchanged members may have multiple owners: withdrawing one claim retains the answer, and the last claimant can remove it. Changes to shared members are rejected. Agree on their TTL and provider options before sharing them. Legacy hostname claims remain conservative and cannot grant a new shared claim.
+
+After withdrawing a shared claim, dnsweaver checks whether another owner still claims the answer. If none does, dnsweaver restores its claim so the normal deletion checks can run. If those checks detect a conflict, deletion can wait for a later reconciliation. If dnsweaver cannot check the remaining claims or restore its own, it reports that the answer may be left without an owner.
 
 This does not provide distributed fencing for two processes using the same owner ID. Conflicting manifest histories stop reconciliation, but a provider request already in flight cannot be revoked by a re-read. Give concurrently active processes separate IDs and source scopes. An ID shared by replicas with different or incomplete source views can authorize removal of the other replica's resources.
 
-Provider atomicity also matters when owners write different members of the same DNS RRset. RFC 2136 can insert and delete exact values atomically. APIs that replace whole RRsets, including the current PowerDNS adapter, cannot safely support simultaneous changes to that RRset using readback alone. Separate owners avoid this race for ownership storage. Shared data RRsets still require provider-specific coordination. An observed foreign claim blocks conflicting mutations, but DNS-only storage cannot promise fencing across every provider API.
+Provider atomicity also matters when owners write different members of the same DNS RRset. RFC 2136 and the PowerDNS adapter use DNS UPDATE for exact member changes. APIs that replace whole RRsets cannot safely support simultaneous changes to that RRset using readback alone. Separate owners avoid this race for ownership storage. Shared data RRsets still require provider-specific coordination. An observed foreign claim blocks conflicting mutations, but DNS-only storage cannot promise fencing across every provider API.
 
 ## Migration and rollback
 
-Upgrade all writers in a shared zone with `ownership_storage: legacy` first. Older binaries cannot read compact pages. After every writer understands the format, enable compact storage for the desired owners. Migration copies only the current owner's markers, verifies the committed pages, then deletes those exact legacy markers. It preserves foreign claims and unrelated user TXT. Dry-run and disabled ownership tracking never migrate.
+Keep the existing storage mode when testing [automatic Docker discovery](../upgrading/4.0.md#returning-to-3x-after-a-40-trial). In 4.0, mixed discovery holds writes for a provider with a pending storage conversion in either direction. A return to 3.7.x can also hold writes if conversion would move a protected Docker claim, even when another owner shares the answer. If the log asks you to restore the previous storage mode, restore the saved setting and repeat the dry run. Check the answers and ownership markers before resuming writes. Leave protected claims in place.
 
-To return to an older binary, first select `legacy` on the new binary. It restores and verifies every legacy marker before committing an empty compact snapshot and cleaning obsolete pages. RFC 2136 also restores and verifies the old hostname catalog before completing rollback. Reverse migration needs quota headroom too. Complete this for every compact owner before running an older writer in that zone. Keep the empty manifest. It preserves ownership history. Changing the instance ID is a transfer of ownership and requires a separate migration.
+For a zone starting in legacy mode, upgrade all writers with `ownership_storage: legacy` first. Older binaries cannot read compact pages. After every writer understands the format, enable compact storage only for owners that can migrate. Migration copies only the current owner's markers, verifies the committed pages, then deletes those exact legacy markers. It preserves foreign claims and unrelated user TXT. Dry-run and disabled ownership tracking never migrate.
+
+If the older binary cannot read compact pages, verify that every compact owner can migrate before planning a downgrade. If any conversion is on hold, keep the compatible writer and its storage mode. Otherwise, first select `legacy` on the new binary. It restores and verifies every legacy marker before committing an empty compact snapshot and cleaning obsolete pages. RFC 2136 also restores and verifies the old hostname catalog before completing rollback. Reverse migration needs quota headroom too. Complete this for every compact owner before running an older writer in that zone. Keep the empty manifest. It preserves ownership history. Changing the instance ID is a transfer of ownership and requires a separate migration.
 
 The legacy RFC 2136 catalog replaces shared chunks. Serialize reverse migration and keep other catalog writers paused during conversion and verification. This restriction concerns ownership conversion; DNS answers remain served throughout it.
 
@@ -49,7 +78,7 @@ Reserve rollback capacity if downgrading to an older binary must remain possible
 
 For example, the 200-record quota test starts with 80 answers, 80 legacy markers, and 38 unrelated TXT records: 198 total. Two free slots allow migration, after which 120 remain. Reversal temporarily needs 201 records to publish the empty manifest safely. A 200-record limit leaves the compact claims intact and reports an error. Successful reversal retains 199 records, including the empty manifest. Space for migration alone does not guarantee space for rollback.
 
-Before enabling compact storage:
+### Before converting a legacy zone to compact storage
 
 1. Export the complete zone, including ownership TXT, and record each writer's version, instance ID, source scope, and storage setting.
 2. Upgrade every writer in `legacy` mode. Confirm normal reconciliation and complete provider listings before changing storage.
@@ -60,7 +89,12 @@ Use a consistent provider access method for writers sharing a zone. RFC 2136 dis
 
 Missing pages, invalid checksums, unsupported versions and competing histories make the ownership snapshot unavailable. Reconciliation preserves DNS data and reports the error. Repair the zone from its retained records or backup. Deleting manifests to silence the error discards ownership evidence. A DNS answer created just before ownership publication fails may need explicit adoption to repair its claim.
 
-After a confirmed answer write whose ownership publication fails, the running process retains a disposable repair intent. A later complete cycle verifies the exact answer, TTL and provider options, checks foreign claims, and retries its member marker. Failed repairs remain errors and block changes at that name. Changed or missing data invalidates the intent. This adds no volume or external dependency. A process crash loses that local proof, so an unclaimed answer still requires explicit adoption or manual review after restart. Staged pages alone never grant ownership.
+If dnsweaver confirms an answer write but cannot save its ownership record, it can remember the write and try to repair ownership in a later full cycle. It checks that the answer still matches and that no other claim conflicts with it. Two owners can share the same answer. When the write returns a record ID, dnsweaver can use that ID in place of the TTL check. Changing only the TTL may leave the repair pending. Failed repairs remain errors and block changes at that name. Restarting clears the pending repair, but saved UniFi and OVHcloud IDs still prove ownership. If an answer has no remaining proof of ownership, review it or adopt it explicitly. Staged pages alone never grant ownership.
+
+If a provider has no record IDs and does not answer a delete or a change of record type, a DNS
+answer can remain without an ownership record. After a restart dnsweaver can leave that answer for
+you to inspect. Compare the answer with the intended record and check who manages it before you
+adopt or remove it.
 
 ## Observability
 

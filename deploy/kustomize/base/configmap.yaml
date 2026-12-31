@@ -43,7 +43,7 @@ data:
       address: 127.0.0.1
       allow_network: false
 
-    # Sources — order matters (first match wins)
+    # Sources. If two claim the same hostname, a claim with record options wins, then the first listed
     sources:
       - name: dnsweaver    # Native dnsweaver.dev/* annotations
       - name: kubernetes   # K8s hostname extraction from resource specs

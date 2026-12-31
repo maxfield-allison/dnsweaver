@@ -1,10 +1,12 @@
 package sshutil
 
 import (
-	"errors"
+	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewSSHCommandRunner(t *testing.T) {
@@ -106,40 +108,24 @@ func TestCommandResult(t *testing.T) {
 	}
 }
 
-func TestExtractExitCode(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want int
-	}{
-		{
-			name: "nil error",
-			err:  nil,
-			want: 0,
-		},
-		{
-			name: "exit status format",
-			err:  errors.New("exit status 127"),
-			want: 127,
-		},
-		{
-			name: "process exited format",
-			err:  errors.New("Process exited with status 1"),
-			want: 1,
-		},
-		{
-			name: "other error",
-			err:  errors.New("some other error"),
-			want: 1, // Default to 1 for any error
-		},
+func TestRun_ReportsRemoteExitCode(t *testing.T) {
+	signers := newTestHostSigners(t)
+	client := newTestClient(t, startTestSSHServer(t, signers), signers["Ed25519"].PublicKey())
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("Connect() error = %v", err)
 	}
+	runner := NewSSHCommandRunner(client)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := extractExitCode(tt.err); got != tt.want {
-				t.Errorf("extractExitCode() = %v, want %v", got, tt.want)
-			}
-		})
+	if err := runner.Run(ctx, "0"); err != nil {
+		t.Errorf("Run() of a successful command = %v", err)
+	}
+	if err := runner.Run(ctx, "7"); err == nil || !strings.Contains(err.Error(), "exit code 7") {
+		t.Errorf("Run() error = %v, want exit code 7", err)
+	}
+	if err := runner.Run(ctx, "no status"); err == nil {
+		t.Error("Run() succeeded for a command that reported no exit status")
 	}
 }
 

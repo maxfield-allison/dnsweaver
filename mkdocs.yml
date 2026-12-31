@@ -1,6 +1,6 @@
 site_name: dnsweaver
 site_url: https://maxfield-allison.github.io/dnsweaver/
-site_description: Automatic DNS records for containers, VMs and clusters. Seven sources, twelve DNS providers, split-horizon out of the box.
+site_description: Automatic DNS records for containers, VMs and clusters. Eight source types and provider-specific support for split-horizon DNS.
 site_author: Maxfield Allison
 
 repo_name: maxfield-allison/dnsweaver
@@ -8,8 +8,7 @@ repo_url: https://github.com/maxfield-allison/dnsweaver
 edit_uri: edit/main/docs/
 
 copyright: |
-  Copyright &copy; 2024-2026 Maxfield Allison –
-  <a href="#__consent">Cookie settings</a>
+  Copyright &copy; 2024-2026 Maxfield Allison
 
 theme:
   name: material
@@ -140,6 +139,7 @@ nav:
       - OVHcloud: providers/ovh.md
       - RFC 2136: providers/rfc2136.md
       - PowerDNS: providers/powerdns.md
+      - Route 53: providers/route53.md
       - Pi-hole: providers/pihole.md
       - AdGuard Home: providers/adguard.md
       - OPNsense: providers/opnsense.md

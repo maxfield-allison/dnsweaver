@@ -1,0 +1,1 @@
+An ordinary wildcard TXT record such as `*.example.com TXT "v=spf1 -all"` no longer prevents every change on an RFC 2136 instance. A wildcard that looks like an old ownership record for a TXT value containing a backslash can still prevent TXT and CNAME changes at the affected name.

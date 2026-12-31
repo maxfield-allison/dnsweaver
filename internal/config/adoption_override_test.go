@@ -66,15 +66,14 @@ func TestLoadInstanceConfig_AdoptionPolicy(t *testing.T) {
 }
 
 func TestConvertFileProvider_AdoptionPolicy(t *testing.T) {
-	adopt := false
 	cfg, errs := convertFileProvider(FileProviderConfig{
 		Name:                        "internal",
 		Type:                        "technitium",
 		Domains:                     []string{"*.example.com"},
 		Target:                      "10.0.0.1",
-		AdoptExisting:               &adopt,
-		AdoptExistingAllowOverrides: true,
-	}, 300)
+		AdoptExisting:               "false",
+		AdoptExistingAllowOverrides: "true",
+	}, 300, true)
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -104,7 +103,7 @@ func TestMergeProviderEnvOverrides_AdoptionPolicy(t *testing.T) {
 	os.Setenv(prefix+"ADOPT_EXISTING", "false")
 	os.Setenv(prefix+"ADOPT_EXISTING_ALLOW_OVERRIDES", "true")
 
-	if errs := mergeProviderEnvOverrides(cfg); len(errs) != 0 {
+	if errs := applyProviderBooleans(cfg, "true", "off"); len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
 	if cfg.AdoptExisting == nil || *cfg.AdoptExisting {

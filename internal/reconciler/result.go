@@ -20,6 +20,8 @@ const (
 	ActionDelete ActionType = "delete"
 	// ActionSkip indicates a record was skipped (already exists/not found).
 	ActionSkip ActionType = "skip"
+	// ActionPublish indicates activation of pending provider configuration.
+	ActionPublish ActionType = "publish"
 )
 
 // ActionStatus represents the outcome of an action.
@@ -36,15 +38,15 @@ const (
 	StatusSkipped ActionStatus = "skipped"
 )
 
-// Action represents a single reconciliation action on a DNS record.
+// Action represents a DNS record operation or provider activation.
 type Action struct {
-	// Type is the action type (create, delete, skip).
+	// Type is the kind of operation.
 	Type ActionType
 
 	// Status is the outcome of the action.
 	Status ActionStatus
 
-	// Provider is the provider instance name that handles this record.
+	// Provider is the instance that handles this operation.
 	Provider string
 
 	// Hostname is the DNS hostname being affected.
@@ -61,6 +63,10 @@ type Action struct {
 
 	// DryRun indicates this action was not actually executed.
 	DryRun bool
+
+	// Unowned indicates a skip that left an existing record as it is because
+	// this instance may not change it.
+	Unowned bool
 }
 
 // String returns a human-readable representation of the action.
@@ -68,6 +74,10 @@ func (a Action) String() string {
 	status := string(a.Status)
 	if a.DryRun && a.Status == StatusSuccess {
 		status = "dry-run"
+	}
+
+	if a.Type == ActionPublish && a.Error != "" {
+		return fmt.Sprintf("[%s] %s (%s): %s", status, a.Type, a.Provider, a.Error)
 	}
 
 	if a.Error != "" {

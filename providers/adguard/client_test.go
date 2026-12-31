@@ -171,183 +171,6 @@ func TestClient_List(t *testing.T) {
 	}
 }
 
-func TestClient_Create(t *testing.T) {
-	tests := []struct {
-		name       string
-		entry      rewriteEntry
-		statusCode int
-		wantErr    bool
-	}{
-		{
-			name:       "success",
-			entry:      rewriteEntry{Domain: "new.home.local", Answer: "10.0.0.1"},
-			statusCode: http.StatusOK,
-			wantErr:    false,
-		},
-		{
-			name:       "unauthorized",
-			entry:      rewriteEntry{Domain: "new.home.local", Answer: "10.0.0.1"},
-			statusCode: http.StatusUnauthorized,
-			wantErr:    true,
-		},
-		{
-			name:       "server error",
-			entry:      rewriteEntry{Domain: "new.home.local", Answer: "10.0.0.1"},
-			statusCode: http.StatusInternalServerError,
-			wantErr:    true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/control/rewrite/add" {
-					t.Errorf("unexpected path: %s", r.URL.Path)
-					http.NotFound(w, r)
-					return
-				}
-				if r.Method != http.MethodPost {
-					t.Errorf("unexpected method: %s, want POST", r.Method)
-				}
-
-				var received rewriteEntry
-				if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
-					t.Errorf("failed to decode request body: %v", err)
-				}
-
-				if received.Domain != tt.entry.Domain || received.Answer != tt.entry.Answer {
-					t.Errorf("Create() sent %+v, want %+v", received, tt.entry)
-				}
-
-				w.WriteHeader(tt.statusCode)
-			}))
-			defer server.Close()
-
-			client := NewClient(server.URL, "admin", "secret",
-				WithHTTPClient(server.Client()),
-			)
-
-			err := client.Create(context.Background(), tt.entry)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Create() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestClient_Delete(t *testing.T) {
-	tests := []struct {
-		name       string
-		entry      rewriteEntry
-		statusCode int
-		wantErr    bool
-	}{
-		{
-			name:       "success",
-			entry:      rewriteEntry{Domain: "old.home.local", Answer: "10.0.0.1"},
-			statusCode: http.StatusOK,
-			wantErr:    false,
-		},
-		{
-			name:       "server error",
-			entry:      rewriteEntry{Domain: "old.home.local", Answer: "10.0.0.1"},
-			statusCode: http.StatusInternalServerError,
-			wantErr:    true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/control/rewrite/delete" {
-					t.Errorf("unexpected path: %s", r.URL.Path)
-					http.NotFound(w, r)
-					return
-				}
-				if r.Method != http.MethodPost {
-					t.Errorf("unexpected method: %s, want POST", r.Method)
-				}
-
-				w.WriteHeader(tt.statusCode)
-			}))
-			defer server.Close()
-
-			client := NewClient(server.URL, "admin", "secret",
-				WithHTTPClient(server.Client()),
-			)
-
-			err := client.Delete(context.Background(), tt.entry)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Delete() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestClient_Update(t *testing.T) {
-	tests := []struct {
-		name       string
-		target     rewriteEntry
-		update     rewriteEntry
-		statusCode int
-		wantErr    bool
-	}{
-		{
-			name:       "success",
-			target:     rewriteEntry{Domain: "server.local", Answer: "10.0.0.1"},
-			update:     rewriteEntry{Domain: "server.local", Answer: "10.0.0.2"},
-			statusCode: http.StatusOK,
-			wantErr:    false,
-		},
-		{
-			name:       "server error",
-			target:     rewriteEntry{Domain: "server.local", Answer: "10.0.0.1"},
-			update:     rewriteEntry{Domain: "server.local", Answer: "10.0.0.2"},
-			statusCode: http.StatusInternalServerError,
-			wantErr:    true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/control/rewrite/update" {
-					t.Errorf("unexpected path: %s", r.URL.Path)
-					http.NotFound(w, r)
-					return
-				}
-				if r.Method != http.MethodPut {
-					t.Errorf("unexpected method: %s, want PUT", r.Method)
-				}
-
-				var received rewriteUpdate
-				if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
-					t.Errorf("failed to decode request body: %v", err)
-				}
-
-				if received.Target.Domain != tt.target.Domain || received.Target.Answer != tt.target.Answer {
-					t.Errorf("Update() target = %+v, want %+v", received.Target, tt.target)
-				}
-				if received.Update.Domain != tt.update.Domain || received.Update.Answer != tt.update.Answer {
-					t.Errorf("Update() update = %+v, want %+v", received.Update, tt.update)
-				}
-
-				w.WriteHeader(tt.statusCode)
-			}))
-			defer server.Close()
-
-			client := NewClient(server.URL, "admin", "secret",
-				WithHTTPClient(server.Client()),
-			)
-
-			err := client.Update(context.Background(), tt.target, tt.update)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Update() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
 func TestClient_BasicAuth(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
@@ -380,4 +203,94 @@ func TestClient_BasicAuth(t *testing.T) {
 // errorIs checks if an error is or wraps a target error.
 func errorIs(err, target error) bool {
 	return errors.Is(err, target)
+}
+
+func TestClient_FilterCalls(t *testing.T) {
+	type call struct {
+		method, path string
+		body         map[string]any
+	}
+	var calls []call
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := call{method: r.Method, path: r.URL.Path}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&c.body)
+		}
+		calls = append(calls, c)
+		if r.URL.Path == "/control/filtering/status" {
+			_, _ = w.Write([]byte(`{"filters":[{"url":"/lists/a.txt","name":"a","enabled":false,"id":7}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "u", "p", WithHTTPClient(server.Client()))
+	ctx := context.Background()
+
+	filters, err := client.Filters(ctx)
+	if err != nil || len(filters) != 1 || filters[0].URL != "/lists/a.txt" || filters[0].Enabled {
+		t.Fatalf("Filters() = %+v, %v", filters, err)
+	}
+	if err := client.AddFilter(ctx, "mine", "/lists/mine.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnableFilter(ctx, "mine", "/lists/mine.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.RefreshFilters(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	add, enable, refresh := calls[1], calls[2], calls[3]
+	if add.path != "/control/filtering/add_url" || add.body["url"] != "/lists/mine.txt" || add.body["name"] != "mine" || add.body["whitelist"] != false {
+		t.Errorf("add_url call = %+v", add)
+	}
+	data, _ := enable.body["data"].(map[string]any)
+	if enable.path != "/control/filtering/set_url" || enable.body["url"] != "/lists/mine.txt" || data["enabled"] != true || data["url"] != "/lists/mine.txt" {
+		t.Errorf("set_url call = %+v", enable)
+	}
+	if refresh.path != "/control/filtering/refresh" || refresh.method != http.MethodPost || refresh.body["whitelist"] != false {
+		t.Errorf("refresh call = %+v", refresh)
+	}
+}
+
+func TestClient_FilterCallsReportAuthAndFailure(t *testing.T) {
+	status := http.StatusUnauthorized
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("no"))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "u", "p", WithHTTPClient(server.Client()))
+	ctx := context.Background()
+
+	if _, err := client.Filters(ctx); !errorIs(err, provider.ErrUnauthorized) {
+		t.Errorf("Filters() on 401 = %v, want ErrUnauthorized", err)
+	}
+	if err := client.RefreshFilters(ctx); !errorIs(err, provider.ErrUnauthorized) {
+		t.Errorf("RefreshFilters() on 401 = %v, want ErrUnauthorized", err)
+	}
+	status = http.StatusBadRequest
+	if err := client.AddFilter(ctx, "x", "/y"); err == nil {
+		t.Error("AddFilter() on 400 succeeded, want an error")
+	}
+}
+
+// One rewrite that dnsweaver would never write must not stop it from reading
+// the others. Only the upgrade reader is strict about every row.
+func TestClient_ListKeepsRewritesWithUnusualNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"domain":"my_host.example.test","answer":"192.0.2.7","enabled":true},` +
+			`{"domain":"app.example.test","answer":"192.0.2.8","enabled":true}]`))
+	}))
+	defer server.Close()
+
+	entries, err := NewClient(server.URL, "admin", "password").List(t.Context())
+	if err != nil {
+		t.Fatalf("List() = %v", err)
+	}
+	if len(entries) != 2 || entries[0].Domain != "my_host.example.test" || entries[1].Domain != "app.example.test" {
+		t.Fatalf("List() = %v, want both rewrites", entries)
+	}
 }

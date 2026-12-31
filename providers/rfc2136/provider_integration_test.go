@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
@@ -23,15 +24,20 @@ func integrationConfig(t *testing.T) *Config {
 	if !strings.HasSuffix(zone, ".") {
 		zone += "."
 	}
+	transport, err := dnsupdate.TransportFromEnv("DNSUPDATE_TEST_")
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &Config{
-		Server:        server,
-		Zone:          zone,
-		TSIGKeyName:   os.Getenv("DNSUPDATE_TEST_TSIG_NAME"),
-		TSIGSecret:    os.Getenv("DNSUPDATE_TEST_TSIG_SECRET"),
-		TSIGAlgorithm: os.Getenv("DNSUPDATE_TEST_TSIG_ALGORITHM"),
-		Timeout:       DefaultTimeout,
-		UseTCP:        os.Getenv("DNSUPDATE_TEST_TCP") == "true",
-		TTL:           60,
+		TransportConfig: transport,
+		Server:          server,
+		Zone:            zone,
+		TSIGKeyName:     os.Getenv("DNSUPDATE_TEST_TSIG_NAME"),
+		TSIGSecret:      os.Getenv("DNSUPDATE_TEST_TSIG_SECRET"),
+		TSIGAlgorithm:   os.Getenv("DNSUPDATE_TEST_TSIG_ALGORITHM"),
+		Timeout:         DefaultTimeout,
+		UseTCP:          os.Getenv("DNSUPDATE_TEST_TCP") == "true",
+		TTL:             60,
 	}
 }
 

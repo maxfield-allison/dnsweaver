@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/miekg/dns"
+
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 )
 
@@ -32,7 +35,7 @@ func companionHTTPS(records []apiRecord, hostname string) (*apiRecord, bool) {
 		}
 		params := string(record.RData.SvcParams)
 		if companion != nil || record.Disabled || record.RData.SvcPriority != companionHTTPSSvcPriority ||
-			record.RData.SvcTargetName != companionHTTPSTargetName ||
+			!selfTarget(record.RData.SvcTargetName) ||
 			!strings.HasPrefix(params, "alpn|") || len(params) == len("alpn|") ||
 			strings.Count(params, "|") != 1 || strings.ContainsAny(params, " \t\r\n") {
 			return nil, true
@@ -40,6 +43,12 @@ func companionHTTPS(records []apiRecord, hostname string) (*apiRecord, bool) {
 		companion = &record
 	}
 	return companion, false
+}
+
+// selfTarget reports whether an HTTPS target name means "the owner name". Technitium
+// 15.6 lists the "." target as an empty string; older releases list ".".
+func selfTarget(target string) bool {
+	return target == "" || target == companionHTTPSTargetName
 }
 
 func companionState(record *apiRecord) string {
@@ -110,126 +119,105 @@ func hadCompanionHTTPS(recordType provider.RecordType) bool {
 	return needsCompanionHTTPS(recordType) || recordType == provider.RecordTypeCNAME
 }
 
-// createCompanionHTTPS creates a companion HTTPS record for the given hostname.
-// This prevents ECH (Encrypted Client Hello) fallback errors in split-horizon DNS
-// environments by providing a local HTTPS record that overrides public ECH parameters.
-//
-// The companion record format: HTTPS 1 . alpn="<alpn>"
-// Example: app.example.com 300 IN HTTPS 1 . alpn="h2"
-//
-// Skips creation if:
-//   - Auto HTTPS records are disabled
-//   - The record type doesn't need a companion (not A/AAAA)
-//   - A customized or ambiguous HTTPS record exists for the hostname
-//
-// An existing record matching the generated format is reconciled with the
-// configured ALPN and TTL. Callers must hold management authority for the parent.
-func (p *Provider) createCompanionHTTPS(ctx context.Context, hostname string, recordType provider.RecordType, ttl int) error {
-	if !p.autoHTTPSRecords {
-		return nil
+// companionRecord is the companion HTTPS record for a hostname, as the signed
+// update path writes it: HTTPS 1 . alpn=<alpn>, which keeps ECH fallback errors
+// away in split-horizon DNS by giving the name a local HTTPS record.
+// Generated recognizes only that shape, so a custom or second HTTPS record is
+// never repaired or removed.
+func (p *Provider) companionRecord(hostname string, ttl int, removeOnly bool) dnsupdate.Companion {
+	return dnsupdate.Companion{
+		Record: dnsupdate.Record{
+			Name:     dnsupdate.AbsoluteName(p.zone, hostname),
+			Type:     dns.TypeHTTPS,
+			TTL:      dnsupdate.ClampTTL(ttl),
+			Priority: companionHTTPSSvcPriority,
+			RData:    companionHTTPSTargetName,
+			Params:   "alpn=" + p.autoHTTPSALPN,
+		},
+		Generated:  generatedCompanion,
+		Addresses:  []uint16{dns.TypeA, dns.TypeAAAA},
+		RemoveOnly: removeOnly,
 	}
-	if !needsCompanionHTTPS(recordType) {
-		return nil
-	}
+}
 
-	// Re-read before mutation so a stale snapshot cannot overwrite a newly
-	// customized or ambiguous HTTPS RRset.
-	records, err := p.client.GetRecords(ctx, p.zone, hostname)
-	if err != nil {
-		return fmt.Errorf("checking companion HTTPS record for %s: %w", hostname, err)
+// generatedCompanion reports whether a record is in the shape dnsweaver
+// generates: priority 1, the owner name as target and an ALPN parameter alone.
+func generatedCompanion(rr dns.RR) bool {
+	https, ok := rr.(*dns.HTTPS)
+	if !ok || https.Priority != companionHTTPSSvcPriority || https.Target != companionHTTPSTargetName || len(https.Value) != 1 {
+		return false
 	}
-	existing, protected := companionHTTPS(records, hostname)
-	if protected {
+	_, isALPN := https.Value[0].(*dns.SVCBAlpn)
+	return isALPN
+}
+
+// companionFor returns the companion the write should carry, or false when none
+// applies: companions are off, the type takes none, or the name carries an HTTPS
+// record dnsweaver did not generate (several, customized or disabled), which it
+// leaves under its existing control. The API view decides the last case,
+// because a disabled record is invisible to a DNS query.
+func (p *Provider) companionFor(ctx context.Context, hostname string, recordType provider.RecordType, ttl int, removeOnly bool) (dnsupdate.Companion, bool, error) {
+	if !p.autoHTTPSRecords || !hadCompanionHTTPS(recordType) {
+		return dnsupdate.Companion{}, false, nil
+	}
+	records, err := p.client.GetRecords(ctx, p.zoneName(), hostname)
+	if err != nil {
+		return dnsupdate.Companion{}, false, fmt.Errorf("checking companion HTTPS record for %s: %w", hostname, err)
+	}
+	if _, protected := companionHTTPS(records, hostname); protected {
 		p.logger.Debug("custom HTTPS records exist, skipping companion reconciliation",
 			slog.String("hostname", hostname),
 		)
-		return nil
+		return dnsupdate.Companion{}, false, nil
 	}
+	return p.companionRecord(hostname, ttl, removeOnly), true, nil
+}
 
-	svcParams := buildSvcParams(p.autoHTTPSALPN)
-	if existing != nil {
-		if existing.TTL == ttl && string(existing.RData.SvcParams) == svcParams {
-			return nil
-		}
-		return p.client.UpdateHTTPSRecord(ctx, p.zone, *existing, apiRecord{
-			Name: hostname, Type: "HTTPS", TTL: ttl,
-			RData: apiRData{SvcPriority: companionHTTPSSvcPriority, SvcTargetName: companionHTTPSTargetName, SvcParams: svcParamsValue(svcParams)},
-		})
+// syncCompanion brings the companion of a name in line with its address records
+// in one guarded signed update: it adds, repairs or, for an orphan, removes it.
+func (p *Provider) syncCompanion(ctx context.Context, client *dnsupdate.Client, hostname string, recordType provider.RecordType, ttl int, removeOnly bool) error {
+	companion, ok, err := p.companionFor(ctx, hostname, recordType, ttl, removeOnly)
+	if err != nil || !ok {
+		return err
 	}
-	if err := p.client.AddHTTPSRecord(ctx, p.zone, hostname, companionHTTPSSvcPriority, companionHTTPSTargetName, svcParams, ttl); err != nil {
-		// If Technitium reports conflict, treat as non-fatal (record already exists)
-		if strings.Contains(err.Error(), "record already exists") || strings.Contains(err.Error(), "Identical record") {
-			p.logger.Debug("companion HTTPS record already exists (conflict)", slog.String("hostname", hostname))
-			return nil
-		}
-		return fmt.Errorf("creating companion HTTPS record for %s: %w", hostname, err)
+	changed, err := client.SyncCompanion(ctx, companion)
+	if err != nil {
+		return fmt.Errorf("syncing companion HTTPS record for %s: %w", hostname, err)
 	}
-
-	p.logger.Info("created companion HTTPS record",
-		slog.String("hostname", hostname),
-		slog.String("alpn", p.autoHTTPSALPN),
-		slog.Int("ttl", ttl),
-	)
-
+	if changed {
+		p.logger.Info("synced companion HTTPS record",
+			slog.String("provider", p.name),
+			slog.String("hostname", hostname),
+			slog.String("alpn", p.autoHTTPSALPN),
+			slog.Int("ttl", ttl),
+		)
+	}
 	return nil
 }
 
-// deleteCompanionHTTPS removes the companion HTTPS record for the given hostname.
-// Only deletes records that match the auto-created format (priority 1, target
-// ".", ALPN only). The observed ALPN may predate the current configuration.
-func (p *Provider) deleteCompanionHTTPS(ctx context.Context, hostname string, recordType provider.RecordType) error {
-	if !p.autoHTTPSRecords {
-		return nil
-	}
-	if !hadCompanionHTTPS(recordType) {
-		return nil
-	}
-	if needsCompanionHTTPS(recordType) {
-		hasAddress, err := p.hasAddressRecord(ctx, hostname)
-		if err != nil {
-			return err
-		}
-		if hasAddress {
-			p.logger.Debug("keeping companion HTTPS record for remaining address member",
-				slog.String("hostname", hostname),
-			)
-			return nil
-		}
-	}
-
-	records, err := p.client.GetRecords(ctx, p.zone, hostname)
+// holdForDisabled refuses a write to an RRset that holds a record an operator
+// disabled in Technitium. A signed UPDATE cannot see a disabled record: an add
+// beside it enables the disabled twin and rewrites its TTL, and a delete
+// removes it with the rest. dnsweaver must not change a record it did not
+// create, so it writes nothing to that name and type and says why. The check
+// reads the API just before the write; an operator who disables a record in the
+// same instant is not caught.
+func (p *Provider) holdForDisabled(ctx context.Context, hostname string, types ...provider.RecordType) error {
+	records, err := p.client.GetRecords(ctx, p.zoneName(), hostname)
 	if err != nil {
-		return fmt.Errorf("checking companion HTTPS record for deletion: %w", err)
-	}
-	existing, protected := companionHTTPS(records, hostname)
-	if protected || existing == nil {
-		return nil
-	}
-	svcParams := string(existing.RData.SvcParams)
-	if err := p.client.DeleteHTTPSRecord(ctx, p.zone, hostname, companionHTTPSSvcPriority, companionHTTPSTargetName, svcParams); err != nil {
-		return fmt.Errorf("deleting companion HTTPS record for %s: %w", hostname, err)
-	}
-
-	p.logger.Info("deleted companion HTTPS record",
-		slog.String("hostname", hostname),
-		slog.String("alpn", extractALPN(svcParams)),
-	)
-
-	return nil
-}
-
-// hasAddressRecord reports whether an A or AAAA member remains at hostname.
-// Companion HTTPS records belong to the address RRsets as a whole, so deleting
-// one round-robin member must not remove the companion while a sibling remains.
-func (p *Provider) hasAddressRecord(ctx context.Context, hostname string) (bool, error) {
-	records, err := p.client.GetRecords(ctx, p.zone, hostname)
-	if err != nil {
-		return false, fmt.Errorf("checking remaining address records for %s: %w", hostname, err)
+		return fmt.Errorf("checking %s for disabled records: %w", hostname, err)
 	}
 	for _, record := range records {
-		if record.Type == string(provider.RecordTypeA) || record.Type == string(provider.RecordTypeAAAA) {
-			return true, nil
+		if !record.Disabled {
+			continue
+		}
+		for _, recordType := range types {
+			if record.Type == string(recordType) {
+				return &heldError{reason: fmt.Sprintf(
+					"%s %s holds a record that is disabled in Technitium; dnsweaver leaves it disabled and writes nothing to this name and type until the disabled record is deleted or enabled",
+					strings.TrimSuffix(hostname, "."), recordType)}
+			}
 		}
 	}
-	return false, nil
+	return nil
 }

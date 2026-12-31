@@ -19,10 +19,8 @@ func (t WorkloadType) String() string {
 // This unified type allows the reconciler to work without knowing the underlying
 // Docker mode.
 //
-// The workload abstraction is central to DNSWeaver's mode-agnostic design:
-//   - In Swarm mode, each service becomes a Workload
-//   - In standalone mode, each container becomes a Workload
-//   - The reconciler only sees Workloads, never services or containers directly
+// The reconciler handles both kinds through Workload. Explicit modes select a
+// single kind, and auto can return both from a Swarm manager.
 type Workload struct {
 	// ID is the unique identifier (service ID or container ID).
 	ID string

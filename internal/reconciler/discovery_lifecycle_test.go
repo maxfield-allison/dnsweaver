@@ -87,7 +87,16 @@ func TestReconcile_DiscoveryFailureRetainsDNSUntilConfirmedRemoval(t *testing.T)
 		setup func(context.Context, *testing.T) discoveryLifecycle
 	}{
 		{name: "proxmox guest lookup", setup: proxmoxDiscoveryLifecycle},
+		{name: "proxmox null inventory", setup: func(ctx context.Context, t *testing.T) discoveryLifecycle {
+			return proxmoxDiscoveryLifecycleWithFailure(ctx, t, "null inventory")
+		}},
+		{name: "proxmox unknown guest state", setup: func(ctx context.Context, t *testing.T) discoveryLifecycle {
+			return proxmoxDiscoveryLifecycleWithFailure(ctx, t, "unknown guest")
+		}},
 		{name: "incus API read", setup: incusDiscoveryLifecycle},
+		{name: "incus partial inventory", setup: func(ctx context.Context, t *testing.T) discoveryLifecycle {
+			return incusDiscoveryLifecycleWithFailure(ctx, t, "partial inventory")
+		}},
 		{name: "kubernetes cache lifecycle", setup: kubernetesDiscoveryLifecycle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,7 +178,12 @@ func discoveryLifecycleReconcilerMode(t *testing.T, lister workload.Lister, back
 	return New([]workload.Lister{lister}, sources, providers, WithConfig(DefaultConfig()), WithLogger(quietLogger()))
 }
 
-func proxmoxDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecycle {
+func proxmoxDiscoveryLifecycle(ctx context.Context, t *testing.T) discoveryLifecycle {
+	t.Helper()
+	return proxmoxDiscoveryLifecycleWithFailure(ctx, t, "unavailable")
+}
+
+func proxmoxDiscoveryLifecycleWithFailure(_ context.Context, t *testing.T, failure string) discoveryLifecycle {
 	t.Helper()
 	var state atomic.Value
 	state.Store("present")
@@ -177,6 +191,14 @@ func proxmoxDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecyc
 		w.Header().Set("Content-Type", "application/json")
 		switch req.URL.Path {
 		case "/api2/json/cluster/resources":
+			switch state.Load() {
+			case "null inventory":
+				_, _ = fmt.Fprint(w, `{"data":null}`)
+				return
+			case "unknown guest":
+				_, _ = fmt.Fprint(w, `{"data":[{"vmid":101,"name":"sibling","node":"node","type":"lxc","status":"stopped"},{"vmid":100,"node":"node","type":"lxc","status":"unknown"}]}`)
+				return
+			}
 			resources := []any{}
 			if state.Load() != "removed" {
 				resources = append(resources, map[string]any{"vmid": 100, "name": "crash", "node": "node", "type": "lxc", "status": "running"})
@@ -200,11 +222,16 @@ func proxmoxDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecyc
 	}
 	return discoveryLifecycle{
 		lister: proxmoxclient.NewWorkloadListerAdapter(c, proxmoxclient.AdapterConfig{}, quietLogger()),
-		fail:   func() { state.Store("unavailable") }, recover: func() { state.Store("present") }, remove: func() { state.Store("removed") },
+		fail:   func() { state.Store(failure) }, recover: func() { state.Store("present") }, remove: func() { state.Store("removed") },
 	}
 }
 
-func incusDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecycle {
+func incusDiscoveryLifecycle(ctx context.Context, t *testing.T) discoveryLifecycle {
+	t.Helper()
+	return incusDiscoveryLifecycleWithFailure(ctx, t, "unavailable")
+}
+
+func incusDiscoveryLifecycleWithFailure(_ context.Context, t *testing.T, failure string) discoveryLifecycle {
 	t.Helper()
 	var state atomic.Value
 	state.Store("present")
@@ -219,10 +246,16 @@ func incusDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecycle
 			return
 		}
 		instances := []any{}
-		if state.Load() != "removed" {
+		switch state.Load() {
+		case "partial inventory":
+			instances = append(instances,
+				map[string]any{"name": "sibling", "type": "container", "status": "Running", "status_code": 103, "project": "default"},
+				map[string]any{"name": "crash", "type": "container", "status": "Error", "status_code": 112, "project": "default", "location": "offline-member"},
+			)
+		case "present":
 			instances = append(instances, map[string]any{"name": "crash", "type": "container", "status": "Running", "project": "default", "config": map[string]string{"user.label.dnsweaver.hostname": "crash.example.com"}})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "sync", "status_code": 200, "metadata": instances})
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "sync", "status": "Success", "status_code": 200, "metadata": instances})
 	}))
 	t.Cleanup(server.Close)
 	c, err := incusclient.NewClient(incusclient.ClientConfig{BaseURL: server.URL})
@@ -231,7 +264,7 @@ func incusDiscoveryLifecycle(_ context.Context, t *testing.T) discoveryLifecycle
 	}
 	return discoveryLifecycle{
 		lister: incusclient.NewWorkloadListerAdapter(c, incusclient.AdapterConfig{}, quietLogger()),
-		fail:   func() { state.Store("unavailable") }, recover: func() { state.Store("present") }, remove: func() { state.Store("removed") },
+		fail:   func() { state.Store(failure) }, recover: func() { state.Store("present") }, remove: func() { state.Store("removed") },
 	}
 }
 

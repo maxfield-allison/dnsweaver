@@ -42,9 +42,7 @@ services:
     environment:
       - CONTAINERS=1
       - INFO=1  # dnsweaver reads /info at startup to detect Swarm mode
-      - SERVICES=1
-      - TASKS=1
-      - NETWORKS=1
+      - SERVICES=1  # Swarm managers only
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
@@ -82,7 +80,9 @@ networks:
 
 ## Multi-Provider Example
 
-Managing internal and external DNS:
+For 4.0, review the [Technitium write prerequisites](../providers/technitium.md) first.
+
+The example below pins `v3`. For 4.0, choose the exact verified image instead. **Both versions publish a [Cloudflare](../providers/cloudflare.md) CNAME for every matching name.** Review the entire public scope, including nested names, before starting either.
 
 ```yaml
 services:
@@ -105,7 +105,7 @@ services:
       - DNSWEAVER_INTERNAL_ZONE=home.example.com
       - DNSWEAVER_INTERNAL_RECORD_TYPE=A
       - DNSWEAVER_INTERNAL_TARGET=192.0.2.100
-      - DNSWEAVER_INTERNAL_DOMAINS=*.home.example.com,*.example.com
+      - DNSWEAVER_INTERNAL_DOMAINS=*.home.example.com
 
       # External DNS (Cloudflare)
       - DNSWEAVER_EXTERNAL_TYPE=cloudflare
@@ -114,7 +114,7 @@ services:
       - DNSWEAVER_EXTERNAL_RECORD_TYPE=CNAME
       - DNSWEAVER_EXTERNAL_TARGET=tunnel.example.com
       - DNSWEAVER_EXTERNAL_DOMAINS=*.example.com
-      - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=*.home.example.com
+      - DNSWEAVER_EXTERNAL_EXCLUDE_DOMAINS=home.example.com,*.home.example.com,internal.example.com,*.internal.example.com,admin.example.com
       - DNSWEAVER_EXTERNAL_PROXIED=true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro

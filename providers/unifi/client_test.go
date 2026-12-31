@@ -58,10 +58,17 @@ func newFakeController(t *testing.T) *fakeController {
 // seed stores a policy directly, assigning an id and stamping USER_DEFINED
 // metadata when none is set, and returns that id.
 func (f *fakeController) seed(pol dnsPolicy) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seedLocked(pol).ID
+}
+
+// seedLocked stamps default metadata and stores the policy. The caller holds f.mu.
+func (f *fakeController) seedLocked(pol dnsPolicy) dnsPolicy {
 	if pol.Metadata == nil {
 		pol.Metadata = &policyMetadata{Origin: originUserDefined}
 	}
-	return f.seedRaw(pol)
+	return f.seedRawLocked(pol)
 }
 
 // seedRaw stores a policy exactly as given (apart from the id), so tests can
@@ -69,19 +76,22 @@ func (f *fakeController) seed(pol dnsPolicy) string {
 func (f *fakeController) seedRaw(pol dnsPolicy) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.seedRawLocked(pol).ID
+}
+
+// seedRawLocked assigns an ID and stores the policy. The caller holds f.mu.
+func (f *fakeController) seedRawLocked(pol dnsPolicy) dnsPolicy {
 	f.nextID++
 	pol.ID = fmt.Sprintf("00000000-0000-4000-8000-%012d", f.nextID)
 	f.policies = append(f.policies, pol)
-	return pol.ID
+	return pol
 }
 
-// hasDuplicate reports whether a policy with the same type and properties is
-// already stored (id and metadata excluded).
-func (f *fakeController) hasDuplicate(pol dnsPolicy) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+// hasDuplicateLocked compares policies excluding ID and metadata. The caller holds f.mu.
+func (f *fakeController) hasDuplicateLocked(pol dnsPolicy) bool {
+	key := policyKey(pol)
 	for _, existing := range f.policies {
-		if policyKey(existing) == policyKey(pol) {
+		if policyKey(existing) == key {
 			return true
 		}
 	}
@@ -214,14 +224,16 @@ func (f *fakeController) handleSite(w http.ResponseWriter, r *http.Request, rest
 			f.writeError(w, http.StatusBadRequest, "api.err.InvalidPayload", "type and domain are required")
 			return
 		}
-		if f.hasDuplicate(pol) {
+		f.mu.Lock()
+		if f.hasDuplicateLocked(pol) {
+			f.mu.Unlock()
 			// Observed on UniFi OS Server 10.6: duplicates are a 400 with a
 			// dedicated code, not a 409.
 			f.writeError(w, http.StatusBadRequest, errorCodeAlreadyExists, "DNS policy with the same type and properties already exists")
 			return
 		}
-		id := f.seed(pol)
-		stored, _ := f.get(id)
+		stored := f.seedLocked(pol)
+		f.mu.Unlock()
 		f.writeJSON(w, http.StatusCreated, stored)
 	case len(parts) == 4 && r.Method == http.MethodPut:
 		var pol dnsPolicy

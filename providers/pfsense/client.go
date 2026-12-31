@@ -22,8 +22,8 @@ import (
 // client with a resolver.
 //
 // Auth is a single API key sent in the X-API-Key header. Mutations use the
-// resource-appropriate HTTP verb (POST create, PATCH update, DELETE remove),
-// and every response is wrapped in pfrest's {code,status,response_id,message,
+// resource-appropriate HTTP verb (POST create, filtered DELETE remove), and
+// every response is wrapped in pfrest's {code,status,response_id,message,
 // data} envelope.
 type client struct {
 	baseURL    string
@@ -81,6 +81,7 @@ type envelope struct {
 	ResponseID string          `json:"response_id"`
 	Message    string          `json:"message"`
 	Data       json.RawMessage `json:"data"`
+	httpStatus int
 }
 
 // wireOverride is the pfrest wire shape of a DNS host override. The ip field is
@@ -95,9 +96,9 @@ type wireOverride struct {
 }
 
 // do issues a request against the pfrest API and returns the decoded envelope
-// Data on success. Non-2xx responses are mapped to the framework's provider
+// on success. Non-2xx responses are mapped to the framework's provider
 // sentinels so callers can use errors.Is.
-func (c *client) do(ctx context.Context, method, path, rawQuery string, body any) (json.RawMessage, error) {
+func (c *client) do(ctx context.Context, method, path, rawQuery string, body any) (envelope, error) {
 	reqURL := c.baseURL + path
 	if rawQuery != "" {
 		reqURL += "?" + rawQuery
@@ -107,14 +108,17 @@ func (c *client) do(ctx context.Context, method, path, rawQuery string, body any
 	if body != nil {
 		encoded, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("encoding request body: %w", err)
+			return envelope{}, fmt.Errorf("encoding request body: %w", err)
 		}
 		reader = bytes.NewReader(encoded)
 	}
 
+	if method != http.MethodGet {
+		ctx = provider.TraceWrite(ctx)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, reader)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return envelope{}, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("X-API-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")
@@ -129,13 +133,13 @@ func (c *client) do(ctx context.Context, method, path, rawQuery string, body any
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", provider.ErrProviderUnavailable, err)
+		return envelope{}, provider.Unanswered(ctx, fmt.Errorf("%w: %w", provider.ErrProviderUnavailable, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := httputil.ReadBody(resp, 0)
 	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
+		return envelope{}, provider.Unanswered(ctx, fmt.Errorf("reading response body: %w", err))
 	}
 
 	var env envelope
@@ -144,36 +148,54 @@ func (c *client) do(ctx context.Context, method, path, rawQuery string, body any
 	decodeErr := json.Unmarshal(respBody, &env)
 
 	if statusErr := mapStatusError(resp.StatusCode, env.Message, respBody); statusErr != nil {
-		return nil, statusErr
+		return envelope{}, statusErr
 	}
 	if decodeErr != nil {
-		return nil, fmt.Errorf("decoding pfsense response: %w (body: %s)", decodeErr, truncate(string(respBody)))
+		return envelope{}, fmt.Errorf("decoding pfsense response: %w (body: %s)", decodeErr, truncate(string(respBody)))
 	}
 	if env.Code < http.StatusOK || env.Code >= http.StatusMultipleChoices {
 		if err := mapStatusError(env.Code, env.Message, respBody); err != nil {
-			return nil, err
+			return envelope{}, err
 		}
-		return nil, fmt.Errorf("pfsense response is missing a successful envelope code")
+		return envelope{}, fmt.Errorf("pfsense response is missing a successful envelope code")
 	}
-	return env.Data, nil
+	env.httpStatus = resp.StatusCode
+	return env, nil
 }
 
 // list returns every host override for the configured resolver, including
 // operator-managed ones (the provider filters by ownership).
 func (c *client) list(ctx context.Context) ([]hostOverride, error) {
-	data, err := c.do(ctx, http.MethodGet, c.res.plural, "", nil)
+	env, err := c.do(ctx, http.MethodGet, c.res.plural, "", nil)
 	if err != nil {
 		return nil, err
 	}
-	var rows []wireOverride
-	if err := json.Unmarshal(data, &rows); err != nil {
+	if env.httpStatus != http.StatusOK || env.Code != http.StatusOK || env.Status != "ok" ||
+		(env.ResponseID != "" && env.ResponseID != "SUCCESS") {
+		return nil, fmt.Errorf("pfsense host override list did not confirm HTTP 200 and a successful envelope (HTTP %d, code %d)", env.httpStatus, env.Code)
+	}
+	rows, err := decodeRows(env.Data)
+	if err != nil {
 		return nil, fmt.Errorf("decoding pfsense host override list: %w", err)
 	}
+	return rows, nil
+}
+
+// decodeRows decodes the data array of a reply that carries host overrides. A
+// reply without the array is an error, never an empty answer.
+func decodeRows(data json.RawMessage) ([]hostOverride, error) {
+	var rows []*wireOverride
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, err
+	}
 	if rows == nil {
-		return nil, fmt.Errorf("pfsense host override list is missing the data array")
+		return nil, fmt.Errorf("the reply is missing the data array")
 	}
 	out := make([]hostOverride, 0, len(rows))
-	for _, row := range rows {
+	for i, row := range rows {
+		if row == nil {
+			return nil, fmt.Errorf("data row %d is null", i)
+		}
 		out = append(out, hostOverride{
 			ID:     strings.TrimSpace(row.ID.String()),
 			Host:   row.Host,
@@ -187,7 +209,7 @@ func (c *client) list(ctx context.Context) ([]hostOverride, error) {
 
 // create adds a new host override.
 func (c *client) create(ctx context.Context, ho hostOverride) error {
-	payload, err := c.encodePayload(ho, false)
+	payload, err := c.encodePayload(ho)
 	if err != nil {
 		return err
 	}
@@ -195,28 +217,33 @@ func (c *client) create(ctx context.Context, ho hostOverride) error {
 	return err
 }
 
-// update replaces an existing host override identified by ho.ID.
-func (c *client) update(ctx context.Context, ho hostOverride) error {
-	if ho.ID == "" {
-		return fmt.Errorf("update requires a host override id")
-	}
-	payload, err := c.encodePayload(ho, true)
-	if err != nil {
-		return err
-	}
-	_, err = c.do(ctx, http.MethodPatch, c.res.single, "", payload)
-	return err
-}
-
-// remove deletes a host override by its pfSense object id.
-func (c *client) remove(ctx context.Context, id string) error {
-	if id == "" {
-		return fmt.Errorf("remove requires a host override id")
+// removeMatching deletes the host overrides whose host, domain and description
+// all equal the given values, through the plural endpoint's query filters, and
+// returns the rows pfSense reports it removed. No position is sent, so a row
+// that moved since it was read is neither missed nor swapped for another.
+//
+// The REST API treats a delete with no filters as "every row", so an empty
+// value is refused here rather than sent. No filter on the address is sent: the
+// REST API package documents arbitrary query filters, but exact matching of a
+// value inside the Unbound address list has not been checked against a firewall,
+// and a filter that never matches would make every delete a silent no-op.
+func (c *client) removeMatching(ctx context.Context, host, domain, descr string) ([]hostOverride, error) {
+	if host == "" || domain == "" || descr == "" {
+		return nil, fmt.Errorf("filtered delete requires a host, a domain and a description, got %q, %q and %q", host, domain, descr)
 	}
 	q := url.Values{}
-	q.Set("id", id)
-	_, err := c.do(ctx, http.MethodDelete, c.res.single, q.Encode(), nil)
-	return err
+	q.Set("host", host)
+	q.Set("domain", domain)
+	q.Set("descr", descr)
+	env, err := c.do(ctx, http.MethodDelete, c.res.plural, q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := decodeRows(env.Data)
+	if err != nil {
+		return nil, fmt.Errorf("decoding pfsense filtered delete reply: %w", err)
+	}
+	return rows, nil
 }
 
 // apply reloads the resolver so pending changes take effect.
@@ -227,9 +254,9 @@ func (c *client) apply(ctx context.Context) error {
 
 // encodePayload builds the pfrest request body for a host override. The ip
 // field is serialized as an array for multi-IP resolvers (Unbound) and as a
-// scalar otherwise (Dnsmasq). When withID is set, the object id is included so
-// PATCH targets the right row.
-func (c *client) encodePayload(ho hostOverride, withID bool) (map[string]any, error) {
+// scalar otherwise (Dnsmasq). The body carries no id: no write names a row by
+// its position.
+func (c *client) encodePayload(ho hostOverride) (map[string]any, error) {
 	if len(ho.IPs) == 0 {
 		return nil, fmt.Errorf("host override %s.%s has no IP targets", ho.Host, ho.Domain)
 	}
@@ -246,9 +273,6 @@ func (c *client) encodePayload(ho hostOverride, withID bool) (map[string]any, er
 				c.res.name, len(ho.IPs), ho.Host, ho.Domain)
 		}
 		payload["ip"] = ho.IPs[0]
-	}
-	if withID {
-		payload["id"] = ho.ID
 	}
 	return payload, nil
 }

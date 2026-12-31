@@ -382,7 +382,7 @@ func TestReconcile_CaseNormalization(t *testing.T) {
 
 // --- SRV Edge Cases ---
 
-func TestEnsureRecord_SRVWithZeroPriorityAndWeight(t *testing.T) {
+func TestReconcileClaim_SRVWithZeroPriorityAndWeight(t *testing.T) {
 	// SRV records with zero priority and weight are valid per RFC 2782.
 	logger := quietLogger()
 	mockProvider := newTestMockProvider("test-dns")
@@ -420,7 +420,7 @@ func TestEnsureRecord_SRVWithZeroPriorityAndWeight(t *testing.T) {
 		},
 	}
 
-	actions := r.ensureRecord(context.Background(), hostname, nil)
+	actions := r.reconcileClaim(context.Background(), hostname, nil)
 
 	if len(actions) == 0 {
 		t.Fatal("expected at least one action")
@@ -457,7 +457,7 @@ func newMailProviderRegistry(t *testing.T, mock *testMockProvider, logger *slog.
 	return providers
 }
 
-func TestEnsureRecord_MXAndNSHintsReachProvider(t *testing.T) {
+func TestReconcileClaim_MXAndNSHintsReachProvider(t *testing.T) {
 	tests := []struct {
 		name           string
 		hints          *source.RecordHints
@@ -522,7 +522,7 @@ func TestEnsureRecord_MXAndNSHintsReachProvider(t *testing.T) {
 				RecordHints: tt.hints,
 			}
 
-			actions := r.ensureRecord(context.Background(), hostname, nil)
+			actions := r.reconcileClaim(context.Background(), hostname, nil)
 			for _, action := range actions {
 				if action.Status == StatusFailed {
 					t.Fatalf("action failed: %s", action.Error)
@@ -556,7 +556,7 @@ func TestEnsureRecord_MXAndNSHintsReachProvider(t *testing.T) {
 	}
 }
 
-func TestEnsureRecord_MultipleSRVRecordsForSameHostname(t *testing.T) {
+func TestReconcileClaim_MultipleSRVRecordsForSameHostname(t *testing.T) {
 	// Multiple SRV records with different targets for the same service hostname.
 	logger := quietLogger()
 	mockProvider := newTestMockProvider("test-dns")
@@ -603,7 +603,7 @@ func TestEnsureRecord_MultipleSRVRecordsForSameHostname(t *testing.T) {
 		},
 	}
 
-	actions := r.ensureRecord(context.Background(), hostname, nil)
+	actions := r.reconcileClaim(context.Background(), hostname, nil)
 
 	if len(actions) == 0 {
 		t.Fatal("expected at least one action")
@@ -830,7 +830,7 @@ func TestReconcile_DuplicateRecordsInProviderList(t *testing.T) {
 		t.Fatalf("Reconcile error: %v", err)
 	}
 
-	// Should recognize the record already exists (skip, not create again)
+	// Ambiguous physical rows must not trigger a write.
 	created := mockProvider.GetCreatedDNSRecords()
 	if len(created) > 0 {
 		t.Errorf("expected 0 new creates (record exists), got %d", len(created))
@@ -838,15 +838,15 @@ func TestReconcile_DuplicateRecordsInProviderList(t *testing.T) {
 
 	// Should have a skip action
 	skipped := result.Skipped()
-	hasAlreadyExists := false
+	heldAmbiguousRecords := false
 	for _, a := range skipped {
-		if a.Error == errRecordAlreadyExists {
-			hasAlreadyExists = true
+		if a.Error == errAmbiguousPhysicalMember {
+			heldAmbiguousRecords = true
 			break
 		}
 	}
-	if !hasAlreadyExists {
-		t.Error("expected 'record already exists' skip action for duplicate records")
+	if !heldAmbiguousRecords {
+		t.Error("expected an ambiguity hold for duplicate physical records")
 	}
 }
 
@@ -900,8 +900,9 @@ func TestReconcile_DuplicateHostnamesAcrossWorkloads(t *testing.T) {
 // --- Orphan Cleanup Circuit Breaker ---
 
 func TestReconcile_CircuitBreakerPreventseMassDeletion(t *testing.T) {
-	// If >50% of previously known hostnames disappear, the circuit breaker
-	// should prevent orphan cleanup (assumes source is temporarily unavailable).
+	// If >50% of the claimed members disappear from discovery, the circuit
+	// breaker should prevent removals (assumes the source is temporarily
+	// unavailable).
 	dockerMock := newTestMockWorkloadLister(workload.PlatformDocker)
 	// Only 1 workload remains out of previous 5
 	dockerMock.AddWorkload("surviving-app", map[string]string{
@@ -935,36 +936,15 @@ func TestReconcile_CircuitBreakerPreventseMassDeletion(t *testing.T) {
 		WithLogger(logger),
 	)
 
-	// Seed 5 known hostnames from the "previous" cycle
-	r.mu.Lock()
-	r.knownHostnames = map[string]struct{}{
-		"app1.example.com": {},
-		"app2.example.com": {},
-		"app3.example.com": {},
-		"app4.example.com": {},
-		"app5.example.com": {},
-	}
-	r.hostnameProviders = map[string][]string{
-		"app1.example.com": {"test-dns"},
-		"app2.example.com": {"test-dns"},
-		"app3.example.com": {"test-dns"},
-		"app4.example.com": {"test-dns"},
-		"app5.example.com": {"test-dns"},
-	}
-	r.mu.Unlock()
-
-	// Add records to provider so deletion would be possible
-	for _, name := range []string{"app2.example.com", "app3.example.com", "app4.example.com", "app5.example.com"} {
+	// Five members this instance claimed from an earlier run: deletion would be
+	// possible for each one discovery no longer wants.
+	for _, name := range []string{"app1.example.com", "app2.example.com", "app3.example.com", "app4.example.com", "app5.example.com"} {
 		mockProvider.AddRecord(provider.Record{
 			Hostname: name,
 			Type:     provider.RecordTypeA,
 			Target:   "10.0.0.1",
 		})
-		mockProvider.AddRecord(provider.Record{
-			Hostname: name,
-			Type:     provider.RecordTypeTXT,
-			Target:   "heritage=dnsweaver",
-		})
+		mockProvider.AddRecord(memberOwnershipTXT(name, "10.0.0.1"))
 	}
 
 	result, err := r.Reconcile(context.Background())
@@ -1005,11 +985,7 @@ func TestReconcile_AdditiveModePreventsOrphanDeletion(t *testing.T) {
 		Type:     provider.RecordTypeA,
 		Target:   "10.0.0.1",
 	})
-	mockProvider.AddRecord(provider.Record{
-		Hostname: "orphan.example.com",
-		Type:     provider.RecordTypeTXT,
-		Target:   "heritage=dnsweaver",
-	})
+	mockProvider.AddRecord(memberOwnershipTXT("orphan.example.com", "10.0.0.1"))
 
 	providers := provider.NewRegistry(logger)
 	providers.RegisterFactory("mock", func(_ provider.FactoryConfig) (provider.Provider, error) {
@@ -1033,16 +1009,6 @@ func TestReconcile_AdditiveModePreventsOrphanDeletion(t *testing.T) {
 		WithConfig(cfg),
 		WithLogger(logger),
 	)
-
-	// Seed one known hostname for orphan detection
-	r.mu.Lock()
-	r.knownHostnames = map[string]struct{}{
-		"orphan.example.com": {},
-	}
-	r.hostnameProviders = map[string][]string{
-		"orphan.example.com": {"test-dns"},
-	}
-	r.mu.Unlock()
 
 	result, err := r.Reconcile(context.Background())
 	if err != nil {

@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
+	"github.com/maxfield-allison/dnsweaver/pkg/upgradeevidence"
+	"github.com/maxfield-allison/dnsweaver/providers/adguard"
+	"github.com/maxfield-allison/dnsweaver/providers/pihole"
 )
 
 func TestProviderFileEnvironmentOverrides(t *testing.T) {
@@ -23,7 +26,7 @@ func TestProviderFileEnvironmentOverrides(t *testing.T) {
 	cfg, errs := convertFileProvider(FileProviderConfig{
 		Name: "parity", Type: "technitium", RecordType: "A", Target: "192.0.2.1",
 		Domains: []string{"*.example.com"}, ExcludeDomains: []string{"private.example.com"},
-	}, 300)
+	}, 300, true)
 	if len(errs) != 0 {
 		t.Fatalf("convertFileProvider errors: %v", errs)
 	}
@@ -45,7 +48,7 @@ func TestProviderFileEnvironmentFillsRequiredFields(t *testing.T) {
 	t.Setenv("DNSWEAVER_PARITY_TYPE", "cloudflare")
 	t.Setenv("DNSWEAVER_PARITY_DOMAINS", "*.example.com")
 	t.Setenv("DNSWEAVER_PARITY_TARGET_MODE", "public")
-	cfg, errs := convertFileProvider(FileProviderConfig{Name: "parity"}, 300)
+	cfg, errs := convertFileProvider(FileProviderConfig{Name: "parity"}, 300, true)
 	if len(errs) != 0 || cfg.TargetMode != "public" {
 		t.Fatalf("environment must fill file omissions before required validation: cfg=%#v errors=%v", cfg, errs)
 	}
@@ -55,7 +58,7 @@ func TestProviderFileInvalidEnvironmentOverridesFail(t *testing.T) {
 	for _, field := range []string{"TTL", "MODE", "RECORD_TYPE", "TARGET_REFRESH_INTERVAL"} {
 		t.Run(field, func(t *testing.T) {
 			t.Setenv("DNSWEAVER_PARITY_"+field, "invalid")
-			_, errs := convertFileProvider(FileProviderConfig{Name: "parity", Type: "cloudflare", Target: "192.0.2.1", Domains: []string{"*.example.com"}}, 300)
+			_, errs := convertFileProvider(FileProviderConfig{Name: "parity", Type: "cloudflare", Target: "192.0.2.1", Domains: []string{"*.example.com"}}, 300, true)
 			if len(errs) == 0 {
 				t.Fatal("invalid environment override silently accepted")
 			}
@@ -93,7 +96,7 @@ func TestProviderFileConflictingEnvironmentPatternsFail(t *testing.T) {
 			for _, field := range fields {
 				t.Setenv("DNSWEAVER_PARITY_"+field, "example.com")
 			}
-			_, errs := convertFileProvider(FileProviderConfig{Name: "parity", Type: "cloudflare", Target: "192.0.2.1", Domains: []string{"*.example.com"}}, 300)
+			_, errs := convertFileProvider(FileProviderConfig{Name: "parity", Type: "cloudflare", Target: "192.0.2.1", Domains: []string{"*.example.com"}}, 300, true)
 			if len(errs) == 0 {
 				t.Fatal("conflicting environment patterns must fail")
 			}
@@ -106,7 +109,7 @@ func TestProviderFileUnreadableSSHSecretFails(t *testing.T) {
 	cfg, errs := convertFileProvider(FileProviderConfig{
 		Name: "parity", Type: "dnsmasq", Target: "192.0.2.1", Domains: []string{"*.example.com"},
 		Config: map[string]string{"SSH_PASSWORD": "old-fixture"},
-	}, 300)
+	}, 300, true)
 	if len(errs) != 1 || errs[0].Field != "DNSWEAVER_PARITY_SSH_PASSWORD_FILE" {
 		t.Fatalf("unreadable SSH secret must block configuration: %v", errs)
 	}
@@ -132,7 +135,7 @@ func TestProviderFileInheritsEffectiveGlobalTTL(t *testing.T) {
 	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
-	global, instances, _, errs := loadFromFile(path)
+	global, instances, _, errs := loadFromFile(path, true)
 	if len(errs) != 0 {
 		t.Fatalf("loading file: %v", errs)
 	}
@@ -141,16 +144,81 @@ func TestProviderFileInheritsEffectiveGlobalTTL(t *testing.T) {
 	}
 }
 
+const adguardV371EmptyLedger = `{
+  "format": "dnsweaver-upgrade-evidence/v1",
+  "producer_version": "v3.7.1",
+  "instance_id": "default",
+  "provider": {
+    "type": "adguard",
+    "endpoint": "http://127.0.0.1:8053",
+    "zone": ""
+  },
+  "candidates": [],
+  "capture_id": "e90424975a1ef57a82f1e1ca4d80fc460ee7f9cc323137fa9b73d70b898148d4",
+  "verified": [],
+  "finished": true
+}
+`
+
+const piholeV371EmptyLedger = `{
+  "format": "dnsweaver-upgrade-evidence/v1",
+  "producer_version": "v3.7.1",
+  "instance_id": "default",
+  "provider": {
+    "type": "pihole",
+    "endpoint": "http://127.0.0.1:8053",
+    "zone": ""
+  },
+  "candidates": [],
+  "capture_id": "f923c976f964cdc41fc37906d5649f120e41e97d1d6d7984255b166a958e7987",
+  "verified": [],
+  "finished": true
+}
+`
+
 func TestProviderStateDirEnvironmentOverridesFile(t *testing.T) {
-	t.Setenv("DNSWEAVER_PARITY_STATE_DIR", "/persistent/environment")
-	cfg, errs := convertFileProvider(FileProviderConfig{
-		Name: "parity", Type: "adguard", Target: "192.0.2.1", Domains: []string{"*.example.com"},
-		Config: map[string]string{"state_dir": "/persistent/file"},
-	}, 300)
-	if len(errs) != 0 {
-		t.Fatalf("convertFileProvider errors: %v", errs)
-	}
-	if got := cfg.ProviderConfig["STATE_DIR"]; got != "/persistent/environment" {
-		t.Fatalf("effective state directory = %q", got)
+	for _, tt := range []struct {
+		kind, ledger string
+		factory      provider.Factory
+	}{
+		{"adguard", adguardV371EmptyLedger, adguard.Factory()},
+		{"pihole", piholeV371EmptyLedger, pihole.Factory()},
+	} {
+		t.Run(tt.kind, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "environment ")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "upgrade-evidence-v1.json"), []byte(tt.ledger), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("DNSWEAVER_PARITY_STATE_DIR", dir)
+			cfg, errs := convertFileProvider(FileProviderConfig{
+				Name: "parity", Type: tt.kind, Target: "192.0.2.1", Domains: []string{"*.example.com"},
+				Config: map[string]string{
+					"state_dir": "/persistent/file", "url": "http://127.0.0.1:8053",
+					"username": "fixture", "password": "fixture", "api_version": "v6",
+				},
+			}, 300, true)
+			if len(errs) != 0 {
+				t.Fatalf("convertFileProvider errors: %v", errs)
+			}
+			if got := cfg.ProviderConfig["STATE_DIR"]; got != dir {
+				t.Fatalf("configured state directory = %q, want %q", got, dir)
+			}
+			backend, err := tt.factory(provider.FactoryConfig{Context: t.Context(), Name: "parity", Offline: true, ProviderConfig: cfg.ProviderConfig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := backend.(interface {
+				UpgradeStateDir() string
+				Identity() provider.ProviderIdentity
+			})
+			path := filepath.Join(state.UpgradeStateDir(), "upgrade-evidence-v1.json")
+			got, err := upgradeevidence.ReadSnapshot(path, "default", state.Identity())
+			if err != nil || got.ProducerVersion != "v3.7.1" || !got.Finished || len(got.Candidates) != 0 {
+				t.Fatalf("could not read the release ledger in the environment's state directory: %+v, %v", got, err)
+			}
+		})
 	}
 }

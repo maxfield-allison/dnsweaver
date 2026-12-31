@@ -6,6 +6,7 @@
     "linux/arm64"
   ],
   "signing": "unsigned",
+  "warning_producers": ["v3.7.1"],
   "runtime_packages": [
     "alpine-baselayout-3.7.2-r0",
     "alpine-baselayout-data-3.7.2-r0",
@@ -19,8 +20,8 @@
     "libapk-3.0.15-r0",
     "libcrypto3-3.5.10-r0",
     "libssl3-3.5.10-r0",
-    "musl-1.2.5-r24",
-    "musl-utils-1.2.5-r24",
+    "musl-1.2.5-r25",
+    "musl-utils-1.2.5-r25",
     "scanelf-1.3.8-r2",
     "ssl_client-1.37.0-r34",
     "su-exec-0.3-r0",

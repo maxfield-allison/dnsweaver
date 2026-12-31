@@ -78,6 +78,8 @@ func (f *fakeOPNsense) handler() http.Handler {
 		case f.isDelPathPrefix(r.URL.Path):
 			uuid := strings.TrimPrefix(r.URL.Path, f.delPathPrefix())
 			f.handleDel(w, uuid)
+		case strings.HasPrefix(r.URL.Path, f.setPathPrefix()):
+			f.handleSet(w, strings.TrimPrefix(r.URL.Path, f.setPathPrefix()), body)
 		case r.URL.Path == f.reconfigurePath():
 			f.mu.Lock()
 			f.reloadCount++
@@ -112,6 +114,14 @@ func (f *fakeOPNsense) delPathPrefix() string {
 		return "/api/unbound/settings/delHostOverride/"
 	default:
 		return "/api/dnsmasq/settings/delHost/"
+	}
+}
+func (f *fakeOPNsense) setPathPrefix() string {
+	switch f.engine {
+	case EngineUnbound:
+		return "/api/unbound/settings/setHostOverride/"
+	default:
+		return "/api/dnsmasq/settings/setHost/"
 	}
 }
 func (f *fakeOPNsense) isDelPathPrefix(path string) bool {
@@ -176,6 +186,28 @@ func (f *fakeOPNsense) handleDel(w http.ResponseWriter, uuid string) {
 			f.rows = append(f.rows[:i], f.rows[i+1:]...)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"result":"deleted"}`))
+			return
+		}
+	}
+	http.Error(w, "not found", http.StatusNotFound)
+}
+
+// handleSet merges the posted fields into the stored row, as OPNsense does.
+func (f *fakeOPNsense) handleSet(w http.ResponseWriter, uuid string, body []byte) {
+	var wrapper map[string]map[string]string
+	if err := json.Unmarshal(body, &wrapper); err != nil || wrapper["host"] == nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.rows {
+		if r["uuid"] == uuid {
+			for k, v := range wrapper["host"] {
+				r[k] = v
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"result":"saved"}`))
 			return
 		}
 	}
@@ -347,7 +379,7 @@ func TestProvider_Create_Delete_Roundtrip_Unbound(t *testing.T) {
 
 	// Verify wire: dnsweaver marker was written on the description.
 	payload := fake.requestBody["/api/unbound/settings/addHostOverride"]
-	if !strings.Contains(string(payload), "dnsweaver:opns-test") {
+	if !strings.Contains(string(payload), `"description":"dnsweaver:v2|default|opns-test"`) {
 		t.Errorf("add payload missing ownership marker: %s", payload)
 	}
 	// Reconfigure was called after create (per_write mode).
@@ -416,6 +448,10 @@ func TestProvider_Delete_RequiresCurrentOwnerAndMemberForUUID(t *testing.T) {
 		wantDeleted bool
 	}{
 		{"foreign replacement", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test-other", false},
+		{"another dnsweaver instance, same provider name", "supplied-id", "web", "192.0.2.5", "dnsweaver:v2|other-instance|opns-test", false},
+		{"another provider name, same instance", "supplied-id", "web", "192.0.2.5", "dnsweaver:v2|default|opns-other", false},
+		{"annotated current marker", "supplied-id", "web", "192.0.2.5", "dnsweaver:v2|default|opns-test | note", false},
+		{"current marker", "supplied-id", "web", "192.0.2.5", "dnsweaver:v2|default|opns-test", true},
 		{"foreign replacement with space", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test west", false},
 		{"foreign replacement with pipe", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test|west", false},
 		{"annotated marker", "supplied-id", "web", "192.0.2.5", "dnsweaver:opns-test | note", false},

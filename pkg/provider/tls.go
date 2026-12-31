@@ -47,13 +47,17 @@ func extractTLSConfig(cfgMap map[string]string, instance string) (*httputil.TLSC
 		ServerName: cfgMap[tlsKeyServerName],
 	}
 
-	if v, ok := cfgMap[tlsKeySkipVerify]; ok && v != "" {
-		parsed, err := settings.TLSSkipVerify.Read(tlsKeySkipVerify, v, false)
-		if err != nil {
-			return nil, fmt.Errorf("TLS_SKIP_VERIFY for instance %q: %w", instance, err)
-		}
-		tls.InsecureSkip = parsed
+	spec := settings.TLSSkipVerify
+	raw, canonical := cfgMap[tlsKeySkipVerify]
+	if !canonical {
+		spec = settings.InsecureSkipVerify
+		raw = cfgMap[TLSLegacyKeySkipVerify]
 	}
+	skipVerify, err := spec.ReadStrict(spec.Name, raw, spec.Default)
+	if err != nil {
+		return nil, fmt.Errorf("TLS configuration for instance %q: %w", instance, err)
+	}
+	tls.InsecureSkip = skipVerify
 
 	if v, ok := cfgMap[tlsKeyMinVersion]; ok && v != "" {
 		parsed, err := httputil.ParseTLSMinVersion(v)

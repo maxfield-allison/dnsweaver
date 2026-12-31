@@ -24,6 +24,15 @@ type TSIG struct {
 	Algorithm string
 }
 
+// ValidateTSIGSecret reports whether secret is base64 that the signing code
+// accepts. The error gives the position of a fault and never the value.
+func ValidateTSIGSecret(secret string) error {
+	if _, err := base64.StdEncoding.DecodeString(secret); err != nil {
+		return fmt.Errorf("tsig secret is not valid base64: %w", err)
+	}
+	return nil
+}
+
 // NewTSIG creates a TSIG configuration from the given parameters.
 // The secret should be base64-encoded.
 func NewTSIG(name, secret, algorithm string) (*TSIG, error) {
@@ -32,9 +41,8 @@ func NewTSIG(name, secret, algorithm string) (*TSIG, error) {
 		name += "."
 	}
 
-	// Validate secret is valid base64
-	if _, err := base64.StdEncoding.DecodeString(secret); err != nil {
-		return nil, fmt.Errorf("tsig secret is not valid base64: %w", err)
+	if err := ValidateTSIGSecret(secret); err != nil {
+		return nil, err
 	}
 
 	// Normalize algorithm

@@ -5,6 +5,9 @@ import (
 	"fmt"
 )
 
+// ErrUnsupportedAPIVersion marks a provider that cannot run against its configured server.
+var ErrUnsupportedAPIVersion = errors.New("unsupported provider API version")
+
 // Common errors for provider operations.
 var (
 	// ErrNotFound indicates a record was not found.
@@ -108,3 +111,20 @@ func IsUnauthorized(err error) bool {
 func IsProviderUnavailable(err error) bool {
 	return errors.Is(err, ErrProviderUnavailable)
 }
+
+// ReadFailed marks the error of a read that a change needs first, such as a list
+// of the inventory. A service can answer such a read with "not found". That says
+// nothing about the record to change, so errors.Is does not report ErrNotFound
+// for the result, and nobody takes the record for gone.
+func ReadFailed(err error) error {
+	if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	return &readFailure{err}
+}
+
+type readFailure struct{ err error }
+
+func (f *readFailure) Error() string        { return f.err.Error() }
+func (f *readFailure) Is(target error) bool { return target != ErrNotFound && errors.Is(f.err, target) }
+func (f *readFailure) As(target any) bool   { return errors.As(f.err, target) }

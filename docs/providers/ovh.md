@@ -12,6 +12,8 @@
 ```yaml
 environment:
   - DNSWEAVER_INSTANCES=ovh
+  - DNSWEAVER_INSTANCE_ID=ovh-writer
+  - DNSWEAVER_OVH_STATE_DIR=/var/lib/dnsweaver
 
   - DNSWEAVER_OVH_TYPE=ovh
   - DNSWEAVER_OVH_APPLICATION_KEY_FILE=/run/secrets/ovh_application_key
@@ -23,6 +25,8 @@ environment:
   - DNSWEAVER_OVH_TARGET=203.0.113.100
   - DNSWEAVER_OVH_DOMAINS=*.example.com
 ```
+
+Mount persistent storage at `/var/lib/dnsweaver` and make it writable by dnsweaver.
 
 ## Configuration Reference
 
@@ -37,13 +41,16 @@ environment:
 | `CONSUMER_KEY_FILE` | Alt | - | Path to file containing the consumer key |
 | `ENDPOINT` | No | `ovh-eu` | API region (see below) |
 | `ZONE` | Yes | - | DNS zone name (e.g. `example.com`) |
-| `RECORD_TYPE` | Yes | - | `A`, `AAAA`, `CNAME`, `SRV`, or `TXT` |
-| `TARGET` | Yes | - | Record value |
-| `DOMAINS` | Yes | - | Glob patterns to match |
+| `RECORD_TYPE` | No | `A` | `A`, `AAAA`, or `CNAME` |
+| `TARGET` | Yes, unless `TARGET_MODE` is set | - | Record value |
+| `DOMAINS` | Yes, or `DOMAINS_REGEX` | - | Glob patterns to match |
 | `EXCLUDE_DOMAINS` | No | - | Patterns to exclude |
-| `TTL` | No | `3600` | TTL in seconds (minimum `60`, or `0` for the zone default) |
+| `TTL` | No | `300` | TTL in seconds. The effective instance TTL must be at least `60`, including when the instance inherits the global default. |
+| `STATE_DIR` | For new workload records | - | A directory dnsweaver can write to that survives a restart. dnsweaver keeps the IDs of the records it creates and a marker for any pending zone refresh there. See [Proving which records dnsweaver created](#proving-which-records-dnsweaver-created). |
 
 All three credentials support the `_FILE` suffix for Docker/Kubernetes secrets.
+
+Leave the instance TTL unset to inherit the global default. In YAML, an instance `ttl` of `0` also inherits the default.
 
 ### API Regions
 
@@ -61,7 +68,8 @@ OVH operates several API endpoints. Set `ENDPOINT` to the region that matches yo
 
 ## Creating API Credentials
 
-dnsweaver needs an OVH token with these **five** access rules (replace `example.com` with your zone):
+Create an OVH token with these **five** access rules (replace `example.com` with your zone).
+dnsweaver calls only the paths under your zone; the first rule lets you list zones when you troubleshoot.
 
 ```
 GET    /domain/zone/
@@ -117,7 +125,8 @@ Secret. Store each value as a secret and reference it via the `_FILE` variables.
     `GET/PUT/POST/DELETE /domain/zone/*` (with the leading slash) instead of the
     per-zone paths above.
 
-The full set of API calls dnsweaver makes, all under `/domain/zone/<zone>/`:
+The API calls dnsweaver makes under `/domain/zone/<zone>/` are listed below. It also sends an
+unsigned `GET /auth/time` to read OVH's clock.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -153,9 +162,76 @@ After every create, update, or delete, dnsweaver issues a **zone refresh** so ch
 - DNSWEAVER_OVH_TARGET=proxy.example.com
 ```
 
-### SRV Records
+### SRV and TXT Records
 
-SRV records use the `_service._proto.name` hostname convention and are encoded by OVH as `priority weight port target`. dnsweaver handles the encoding and parsing for you.
+Use [native labels](../sources/native-labels.md) to declare SRV and workload TXT records.
+The zone suffix in a hostname can use any capitalization.
+With a persistent state directory, dnsweaver saves the ID of each record it creates.
+OVH may surround returned TXT text with double quotes, so dnsweaver rejects a
+workload value with its own surrounding double quotes when it cannot distinguish
+the quotes from those OVH adds.
+
+## Proving which records dnsweaver created
+
+!!! warning "Not tested against a live OVH zone"
+    This support is built from OVH's API documentation and has not been tested against a live OVH
+    zone. If you have an OVH zone and can try it, please report what you see. Results from real
+    zones are welcome.
+
+An OVH record has no comment or description field, so the zone cannot hold a marker beside the
+record. dnsweaver instead keeps the ID OVH returns when it creates a record, in a small file under
+`STATE_DIR` named `dnsweaver-ovh-<instance ID>-<zone digest>.ids.json`. A record is dnsweaver's
+only while that file names its ID and the record still reads as the one dnsweaver wrote. After a
+restart dnsweaver lists those records as its own without an adoption step, so they qualify for
+cleanup when their workloads go away.
+
+- **Set `STATE_DIR` to a persistent directory** (a volume in Docker, a PersistentVolumeClaim in
+  Kubernetes). Keep the existing instance ID and state directory across restarts and upgrades.
+  Use distinct, stable IDs for independent writers. Without `STATE_DIR`,
+  dnsweaver proves nothing about OVH records, so it adds no new workload records and logs
+  each one as held. This hold is new in 4.0: 3.x created them. Records that 3.x created keep their
+  TXT ownership records, and a delete still finds such a record by its name, type and value.
+- **Keep the ID that created the state file.** An unset `DNSWEAVER_INSTANCE_ID` uses a file with
+  `default` in its name. A different ID selects a different file, so dnsweaver cannot use the
+  original file to prove ownership of those records. Keep the original ID and file to retain that
+  proof. If you already changed the ID, see the
+  [state-file rollback steps](../upgrading/4.0.md#keep-the-unifi-and-ovhcloud-state-file-with-its-instance-id).
+- **A delete uses a saved ID.** With `STATE_DIR` set, dnsweaver deletes workload records by ID.
+  If it lists two records with the same name, type and value, cleanup can leave both in place
+  even if dnsweaver saved one of their IDs.
+- **Records from 3.x are picked up when they need to go.** A 3.x record has a TXT ownership record
+  and no saved ID. Before dnsweaver removes one, it saves the record's ID in the file, then removes
+  the TXT record, then the record itself. If it cannot save the ID, or the zone holds two identical
+  records it cannot tell apart, it removes nothing and reports the failure. If the last step fails,
+  the saved ID still proves the record is dnsweaver's after a restart. The same applies to any other
+  record your settings let dnsweaver delete, such as an undeclared record in authoritative mode.
+- **A delete reads the record first.** OVH has no delete that checks the record's content, so
+  dnsweaver reads the record by ID right before the delete and removes it only while it is still
+  the record it was asked to remove. A record someone repoints in that moment is left alone and
+  reported as a conflict; a record someone repoints in the single request between the read and the
+  delete is the one case this cannot close. A record that is already gone is dropped from the file
+  and is not an error.
+- **A lost reply can leave an unowned record.** If a create reaches OVH but its reply does not reach
+  dnsweaver, or dnsweaver stops before it writes the ID, the zone holds a record dnsweaver cannot
+  show it wrote. If OVHcloud's provider checks for a duplicate during a create, it can log
+  `leaving it unowned`. With ownership tracking on, in
+  managed or additive mode, the
+  [`dnsweaver_records_unowned` gauge](../observability.md#reconciliation) counts the record while a
+  workload still wants it. Check the record in OVHcloud. If dnsweaver should manage it, remove it by
+  hand so dnsweaver can recreate it.
+- **A zone refresh that fails after any record change** is reported as an error. OVH publishes
+  staged changes only after a refresh. dnsweaver retries the refresh in each full reconciliation
+  that can write, even when there are no new changes. It retries when it can read OVH and writes
+  to OVH are allowed, including when discovery is incomplete or a hostname has conflicting
+  settings. Without `STATE_DIR`, a restart loses the pending refresh marker.
+- **If the ID file cannot be read** (a file from another instance, a damaged file or an unusable
+  directory), dnsweaver creates nothing and reports that ownership is unknown, so no removals run
+  until it is fixed. Move a damaged file aside after reviewing it.
+- **A CNAME target is compared as a name.** OVH may return a CNAME target with or without a
+  trailing dot, in another case, or relative to the zone (`app` for `app.example.com`). dnsweaver
+  treats those as the same name, so the record stays owned. A different name, such as another
+  label or the same label in another domain, is a change and the record is no longer owned.
+- The ID file tracks A, AAAA, CNAME, SRV and workload TXT records. Ownership metadata stays in DNS.
 
 ## TLS Configuration
 

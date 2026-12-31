@@ -13,6 +13,8 @@ dnsweaver extracts hostnames from:
 
 1. **Traefik labels** (default) - `traefik.http.routers.*.rule=Host(...)`
 2. **Native dnsweaver labels** - `dnsweaver.hostname=...`
+3. **[Caddy](caddy.md) labels** - `caddy=...`, `caddy_<n>=...`
+4. **[nginx-proxy](nginx-proxy.md) labels** - `VIRTUAL_HOST`
 
 Configure which sources to use:
 
@@ -26,6 +28,20 @@ dnsweaver needs Docker Engine 19.03 or newer (Engine API 1.40). It negotiates th
 
 ## Docker Modes
 
+### Automatic discovery
+
+Leave `DNSWEAVER_DOCKER_MODE` unset or set it to `auto`. When all providers are ready and can confirm insertion, a Swarm manager
+watches both service and container events. Workers and hosts outside Swarm contribute local
+containers. Task containers are excluded from the automatic inventory. A change of manager,
+worker role or Docker daemon can hold earlier records until the original scope is verified.
+
+A dry run with PowerDNS, Technitium or a protocol 2 webhook uses 3.x compatibility discovery
+for the entire process. A manager sees only services and a worker fails startup. Pending providers
+can also trigger this fallback. Check local containers separately before enabling writes.
+
+Review [automatic discovery during upgrades](../upgrading/4.0.md#automatic-docker-discovery)
+before changing hosts. The explicit modes below keep their narrower inventories.
+
 ### Standalone Docker
 
 For single-host Docker:
@@ -33,7 +49,6 @@ For single-host Docker:
 ```yaml
 environment:
   - DNSWEAVER_DOCKER_MODE=standalone
-  # or auto (default) - auto-detects mode
 volumes:
   - /var/run/docker.sock:/var/run/docker.sock:ro
 ```
@@ -49,7 +64,6 @@ For Swarm clusters:
 ```yaml
 environment:
   - DNSWEAVER_DOCKER_MODE=swarm
-  # or auto (default)
 volumes:
   - /var/run/docker.sock:/var/run/docker.sock:ro
 ```
@@ -100,8 +114,6 @@ services:
       - PING=1
       # Swarm only:
       # - SERVICES=1
-      # - TASKS=1
-      # - NETWORKS=1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 
@@ -116,11 +128,9 @@ services:
 Required socket proxy permissions:
 - `CONTAINERS=1` - Read container info
 - `EVENTS=1` - Stream container start/stop events
-- `INFO=1` - dnsweaver queries `/info` at startup
+- `INFO=1` - dnsweaver reads `/info` in auto mode (at startup and around scans) and in swarm mode
 - `PING=1` - Connectivity/health check
 - `SERVICES=1` - Read service info (Swarm only)
-- `TASKS=1` - Read task info (Swarm only)
-- `NETWORKS=1` - Read network info (Swarm only)
 
 A full runnable example lives at
 [`docs/examples/docker-compose.socket-proxy.example.yml`](https://github.com/maxfield-allison/dnsweaver/blob/main/docs/examples/docker-compose.socket-proxy.example.yml).
@@ -200,26 +210,22 @@ restart policy instead.
 
 ## Event Processing
 
-When a container/service starts:
+A container or service event starts a full reconciliation after a short debounce:
 
 1. dnsweaver receives the Docker event
-2. Inspects the container/service for labels
+2. Lists the current containers and services
 3. Extracts hostnames from matching labels
 4. Matches hostnames against provider domain patterns
-5. Creates DNS records in matching providers
+5. Creates or updates DNS records in matching providers
 
-When a container/service stops:
-
-1. dnsweaver receives the Docker event
-2. Looks up previously created records
-3. Deletes DNS records from providers
+When a workload is gone, dnsweaver deletes its records only if orphan cleanup is on and ownership allows it. With `DNSWEAVER_CLEANUP_ON_STOP=false`, stopped containers keep their records. See [Ownership and Safety](../configuration/ownership.md).
 
 ## Container ID Tracking
 
-dnsweaver tracks which records belong to which containers using:
+dnsweaver tracks which records belong to which workloads using:
 
-1. **Internal state** - In-memory mapping of containers to records
-2. **TXT ownership records** - Persistent tracking in DNS (if enabled)
+1. **Internal state** - The hostnames found in the current reconciliation
+2. **TXT ownership records** - Persistent markers in DNS (on by default). In auto mode they also carry the Docker scope and hashed workload IDs.
 
 This ensures:
 - Records are properly cleaned up when containers stop

@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Complete guide to configuring dnsweaver across all seven sources and twelve DNS providers
+description: Configure dnsweaver discovery sources, provider instances and reconciliation settings
 icon: material/cog
 ---
 
@@ -60,10 +60,10 @@ The most important environment variables to configure:
 
 | Variable | Description | Required |
 | :------- | :---------- | :------: |
-| `DNSWEAVER_INSTANCES` | Comma-separated list of provider instance names | :material-check: |
+| `DNSWEAVER_INSTANCES` | Comma-separated list of provider instance names | With environment variables; a YAML file lists its own `providers` |
 | `DNSWEAVER_<INSTANCE>_TYPE` | Provider type (`technitium`, `cloudflare`, etc.) | :material-check: |
-| `DNSWEAVER_<INSTANCE>_DOMAINS` | Domain patterns this instance handles | :material-check: |
-| `DNSWEAVER_<INSTANCE>_TARGET` | Target IP or hostname for DNS records | :material-check: |
+| `DNSWEAVER_<INSTANCE>_DOMAINS` | Domain patterns this instance handles (or `DOMAINS_REGEX`) | :material-check: |
+| `DNSWEAVER_<INSTANCE>_TARGET` | Target IP or hostname for DNS records (or `TARGET_MODE`) | :material-check: |
 | `DNSWEAVER_<INSTANCE>_ZONE` | DNS zone name | Provider-specific |
 
 !!! tip "Provider-specific variables"
@@ -71,4 +71,6 @@ The most important environment variables to configure:
 
 ## Configuration Validation
 
-dnsweaver validates configuration at startup. If required variables are missing or invalid, it will log an error and exit. Run with `DNSWEAVER_LOG_LEVEL=debug` to see detailed configuration parsing.
+dnsweaver validates configuration at startup. If a required setting such as `TYPE`, `TARGET` or `DOMAINS` is missing, or a value is invalid, it logs an error and exits.
+
+A provider with an unknown type or a missing provider setting, such as a token, normally keeps retrying in the background while the others run. See [What happens if a DNS provider is unavailable?](../faq.md#what-happens-if-a-dns-provider-is-unavailable). Run `dnsweaver --validate` to find these errors first. It checks every provider's settings, exits with an error if one could never start, and doesn't contact any provider.

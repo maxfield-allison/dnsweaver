@@ -79,9 +79,9 @@ use [native dnsweaver labels](native-labels.md) alongside Caddy.
 
 ## Caveats
 
-- **Caddyfile parsing is not supported.** Only Docker labels are read.
+- **Caddyfile parsing is not supported.** This source reads only labels.
   If your Caddy configuration lives in a `Caddyfile` rather than labels,
-  use [native dnsweaver labels](native-labels.md) on the Caddy
-  container itself.
+  use the [Caddy API source](caddy-api.md), which reads the running
+  configuration, or [native dnsweaver labels](native-labels.md).
 - **No reverse-proxy detection.** dnsweaver only extracts hostnames; it
   does not verify that Caddy is actually configured to serve them.

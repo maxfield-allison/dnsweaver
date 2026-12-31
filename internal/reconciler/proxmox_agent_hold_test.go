@@ -51,7 +51,10 @@ func TestReconcile_UnreadableProxmoxGuestHoldsOnlyItsOwnNames(t *testing.T) {
 	// The guest's agent is disabled with no static address, a never-seen
 	// agentless guest appears, and the leaver is gone.
 	phase.Store(proxmoxHoldAgentGone)
-	reconcile()
+	outage := checkHeldLogCycles(ctx, t, r, "guest.example.com", "all", "workload addresses unavailable; keeping existing records")
+	if outage.DeletedCount() != 1 {
+		t.Fatalf("first outage cycle recorded %d deletions, want one for the departed guest", outage.DeletedCount())
+	}
 	assertProxmoxLifecycleWrites(t, backend, 6, 2)
 	remaining, err := backend.List(ctx)
 	if err != nil {
@@ -62,9 +65,7 @@ func TestReconcile_UnreadableProxmoxGuestHoldsOnlyItsOwnNames(t *testing.T) {
 		t.Fatalf("after the outage DNS = %+v; want only the held guest's and keeper's records", remaining)
 	}
 
-	// Repeated unreadable cycles write nothing, including in a restarted
-	// process that knows the held name only from its durable ownership TXT.
-	reconcile()
+	// A restarted process knows the held name only from its durable ownership TXT.
 	r = discoveryLifecycleReconcilerWith(t, lister, backend)
 	reconcile()
 	assertProxmoxLifecycleWrites(t, backend, 6, 2)

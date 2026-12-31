@@ -90,13 +90,13 @@ func (c *Client) do(ctx context.Context, path string, body []byte) ([]byte, int,
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("executing request: %w", err)
+		return nil, 0, provider.Unanswered(ctx, fmt.Errorf("executing request: %w", err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := httputil.ReadBody(resp, 0)
 	if err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("reading response body: %w", err)
+		return nil, resp.StatusCode, provider.Unanswered(ctx, fmt.Errorf("reading response body: %w", err))
 	}
 	return respBody, resp.StatusCode, nil
 }
@@ -130,27 +130,26 @@ type resultEnvelope struct {
 }
 
 // parseMutationResponse handles the common shape of add/delete/set responses.
-// Returns nil on success; a descriptive error otherwise. dnsweaver looks up
-// UUIDs via the search endpoint, so the assigned UUID from add responses is
-// deliberately discarded here.
-func parseMutationResponse(body []byte) error {
+// It returns the UUID OPNsense assigned (empty for delete and set responses,
+// which carry none) and a descriptive error when the request did not succeed.
+func parseMutationResponse(body []byte) (string, error) {
 	var env resultEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
-		return fmt.Errorf("decoding opnsense response: %w (body: %s)",
+		return "", fmt.Errorf("decoding opnsense response: %w (body: %s)",
 			err, truncate(string(body)))
 	}
 	switch strings.ToLower(env.Result) {
 	case "saved", "deleted", "ok":
-		return nil
+		return env.UUID, nil
 	case "failed", "":
 		if len(env.Validations) > 0 {
-			return fmt.Errorf("opnsense rejected request: %s",
+			return "", fmt.Errorf("opnsense rejected request: %s",
 				formatValidations(env.Validations))
 		}
-		return fmt.Errorf("opnsense request failed: %s", truncate(string(body)))
+		return "", fmt.Errorf("opnsense request failed: %s", truncate(string(body)))
 	default:
 		// Unknown result value — surface it verbatim.
-		return fmt.Errorf("opnsense returned unexpected result %q", env.Result)
+		return "", fmt.Errorf("opnsense returned unexpected result %q", env.Result)
 	}
 }
 
@@ -166,6 +165,64 @@ func newSearchRequest() []byte {
 	// Ignore error: struct only contains primitives, encoding cannot fail.
 	body, _ := json.Marshal(searchRequest{Current: 1, RowCount: -1})
 	return body
+}
+
+func mapSearchStatusError(status int, body []byte) error {
+	if err := mapStatusError(status, body); err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("opnsense search requires HTTP 200, got %d", status)
+	}
+	return nil
+}
+
+// decodeSearchRows checks the grid shared by both resolvers. The request asks
+// for every row on page one, so any counts supplied must describe that result.
+func decodeSearchRows[T any](body []byte) ([]*T, error) {
+	var grid struct {
+		Rows     []*T            `json:"rows"`
+		RowCount json.RawMessage `json:"rowCount"`
+		Total    json.RawMessage `json:"total"`
+		Current  json.RawMessage `json:"current"`
+		Status   json.RawMessage `json:"status"`
+		Result   json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(body, &grid); err != nil {
+		return nil, err
+	}
+	if grid.Status != nil || grid.Result != nil {
+		return nil, fmt.Errorf("search grid contains an action or failure response")
+	}
+	if grid.Rows == nil {
+		return nil, fmt.Errorf("search grid is missing the rows array")
+	}
+	for _, field := range []struct {
+		name string
+		raw  json.RawMessage
+		want int
+	}{
+		{"rowCount", grid.RowCount, len(grid.Rows)},
+		{"total", grid.Total, len(grid.Rows)},
+		{"current", grid.Current, 1},
+	} {
+		if field.raw == nil {
+			continue
+		}
+		var value *int
+		if err := json.Unmarshal(field.raw, &value); err != nil {
+			return nil, fmt.Errorf("invalid search grid %s: %w", field.name, err)
+		}
+		if value == nil || *value != field.want {
+			return nil, fmt.Errorf("search grid %s does not match a complete first page", field.name)
+		}
+	}
+	for i, row := range grid.Rows {
+		if row == nil {
+			return nil, fmt.Errorf("search grid row %d is null", i)
+		}
+	}
+	return grid.Rows, nil
 }
 
 func formatValidations(v map[string]string) string {

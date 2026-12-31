@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
@@ -23,6 +23,27 @@ type apiRecord struct {
 	TTL      int      `json:"ttl"`
 	RData    apiRData `json:"rData"`
 	Disabled bool     `json:"disabled"`
+}
+
+func (r *apiRecord) UnmarshalJSON(data []byte) error {
+	type fields apiRecord
+	var record fields
+	row := struct {
+		*fields
+		Name     *string `json:"name"`
+		Disabled *bool   `json:"disabled"`
+	}{fields: &record}
+	if err := json.Unmarshal(data, &row); err != nil {
+		return err
+	}
+	// Technitium can encode the root name as an empty string. A missing
+	// disabled flag gives no basis for treating an authoritative row as enabled.
+	if row.Name == nil || strings.TrimSpace(record.Type) == "" || row.Disabled == nil {
+		return fmt.Errorf("incomplete Technitium record: name, type and disabled are required")
+	}
+	record.Name, record.Disabled = *row.Name, *row.Disabled
+	*r = apiRecord(record)
+	return nil
 }
 
 // svcParamsValue handles Technitium's dual representation of svcParams.
@@ -98,6 +119,17 @@ type zoneRecordsResponse struct {
 	Zone    zoneInfo    `json:"zone"`
 	Name    string      `json:"name"`
 	Records []apiRecord `json:"records"`
+}
+
+func decodeRecords(response json.RawMessage) ([]apiRecord, error) {
+	var result zoneRecordsResponse
+	if err := json.Unmarshal(response, &result); err != nil {
+		return nil, err
+	}
+	if result.Records == nil {
+		return nil, fmt.Errorf("expected a records array")
+	}
+	return result.Records, nil
 }
 
 // zoneInfo contains zone metadata from the API response.
@@ -176,8 +208,18 @@ func NewClient(baseURL, token string, opts ...ClientOption) *Client {
 	return c
 }
 
-// doRequest performs an HTTP request to the Technitium API.
-func (c *Client) doRequest(ctx context.Context, endpoint string, params url.Values) (result *apiResponse, err error) {
+// doRequest performs a read request to the Technitium API.
+func (c *Client) doRequest(ctx context.Context, endpoint string, params url.Values) (*apiResponse, error) {
+	return c.do(ctx, http.MethodGet, endpoint, params)
+}
+
+// doForm performs a request that changes server settings. The parameters go in
+// a form body, so a TSIG secret never appears in a URL, a proxy log or an error.
+func (c *Client) doForm(ctx context.Context, endpoint string, params url.Values) (*apiResponse, error) {
+	return c.do(ctx, http.MethodPost, endpoint, params)
+}
+
+func (c *Client) do(ctx context.Context, method, endpoint string, params url.Values) (result *apiResponse, err error) {
 	// Older supported servers require query-string authentication. Keep that
 	// contract, but protect every returned error before callers can log it.
 	defer func() { err = httputil.RedactRequestError(err, c.token) }()
@@ -188,16 +230,25 @@ func (c *Client) doRequest(ctx context.Context, endpoint string, params url.Valu
 	}
 	params.Set("token", c.token)
 
-	reqURL := fmt.Sprintf("%s%s?%s", c.baseURL, endpoint, params.Encode())
+	reqURL := c.baseURL + endpoint
+	var reqBody io.Reader
+	if method == http.MethodPost {
+		reqBody = strings.NewReader(params.Encode())
+	} else {
+		reqURL += "?" + params.Encode()
+	}
 
 	c.logger.Debug("making API request",
 		slog.String("endpoint", endpoint),
 		slog.String("url", c.baseURL+endpoint),
 	)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -238,6 +289,9 @@ func (c *Client) doRequest(ctx context.Context, endpoint string, params url.Valu
 		return nil, fmt.Errorf("API error: %s", apiResp.ErrorMessage)
 	}
 
+	if apiResp.Status != "ok" {
+		return nil, fmt.Errorf("provider response did not confirm success")
+	}
 	return &apiResp, nil
 }
 
@@ -248,435 +302,6 @@ func (c *Client) Ping(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ping failed: %w", err)
 	}
-	return nil
-}
-
-// AddARecord creates an A record in the specified zone.
-func (c *Client) AddARecord(ctx context.Context, zone, hostname, ip string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "A")
-	params.Set("ipAddress", ip)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/add", params)
-	if err != nil {
-		return fmt.Errorf("adding A record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("added A record",
-		slog.String("hostname", hostname),
-		slog.String("ip", ip),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// AddAAAARecord creates an AAAA (IPv6) record in the specified zone.
-func (c *Client) AddAAAARecord(ctx context.Context, zone, hostname, ip string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "AAAA")
-	params.Set("ipAddress", ip)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/add", params)
-	if err != nil {
-		return fmt.Errorf("adding AAAA record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("added AAAA record",
-		slog.String("hostname", hostname),
-		slog.String("ip", ip),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// AddCNAMERecord creates a CNAME record in the specified zone.
-func (c *Client) AddCNAMERecord(ctx context.Context, zone, hostname, target string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "CNAME")
-	params.Set("cname", target)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/add", params)
-	if err != nil {
-		return fmt.Errorf("adding CNAME record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("added CNAME record",
-		slog.String("hostname", hostname),
-		slog.String("target", target),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// DeleteARecord removes an A record from the specified zone.
-func (c *Client) DeleteARecord(ctx context.Context, zone, hostname, ip string) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "A")
-	params.Set("ipAddress", ip)
-
-	_, err := c.doRequest(ctx, "/api/zones/records/delete", params)
-	if err != nil {
-		return fmt.Errorf("deleting A record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("deleted A record",
-		slog.String("hostname", hostname),
-		slog.String("ip", ip),
-		slog.String("zone", zone),
-	)
-
-	return nil
-}
-
-// DeleteAAAARecord removes an AAAA (IPv6) record from the specified zone.
-func (c *Client) DeleteAAAARecord(ctx context.Context, zone, hostname, ip string) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "AAAA")
-	params.Set("ipAddress", ip)
-
-	_, err := c.doRequest(ctx, "/api/zones/records/delete", params)
-	if err != nil {
-		return fmt.Errorf("deleting AAAA record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("deleted AAAA record",
-		slog.String("hostname", hostname),
-		slog.String("ip", ip),
-		slog.String("zone", zone),
-	)
-
-	return nil
-}
-
-// DeleteCNAMERecord removes a CNAME record from the specified zone.
-func (c *Client) DeleteCNAMERecord(ctx context.Context, zone, hostname, target string) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "CNAME")
-	params.Set("cname", target)
-
-	_, err := c.doRequest(ctx, "/api/zones/records/delete", params)
-	if err != nil {
-		return fmt.Errorf("deleting CNAME record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("deleted CNAME record",
-		slog.String("hostname", hostname),
-		slog.String("target", target),
-		slog.String("zone", zone),
-	)
-
-	return nil
-}
-
-// AddTXTRecord creates a TXT record in the specified zone.
-func (c *Client) AddTXTRecord(ctx context.Context, zone, hostname, text string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "TXT")
-	params.Set("text", text)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/add", params)
-	if err != nil {
-		return fmt.Errorf("adding TXT record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("added TXT record",
-		slog.String("hostname", hostname),
-		slog.String("text", text),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// DeleteTXTRecord removes a TXT record from the specified zone.
-func (c *Client) DeleteTXTRecord(ctx context.Context, zone, hostname, text string) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "TXT")
-	params.Set("text", text)
-
-	_, err := c.doRequest(ctx, "/api/zones/records/delete", params)
-	if err != nil {
-		return fmt.Errorf("deleting TXT record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("deleted TXT record",
-		slog.String("hostname", hostname),
-		slog.String("text", text),
-		slog.String("zone", zone),
-	)
-
-	return nil
-}
-
-// AddSRVRecord creates an SRV record in the specified zone.
-func (c *Client) AddSRVRecord(ctx context.Context, zone, hostname string, priority, weight, port int, target string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "SRV")
-	params.Set("priority", strconv.Itoa(priority))
-	params.Set("weight", strconv.Itoa(weight))
-	params.Set("port", strconv.Itoa(port))
-	params.Set("target", target)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/add", params)
-	if err != nil {
-		return fmt.Errorf("adding SRV record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("added SRV record",
-		slog.String("hostname", hostname),
-		slog.Int("priority", priority),
-		slog.Int("weight", weight),
-		slog.Int("port", port),
-		slog.String("target", target),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// DeleteSRVRecord removes an SRV record from the specified zone.
-func (c *Client) DeleteSRVRecord(ctx context.Context, zone, hostname string, priority, weight, port int, target string) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "SRV")
-	params.Set("priority", strconv.Itoa(priority))
-	params.Set("weight", strconv.Itoa(weight))
-	params.Set("port", strconv.Itoa(port))
-	params.Set("target", target)
-
-	_, err := c.doRequest(ctx, "/api/zones/records/delete", params)
-	if err != nil {
-		return fmt.Errorf("deleting SRV record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("deleted SRV record",
-		slog.String("hostname", hostname),
-		slog.Int("priority", priority),
-		slog.Int("weight", weight),
-		slog.Int("port", port),
-		slog.String("target", target),
-		slog.String("zone", zone),
-	)
-
-	return nil
-}
-
-// AddHTTPSRecord creates an HTTPS (SVCB Type 65) record in the specified zone.
-// The svcPriority controls record mode: 0 = AliasMode, 1+ = ServiceMode.
-// The svcTargetName uses "." to indicate the record's owner name (self-referential).
-// The svcParams is in Technitium's pipe-separated format (e.g., "alpn|h2").
-func (c *Client) AddHTTPSRecord(ctx context.Context, zone, hostname string, svcPriority int, svcTargetName, svcParams string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "HTTPS")
-	params.Set("svcPriority", strconv.Itoa(svcPriority))
-	params.Set("svcTargetName", svcTargetName)
-	params.Set("svcParams", svcParams)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/add", params)
-	if err != nil {
-		return fmt.Errorf("adding HTTPS record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("added HTTPS record",
-		slog.String("hostname", hostname),
-		slog.Int("svc_priority", svcPriority),
-		slog.String("svc_target", svcTargetName),
-		slog.String("svc_params", svcParams),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// UpdateHTTPSRecord changes one exact HTTPS member through the native update
-// API, preserving availability if the request fails before applying the change.
-func (c *Client) UpdateHTTPSRecord(ctx context.Context, zone string, existing, desired apiRecord) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", existing.Name)
-	params.Set("newDomain", desired.Name)
-	params.Set("type", "HTTPS")
-	params.Set("ttl", strconv.Itoa(desired.TTL))
-	params.Set("svcPriority", strconv.Itoa(existing.RData.SvcPriority))
-	params.Set("newSvcPriority", strconv.Itoa(desired.RData.SvcPriority))
-	params.Set("svcTargetName", existing.RData.SvcTargetName)
-	params.Set("newSvcTargetName", desired.RData.SvcTargetName)
-	for key, value := range map[string]svcParamsValue{"svcParams": existing.RData.SvcParams, "newSvcParams": desired.RData.SvcParams} {
-		if value == "" {
-			params.Set(key, "false")
-		} else {
-			params.Set(key, string(value))
-		}
-	}
-	if _, err := c.doRequest(ctx, "/api/zones/records/update", params); err != nil {
-		return fmt.Errorf("updating HTTPS record for %s: %w", existing.Name, err)
-	}
-	return nil
-}
-
-// parseSvcParams splits svcParams into key/value pairs for future use.
-// Input: "alpn|h2" → map{"alpn":"h2"}
-func parseSvcParams(s string) map[string]string {
-	out := make(map[string]string)
-	for _, part := range strings.Split(s, " ") {
-		if part == "" {
-			continue
-		}
-		kv := strings.SplitN(part, "|", 2)
-		if len(kv) == 2 {
-			out[kv[0]] = kv[1]
-		}
-	}
-	return out
-}
-
-// DeleteHTTPSRecord removes an HTTPS (SVCB Type 65) record from the specified zone.
-func (c *Client) DeleteHTTPSRecord(ctx context.Context, zone, hostname string, svcPriority int, svcTargetName, svcParams string) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "HTTPS")
-	params.Set("svcPriority", strconv.Itoa(svcPriority))
-	params.Set("svcTargetName", svcTargetName)
-	params.Set("svcParams", svcParams)
-
-	_, err := c.doRequest(ctx, "/api/zones/records/delete", params)
-	if err != nil {
-		return fmt.Errorf("deleting HTTPS record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("deleted HTTPS record",
-		slog.String("hostname", hostname),
-		slog.Int("svc_priority", svcPriority),
-		slog.String("svc_target", svcTargetName),
-		slog.String("svc_params", svcParams),
-		slog.String("zone", zone),
-	)
-
-	return nil
-}
-
-// UpdateARecord updates an A record's target IP address in the specified zone.
-// The Technitium API requires the old IP to identify the record.
-func (c *Client) UpdateARecord(ctx context.Context, zone, hostname, oldIP, newIP string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "A")
-	params.Set("ipAddress", oldIP)
-	params.Set("newIpAddress", newIP)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/update", params)
-	if err != nil {
-		return fmt.Errorf("updating A record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("updated A record",
-		slog.String("hostname", hostname),
-		slog.String("old_ip", oldIP),
-		slog.String("new_ip", newIP),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// UpdateAAAARecord updates an AAAA (IPv6) record's target IP address in the specified zone.
-func (c *Client) UpdateAAAARecord(ctx context.Context, zone, hostname, oldIP, newIP string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "AAAA")
-	params.Set("ipAddress", oldIP)
-	params.Set("newIpAddress", newIP)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/update", params)
-	if err != nil {
-		return fmt.Errorf("updating AAAA record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("updated AAAA record",
-		slog.String("hostname", hostname),
-		slog.String("old_ip", oldIP),
-		slog.String("new_ip", newIP),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
-	return nil
-}
-
-// UpdateCNAMERecord updates a CNAME record's target in the specified zone.
-//
-// CNAME records are unique per domain name (only one CNAME may exist at a name),
-// so the Technitium API's record-update endpoint identifies the record by
-// (zone, domain, type) alone. The new target is sent as the `cname` parameter.
-// The Technitium API does not define a `newCname` parameter; the previous use of
-// `cname=oldTarget` + `newCname=newTarget` was a silent no-op (the API matched
-// the existing record by `cname` and saw no change to apply). See issue #84.
-//
-// The oldTarget argument is retained for logging and call-site symmetry with
-// UpdateARecord/UpdateAAAARecord; it is not sent to the Technitium API.
-func (c *Client) UpdateCNAMERecord(ctx context.Context, zone, hostname, oldTarget, newTarget string, ttl int) error {
-	params := url.Values{}
-	params.Set("zone", zone)
-	params.Set("domain", hostname)
-	params.Set("type", "CNAME")
-	params.Set("cname", newTarget)
-	params.Set("ttl", strconv.Itoa(ttl))
-
-	_, err := c.doRequest(ctx, "/api/zones/records/update", params)
-	if err != nil {
-		return fmt.Errorf("updating CNAME record for %s: %w", hostname, err)
-	}
-
-	c.logger.Info("updated CNAME record",
-		slog.String("hostname", hostname),
-		slog.String("old_target", oldTarget),
-		slog.String("new_target", newTarget),
-		slog.String("zone", zone),
-		slog.Int("ttl", ttl),
-	)
-
 	return nil
 }
 
@@ -691,18 +316,18 @@ func (c *Client) GetRecords(ctx context.Context, zone, hostname string) ([]apiRe
 		return nil, fmt.Errorf("getting records for %s: %w", hostname, err)
 	}
 
-	var recordsResp zoneRecordsResponse
-	if err := json.Unmarshal(apiResp.Response, &recordsResp); err != nil {
+	records, err := decodeRecords(apiResp.Response)
+	if err != nil {
 		return nil, fmt.Errorf("parsing records response: %w", err)
 	}
 
 	c.logger.Debug("retrieved records",
 		slog.String("hostname", hostname),
 		slog.String("zone", zone),
-		slog.Int("count", len(recordsResp.Records)),
+		slog.Int("count", len(records)),
 	)
 
-	return recordsResp.Records, nil
+	return records, nil
 }
 
 // ListZoneRecords retrieves all records in a zone.
@@ -720,19 +345,15 @@ func (c *Client) ListZoneRecords(ctx context.Context, zone string) ([]apiRecord,
 		return nil, fmt.Errorf("listing zone %s: %w", zone, err)
 	}
 
-	// The listZone response has a slightly different format
-	var result struct {
-		Zone    zoneInfo    `json:"zone"`
-		Records []apiRecord `json:"records"`
-	}
-	if err := json.Unmarshal(apiResp.Response, &result); err != nil {
+	records, err := decodeRecords(apiResp.Response)
+	if err != nil {
 		return nil, fmt.Errorf("parsing zone records response: %w", err)
 	}
 
 	c.logger.Debug("listed zone records",
 		slog.String("zone", zone),
-		slog.Int("count", len(result.Records)),
+		slog.Int("count", len(records)),
 	)
 
-	return result.Records, nil
+	return records, nil
 }

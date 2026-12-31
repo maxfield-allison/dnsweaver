@@ -153,3 +153,40 @@ func TestCompileDesiredRecordSets_ProviderHintCannotWidenScope(t *testing.T) {
 		})
 	}
 }
+
+func TestAppendUnique(t *testing.T) {
+	tests := []struct {
+		name  string
+		slice []string
+		value string
+		want  int // expected length
+	}{
+		{
+			name:  "append to nil",
+			slice: nil,
+			value: "a",
+			want:  1,
+		},
+		{
+			name:  "append new value",
+			slice: []string{"a"},
+			value: "b",
+			want:  2,
+		},
+		{
+			name:  "skip duplicate",
+			slice: []string{"a", "b"},
+			value: "a",
+			want:  2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendUnique(tt.slice, tt.value)
+			if len(got) != tt.want {
+				t.Errorf("appendUnique() len = %d, want %d", len(got), tt.want)
+			}
+		})
+	}
+}

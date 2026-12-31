@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -14,7 +15,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,35 +27,68 @@ import (
 	proxmoxclient "github.com/maxfield-allison/dnsweaver/internal/proxmox"
 	"github.com/maxfield-allison/dnsweaver/internal/reconciler"
 	"github.com/maxfield-allison/dnsweaver/internal/settings"
+	"github.com/maxfield-allison/dnsweaver/internal/target"
 	"github.com/maxfield-allison/dnsweaver/internal/watcher"
+	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
 	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
 	"github.com/maxfield-allison/dnsweaver/pkg/source"
 	"github.com/maxfield-allison/dnsweaver/pkg/workload"
+	"github.com/maxfield-allison/dnsweaver/providers/pihole"
 )
+
+const configFlagName = "config"
 
 // Version and BuildDate are set via ldflags during build.
 // Example: -ldflags="-X main.Version=v1.0.0 -X main.BuildDate=2026-01-03"
 var (
 	Version   = "dev"
 	BuildDate = "unknown"
+	// UpgradeEvidenceProducers is a comma-separated build-time allowlist
+	// for warning builds whose evidence can authorize first-upgrade migration.
+	// A release compares it with warning_producers in ci/release-inputs.json.
+	UpgradeEvidenceProducers = "v3.7.1"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "explain" {
+		os.Exit(runExplain(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	// "dnsweaver config check" is a subcommand with its own flags.
 	if len(os.Args) > 1 && os.Args[1] == "config" {
 		os.Exit(runConfigCommand(os.Args[2:], os.Environ(), os.Stdout, os.Stderr))
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "webhook" {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		code := runWebhookCommand(ctx, os.Args[2:], os.Environ(), os.Stdout, os.Stderr)
+		cancel()
+		os.Exit(code)
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "upgrade" {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		code := runUpgradeCommand(ctx, os.Args[2:], os.Stdout, os.Stderr)
+		cancel()
+		os.Exit(code)
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "ownership" {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		code := runOwnershipCommand(ctx, os.Args[2:], os.Stdout, os.Stderr)
+		cancel()
+		os.Exit(code)
+	}
+
 	// Parse command-line flags
-	configPath := flag.String("config", "", "Path to YAML configuration file")
+	configPath := flag.String(configFlagName, "", "Path to YAML configuration file")
 	showVersion := flag.Bool("version", false, "Show version and exit")
 	validateOnly := flag.Bool("validate", false, "Validate configuration and exit")
 	healthcheckOnly := flag.Bool("healthcheck", false, "Probe the running health endpoint and exit")
 	readycheckOnly := flag.Bool("readycheck", false, "Probe the running readiness endpoint and exit")
 	flag.Usage = func() {
 		// A failed write of the usage text has nowhere to be reported.
-		_, _ = fmt.Fprintf(flag.CommandLine.Output(), "Usage: dnsweaver [flags]\n       dnsweaver config check [flags]\n\nFlags:\n")
+		_, _ = fmt.Fprintf(flag.CommandLine.Output(), "Usage: dnsweaver [flags]\n       dnsweaver config check [flags]\n       dnsweaver explain [flags] HOSTNAME\n       dnsweaver upgrade inspect|preview|import|status [flags]\n       dnsweaver upgrade producers\n       dnsweaver ownership preview [flags]\n       dnsweaver ownership bind [flags]\n       dnsweaver webhook conformance --url URL [flags]\n\nFlags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -95,14 +128,14 @@ func main() {
 	// the value the user thought they had set.
 	config.WarnOnMisspelledEnvPrefixes(slog.Default())
 
-	// Also check DNSWEAVER_VALIDATE_ONLY env var for container-based validation
-	validateEnv, validateFindings := validateOnlyFromEnv()
-	if validateEnv {
-		validateOnly = boolPtr(true)
+	shouldValidate, err := resolveValidateOnly(*validateOnly)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Configuration error: %s\n", err)
+		os.Exit(1)
 	}
 
-	if *validateOnly {
-		if err := runValidate(validateFindings); err != nil {
+	if shouldValidate {
+		if err := runValidate(); err != nil {
 			fmt.Fprintf(os.Stderr, "Configuration validation failed:\n%s\n", err)
 			os.Exit(1)
 		}
@@ -110,19 +143,38 @@ func main() {
 		os.Exit(0)
 	}
 
-	if err := run(validateFindings); err != nil {
+	if err := run(); err != nil {
 		slog.Error("fatal error", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 }
 
+// Either control can request validation-only mode, so a false flag cannot
+// turn an existing validation-only invocation into normal startup.
+func resolveValidateOnly(flagValue bool) (bool, error) {
+	spec := settings.ValidateOnly
+	envValue, err := spec.ReadStrict(spec.Name, os.Getenv(spec.Name), spec.Default)
+	return flagValue || envValue, err
+}
+
 // runValidate loads and validates the configuration, printing a summary.
-// Settings that dnsweaver 4.0 will read differently are listed after it, with
-// the early findings already collected from the process environment.
 // Returns nil if configuration is valid, or an error with details.
-func runValidate(early []settings.Finding) error {
+func runValidate() error {
 	cfg, err := config.Load()
 	if err != nil {
+		return err
+	}
+	// A provider left pending at startup must not look ready in an offline check.
+	for _, inst := range cfg.ProviderInstances {
+		if inst.TypeName == "rfc2136" {
+			update := dnsupdate.Config{TSIGAlgorithm: inst.ProviderConfig["TSIG_ALGORITHM"]}
+			if err := update.ValidateTSIGAlgorithm(); err != nil {
+				return fmt.Errorf("providers[%s].config.TSIG_ALGORITHM: %w", inst.Name, err)
+			}
+		}
+	}
+
+	if err := checkProviders(cfg); err != nil {
 		return err
 	}
 
@@ -153,24 +205,10 @@ func runValidate(early []settings.Finding) error {
 		}
 	}
 
-	if findings := append(append([]settings.Finding(nil), early...), cfg.SettingFindings()...); len(findings) > 0 {
-		fmt.Println("Warnings (settings dnsweaver 4.0 will read differently):")
-		for i := range findings {
-			fmt.Printf("  - %s\n", findings[i].Message())
-		}
-	}
-
-	if notices := cfg.ProviderNotices(); len(notices) > 0 {
-		fmt.Println("Providers that need setup before dnsweaver 4.0:")
-		for _, n := range notices {
-			fmt.Printf("  - %s\n", n.Message())
-		}
-	}
-
 	return nil
 }
 
-func run(early []settings.Finding) error {
+func run() error {
 	// Load configuration first (fail fast per DECISIONS.md)
 	cfg, err := config.Load()
 	if err != nil {
@@ -208,16 +246,9 @@ func run(early []settings.Finding) error {
 				slog.Int("domains", domainCount),
 				slog.Int("ttl", inst.TTL),
 			)
+			pihole.WarnAboutAPIZone(inst.ToProviderConfig(), logger)
 		}
 	}
-
-	// Tell the operator about every boolean value that dnsweaver 4.0 will read
-	// differently, once per setting, while 3.x still reads them as before.
-	settings.LogFindings(logger, append(append([]settings.Finding(nil), early...), cfg.SettingFindings()...))
-
-	// Name each provider that needs preparation before 4.0. Nothing about how
-	// 3.x writes to it changes.
-	config.LogProviderNotices(logger, cfg.ProviderNotices())
 
 	// Create context with cancellation for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
@@ -228,54 +259,30 @@ func run(early []settings.Finding) error {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
-	// Initialize Docker client (when platform includes docker)
-	var dockerClient *docker.Client
-	if cfg.UseDocker() {
-		dockerClient, err = docker.NewClient(ctx,
-			docker.WithHost(cfg.DockerHost()),
-			docker.WithMode(parseDockerMode(cfg.DockerMode())),
-			docker.WithLogger(logger),
-			docker.WithCleanupOnStop(cfg.CleanupOnStop()),
-			docker.WithConnectTimeout(cfg.DockerConnectTimeout()),
-		)
-		if err != nil {
-			return fmt.Errorf("creating docker client: %w", err)
-		}
-		defer func() { _ = dockerClient.Close() }()
-
-		logger.Info("docker client connected",
-			slog.String("mode", dockerClient.Mode().String()),
-		)
-	}
-
 	// Initialize source registry
 	sourceRegistry := source.NewRegistry(logger)
-	if err := registerSources(sourceRegistry, cfg, logger); err != nil {
-		return fmt.Errorf("registering sources: %w", err)
+	if sourceErr := registerSources(sourceRegistry, cfg, logger); sourceErr != nil {
+		return fmt.Errorf("registering sources: %w", sourceErr)
 	}
 
 	// Initialize provider registry and manager (#125)
 	// The manager handles graceful initialization - providers that fail to connect
 	// are retried in the background instead of causing a fatal error.
-	providerRegistry := provider.NewRegistry(logger)
-	if cfg.OwnershipTracking() {
-		providerRegistry.SetOwnershipStorage(cfg.Global.OwnershipStorage)
-	}
-	registerProviderFactories(providerRegistry)
-
-	// Set instance ID for multi-instance coordination (#84)
+	providerRegistry := newProviderRegistry(cfg, logger)
 	if cfg.InstanceID() != "" {
-		providerRegistry.SetInstanceID(cfg.InstanceID())
 		logger.Info("multi-instance mode enabled",
 			slog.String("instance_id", cfg.InstanceID()),
 		)
 	}
 
+	managerCfg := provider.DefaultManagerConfig()
+	managerCfg.RequiresVersionConfirmation = pihole.RequiresVersionConfirmation
 	providerManager := provider.NewManager(providerRegistry,
 		provider.WithManagerLogger(logger),
+		provider.WithManagerConfig(managerCfg),
 	)
-	if err := initializeProviders(providerManager, cfg); err != nil {
-		return fmt.Errorf("initializing providers: %w", err)
+	if providerErr := initializeProviders(providerManager, cfg); providerErr != nil {
+		return fmt.Errorf("initializing providers: %w", providerErr)
 	}
 
 	// Surface backend identity collisions once at startup. When two instances
@@ -299,15 +306,55 @@ func run(early []settings.Finding) error {
 		}
 	}
 
+	// Initialize Docker client (when platform includes docker)
+	var dockerClient *docker.Client
+	var dockerCompatibilityRoutes []provider.RoutingRule
+	if cfg.UseDocker() {
+		mode := parseDockerMode(cfg.DockerMode())
+		legacyAuto := mode == docker.ModeAuto && useLegacyDockerAuto(cfg.ProviderNames, providerRegistry, logger)
+		if legacyAuto {
+			dockerCompatibilityRoutes, err = configuredDockerCompatibilityRoutes(cfg)
+			if err != nil {
+				return err
+			}
+		}
+		dockerClient, err = docker.NewClient(ctx,
+			docker.WithHost(cfg.DockerHost()),
+			docker.WithMode(mode),
+			docker.WithLegacyAuto(legacyAuto),
+			docker.WithLogger(logger),
+			docker.WithCleanupOnStop(cfg.CleanupOnStop()),
+			docker.WithConnectTimeout(cfg.DockerConnectTimeout()),
+		)
+		if err != nil {
+			// Classify the providers before closing: Close empties the registry,
+			// which would report every provider as pending.
+			if legacyAuto && errors.Is(err, docker.ErrNotManager) {
+				err = legacyDockerAutoStartError(err, cfg.ProviderNames, providerRegistry)
+			}
+			if closeErr := providerRegistry.Close(); closeErr != nil {
+				logger.Warn("closing providers after Docker startup failure", slog.String("error", closeErr.Error()))
+			}
+			return fmt.Errorf("creating docker client: %w", err)
+		}
+		defer func() { _ = dockerClient.Close() }()
+
+		logger.Info("docker client connected",
+			slog.String("mode", dockerClient.Mode().String()),
+		)
+	}
+
 	// Initialize reconciler
 	reconcilerCfg := reconciler.Config{
-		DryRun:            cfg.DryRun(),
-		CleanupOrphans:    cfg.CleanupOrphans(),
-		OwnershipTracking: cfg.OwnershipTracking(),
-		AdoptExisting:     cfg.AdoptExisting(),
-		ReconcileInterval: cfg.ReconcileInterval(),
-		Enabled:           true,
-		InstanceID:        cfg.InstanceID(),
+		DryRun:                    cfg.DryRun(),
+		CleanupOrphans:            cfg.CleanupOrphans(),
+		OwnershipTracking:         cfg.OwnershipTracking(),
+		AdoptExisting:             cfg.AdoptExisting(),
+		ReconcileInterval:         cfg.ReconcileInterval(),
+		Enabled:                   true,
+		InstanceID:                cfg.InstanceID(),
+		ClaimUntaggedRecords:      cfg.Global.ClaimUntaggedRecords,
+		DockerCompatibilityRoutes: dockerCompatibilityRoutes,
 	}
 
 	// Build workload listers for each enabled platform
@@ -478,37 +525,21 @@ func run(early []settings.Finding) error {
 
 	rec := reconciler.New(listers, sourceRegistry, providerRegistry,
 		reconciler.WithConfig(reconcilerCfg),
-		reconciler.WithUpgradeEvidenceVersion(Version),
-		reconciler.WithUpgradeEvidenceReadiness(providerManager.IsFullyReady),
 		reconciler.WithLogger(logger),
+		reconciler.WithUpgradeEvidence(warningUpgradeProducers(), providerManager.IsFullyReady),
 	)
 
-	// Recover ownership state from DNS providers on startup (#40)
-	// This enables orphan cleanup to work for records created before a restart
-	if err := rec.RecoverOwnership(ctx); err != nil {
-		logger.Warn("failed to recover ownership state", slog.String("error", err.Error()))
-		// Continue anyway - this is not fatal, just means orphan cleanup may miss some records
-	}
-
-	// Create reconciliation trigger function with concurrency guard.
-	// TryLock ensures only one reconciliation runs at a time. When a trigger
-	// is skipped (lock held), reconcilePending is set so the running
-	// reconciliation performs a follow-up pass to catch changes that arrived
-	// mid-cycle — including Docker/K8s events during the initial startup scan (#55).
-	var (
-		reconcileMu      sync.Mutex
-		reconcilePending atomic.Bool
-		reconcileWg      sync.WaitGroup // tracks in-flight reconciliations for graceful shutdown
-	)
-
-	doReconcile := func(reason string) {
+	doReconcile := func(reason string) bool {
+		if ctx.Err() != nil || !providerManager.ReconciliationAllowed() {
+			return false
+		}
 		result, err := rec.Reconcile(ctx)
 		if err != nil {
 			logger.Error("reconciliation failed",
 				slog.String("reason", reason),
 				slog.String("error", err.Error()),
 			)
-			return
+			return errors.Is(err, reconciler.ErrListingWorkloads) && ctx.Err() == nil
 		}
 		logger.Info("reconciliation complete",
 			slog.String("reason", reason),
@@ -518,29 +549,11 @@ func run(early []settings.Finding) error {
 			slog.Int("errors", result.FailedCount()),
 			slog.Duration("duration", result.Duration()),
 		)
+		return false
 	}
 
-	triggerReconcile := func() {
-		if !reconcileMu.TryLock() {
-			reconcilePending.Store(true)
-			logger.Debug("reconciliation already in progress, marking pending")
-			return
-		}
-
-		reconcileWg.Add(1)
-		defer func() {
-			reconcileWg.Done()
-			reconcileMu.Unlock()
-		}()
-
-		doReconcile("triggered")
-
-		// If a trigger was skipped while we were reconciling, run once more
-		// to pick up changes that arrived mid-cycle (e.g., events during startup).
-		if reconcilePending.CompareAndSwap(true, false) {
-			doReconcile("pending catch-up")
-		}
-	}
+	gate := newReconcileGate(doReconcile)
+	triggerReconcile := gate.trigger
 
 	// Set reconcile callback on K8s watcher (now that triggerReconcile exists)
 	if k8sWatcher != nil {
@@ -597,11 +610,6 @@ func run(early []settings.Finding) error {
 		)
 	}
 
-	// Build dynamic target refreshers for provider instances configured with
-	// DNSWEAVER_{NAME}_TARGET_MODE (#130). Not started until the reconcile
-	// trigger is wired and providers are ready (below).
-	targetRefreshers := buildTargetRefreshers(cfg, providerRegistry, triggerReconcile, logger)
-
 	// Start health server with provider manager status (#10, #125)
 	healthServer := health.New(cfg.HealthPort(),
 		health.WithLogger(logger),
@@ -610,10 +618,27 @@ func run(early []settings.Finding) error {
 		health.WithCheckInterval(cfg.HealthInterval()),
 	)
 
+	// The main goroutine runs this for initially ready instances. After
+	// Start only the manager's retry loop appends, until Stop joins it.
+	var targetRefreshers []*target.Refresher
+	prepareTarget := func(ctx context.Context, inst *provider.ProviderInstance) {
+		// The first resolution precedes registration. The ready callback
+		// requests that scan once routing includes the recovered instance.
+		onChange := func() {
+			if current, ok := providerRegistry.Get(inst.Name()); ok && current == inst {
+				triggerReconcile()
+			}
+		}
+		if refresher := startProviderTarget(ctx, cfg, inst, onChange, logger); refresher != nil {
+			targetRefreshers = append(targetRefreshers, refresher)
+		}
+	}
+	providerManager.SetBeforePublish(prepareTarget)
+
 	// Register provider health checkers for /ready endpoint
 	// Ready providers get connectivity checks
 	for _, inst := range providerRegistry.All() {
-		inst := inst // capture for closure
+		prepareTarget(ctx, inst)
 		healthServer.RegisterChecker("provider:"+inst.Name(), func(ctx context.Context) error {
 			return inst.Ping(ctx)
 		})
@@ -639,6 +664,7 @@ func run(early []settings.Finding) error {
 		healthServer.RegisterChecker("provider:"+name, func(ctx context.Context) error {
 			return inst.Ping(ctx)
 		})
+		triggerReconcile()
 		logger.Info("registered health checker for recovered provider",
 			slog.String("provider", name),
 		)
@@ -679,17 +705,47 @@ func run(early []settings.Finding) error {
 		}
 	}
 
-	// Start dynamic target refreshers. Their initial resolution is synchronous,
-	// so dynamic targets are set before the first reconcile runs.
-	startTargetRefreshers(ctx, targetRefreshers)
+	startReconciliation := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		// Seed the reconciler's known hostnames from the ownership TXT records the
+		// providers hold (#40), so an event for a name this instance already manages
+		// waits for a full reconciliation after a restart. Withdrawal does not depend
+		// on it: each full reconciliation reads the durable markers itself.
+		if err := rec.RecoverOwnership(ctx); err != nil {
+			logger.Warn("failed to recover ownership state", slog.String("error", err.Error()))
+			// Continue anyway - this is not fatal, the next full reconciliation reads the markers itself
+		}
 
-	// Run initial reconciliation
-	logger.Info("running initial reconciliation")
-	triggerReconcile()
+		gate.start()
+	}
+
+	// Do not scan and write until every auto-mode Pi-hole is known to be v6.
+	// Let health checks and provider retries run while version detection is pending.
+	var wg sync.WaitGroup
+	select {
+	case <-providerManager.ReconciliationReady():
+		logger.Info("running initial reconciliation")
+		startReconciliation()
+	default:
+		logger.Warn("waiting for Pi-hole auto detection before reconciliation",
+			slog.String("configuration", "Set API_VERSION=v6 for a Pi-hole server known to run v6"),
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+			case <-providerManager.ReconciliationReady():
+				logger.Info("Pi-hole API versions confirmed, running initial reconciliation")
+				startReconciliation()
+			}
+		}()
+	}
 
 	// Start periodic reconciliation timer as a safety net
 	// This catches any missed events and ensures eventual consistency
-	var wg sync.WaitGroup
 	if cfg.ReconcileInterval() > 0 {
 		wg.Add(1)
 		go func() {
@@ -724,9 +780,12 @@ func run(early []settings.Finding) error {
 	// Handle shutdown signals
 	// (sigChan registered early — see top of run())
 
-	// Wait for shutdown signal
-	sig := <-sigChan
-	logger.Info("received shutdown signal", slog.String("signal", sig.String()))
+	select {
+	case sig := <-sigChan:
+		logger.Info("received shutdown signal", slog.String("signal", sig.String()))
+	case <-providerManager.FatalInitialization():
+		cancel()
+	}
 
 	// Graceful shutdown sequence:
 	// 1. Mark health as shutting down (returns 503 to load balancers)
@@ -743,6 +802,7 @@ func run(early []settings.Finding) error {
 	healthServer.SetShuttingDown()
 
 	// Step 2: Stop watchers — no new events will trigger reconciliation
+	reconcileDone := gate.stop()
 	if dockerWatcher != nil {
 		dockerWatcher.Stop()
 		logger.Debug("docker watcher stopped")
@@ -761,23 +821,18 @@ func run(early []settings.Finding) error {
 		fileWatcher.Stop()
 		logger.Debug("file watcher stopped")
 	}
+	// Step 3: Cancel context to stop periodic reconciliation goroutine
+	cancel()
+	providerManager.Stop()
+	wg.Wait()
 	stopTargetRefreshers(targetRefreshers)
 	if len(targetRefreshers) > 0 {
 		logger.Debug("target refreshers stopped")
 	}
 
-	// Step 3: Cancel context to stop periodic reconciliation goroutine
-	cancel()
-	wg.Wait()
 	logger.Debug("periodic reconciliation stopped")
 
 	// Step 4: Wait for in-flight reconciliation to complete (with timeout)
-	reconcileDone := make(chan struct{})
-	go func() {
-		reconcileWg.Wait()
-		close(reconcileDone)
-	}()
-
 	select {
 	case <-reconcileDone:
 		logger.Info("in-flight operations completed")
@@ -795,7 +850,7 @@ func run(early []settings.Finding) error {
 	}
 
 	logger.Info("dnsweaver shutdown complete")
-	return nil
+	return providerManager.InitializationError()
 }
 
 // proxmoxIPVersion resolves the Proxmox address families from config.
@@ -807,4 +862,16 @@ func proxmoxIPVersion(cfg *config.Config) proxmoxclient.IPVersion {
 		return proxmoxclient.IPVersionIPv4
 	}
 	return version
+}
+
+func configuredDockerCompatibilityRoutes(cfg *config.Config) ([]provider.RoutingRule, error) {
+	rules := make([]provider.RoutingRule, 0, len(cfg.ProviderInstances))
+	for _, instance := range cfg.ProviderInstances {
+		rule, err := instance.ToProviderConfig().RoutingRule()
+		if err != nil {
+			return nil, fmt.Errorf("configuring Docker compatibility routes: %w", err)
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
 }

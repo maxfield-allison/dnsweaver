@@ -48,24 +48,29 @@ func TestProxmoxTLSVerification(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	for _, tt := range []struct {
-		name      string
-		skip      string
-		legacy    string
-		wantTrust bool
+		name       string
+		skip       string
+		skipSet    bool
+		legacy     string
+		wantTrust  bool
+		invalidKey string
 	}{
 		{name: "unset_rejects_untrusted_certificate"},
 		{name: "skip_true_accepts_untrusted_certificate", skip: "true", wantTrust: true},
 		{name: "legacy_false_accepts_untrusted_certificate", legacy: "false", wantTrust: true},
 		{name: "legacy_true_rejects_untrusted_certificate", legacy: "true"},
 		{name: "skip_false_overrides_legacy_false", skip: "false", legacy: "false"},
-		{name: "invalid_legacy_value_rejects_untrusted_certificate", legacy: "invalid"},
+		{name: "empty_canonical_value_keeps_verification_and_masks_legacy", skipSet: true, legacy: "false"},
+		{name: "valid_canonical_value_masks_invalid_legacy", skip: " ON ", legacy: "invalid", wantTrust: true},
+		{name: "invalid_canonical_value_fails_configuration", skip: "invalid", legacy: "true", invalidKey: "DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY"},
+		{name: "invalid_legacy_value_fails_configuration", legacy: "invalid", invalidKey: "DNSWEAVER_PROXMOX_VERIFY_TLS"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			clearProxmoxEnv(t)
 			t.Setenv("DNSWEAVER_PROXMOX_URL", server.URL)
 			t.Setenv("DNSWEAVER_PROXMOX_TOKEN_ID", "u@pam!test")
 			t.Setenv("DNSWEAVER_PROXMOX_TOKEN_SECRET", "test-token")
-			if tt.skip != "" {
+			if tt.skipSet || tt.skip != "" {
 				t.Setenv("DNSWEAVER_PROXMOX_TLS_SKIP_VERIFY", tt.skip)
 			}
 			if tt.legacy != "" {
@@ -73,6 +78,12 @@ func TestProxmoxTLSVerification(t *testing.T) {
 			}
 
 			global, errs := loadGlobalConfig()
+			if tt.invalidKey != "" {
+				if len(errs) != 1 || errs[0].Field != tt.invalidKey {
+					t.Fatalf("loadGlobalConfig errors = %v, want an error for %s", errs, tt.invalidKey)
+				}
+				return
+			}
 			if len(errs) != 0 {
 				t.Fatalf("loadGlobalConfig: %v", errs)
 			}

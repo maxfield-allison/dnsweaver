@@ -130,3 +130,41 @@ func RunOwnershipMigrationConformance(t *testing.T, factory OwnershipProcessFact
 		}
 	}
 }
+
+// UnverifiedTXTClaimStaysSeparate checks that compact storage takes over every
+// separate claim but the one that can name another value than 3.x stored. The
+// provider must stay usable for the other names.
+func UnverifiedTXTClaimStaysSeparate(t *testing.T, raw provider.Provider, compact *provider.CompactOwnershipProvider) {
+	t.Helper()
+	plain := provider.Record{Hostname: "clear.example.com", Type: provider.RecordTypeTXT, Target: "ab", TTL: 300}
+	doubtful := provider.Record{Hostname: "doubtful.example.com", Type: provider.RecordTypeTXT, Target: `a\b`, TTL: 300}
+	kept := provider.MemberOwnershipRecord(doubtful.Hostname, 300, "writer-a", doubtful, nil)
+	for _, record := range []provider.Record{plain, doubtful, provider.MemberOwnershipRecord(plain.Hostname, 300, "writer-a", plain, nil), kept} {
+		RequireNoError(t, raw.Create(t.Context(), record))
+	}
+	for range 2 {
+		RequireNoError(t, compact.MigrateOwnership(t.Context()))
+	}
+	records, err := raw.List(t.Context())
+	RequireNoError(t, err)
+	var separate []string
+	for _, record := range records {
+		if provider.IsOwnershipRecord(record.Hostname) {
+			separate = append(separate, record.Target)
+		}
+	}
+	if len(separate) != 1 || separate[0] != kept.Target {
+		t.Errorf("separate claims = %q, want only the doubtful one", separate)
+	}
+	logical, err := compact.List(t.Context())
+	RequireNoError(t, err)
+	claims := 0
+	for _, record := range logical {
+		if provider.IsOwnershipRecord(record.Hostname) {
+			claims++
+		}
+	}
+	if claims != 2 {
+		t.Errorf("claims listed = %d, want both", claims)
+	}
+}

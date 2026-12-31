@@ -3,6 +3,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -11,11 +12,10 @@ import (
 	"github.com/maxfield-allison/dnsweaver/internal/metrics"
 )
 
-// Startup warning for providers that cannot store ownership TXT records. Such a
-// provider remembers the records it wrote only while the process runs, so a record
-// written before a restart is not cleaned up when its workload goes away.
+// Providers without ownership TXT may still list owned rows or files.
+// A matching target alone does not establish ownership after a restart.
 const (
-	noOwnershipTXTWarning = "provider does not support TXT records; records left behind across a restart are not cleaned up"
+	noOwnershipTXTWarning = "provider does not support TXT ownership. After a restart, managed cleanup requires records the provider can identify as owned by this instance"
 	noOwnershipTXTDocs    = "https://maxfield-allison.github.io/dnsweaver/configuration/multi-instance/#records-left-behind-by-a-restart"
 )
 
@@ -38,6 +38,11 @@ type ManagerConfig struct {
 	// Called outside the manager's lock — safe to call into other components.
 	// May be nil.
 	OnProviderReady func(name string, inst *ProviderInstance)
+
+	// RequiresVersionConfirmation identifies instances whose server version must
+	// be confirmed before reconciliation. A factory success confirms the version,
+	// even if the subsequent connectivity check fails.
+	RequiresVersionConfirmation func(ProviderInstanceConfig) bool
 }
 
 // DefaultManagerConfig returns a ManagerConfig with sensible defaults.
@@ -57,6 +62,8 @@ type PendingProvider struct {
 	AttemptCount  int
 	NextRetryAt   time.Time
 	RetryInterval time.Duration
+
+	versionUnconfirmed bool
 }
 
 // Manager handles graceful provider initialization with retry logic.
@@ -69,11 +76,17 @@ type Manager struct {
 	config   ManagerConfig
 	logger   *slog.Logger
 
-	mu      sync.RWMutex
-	pending map[string]*PendingProvider // name -> pending config
-	stopCh  chan struct{}
-	doneCh  chan struct{}
-	running bool
+	mu            sync.RWMutex
+	pending       map[string]*PendingProvider // name -> pending config
+	startup       *providerStartup
+	cancelRetry   context.CancelFunc
+	beforePublish func(context.Context, *ProviderInstance)
+	doneCh        chan struct{}
+	running       bool
+
+	reconciliationReady chan struct{}
+	fatalInitialization chan struct{}
+	initializationError error
 }
 
 // ManagerOption is a functional option for configuring the Manager.
@@ -96,12 +109,13 @@ func WithManagerLogger(logger *slog.Logger) ManagerOption {
 // NewManager creates a new provider manager wrapping the given registry.
 func NewManager(registry *Registry, opts ...ManagerOption) *Manager {
 	m := &Manager{
-		registry: registry,
-		config:   DefaultManagerConfig(),
-		logger:   slog.Default(),
-		pending:  make(map[string]*PendingProvider),
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		registry:            registry,
+		config:              DefaultManagerConfig(),
+		logger:              slog.Default(),
+		pending:             make(map[string]*PendingProvider),
+		doneCh:              make(chan struct{}),
+		reconciliationReady: make(chan struct{}),
+		fatalInitialization: make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -117,57 +131,90 @@ func (m *Manager) SetOnProviderReady(fn func(name string, inst *ProviderInstance
 	m.config.OnProviderReady = fn
 }
 
+// SetBeforePublish installs the synchronous target initializer for providers
+// that become ready after startup. Set it before Start.
+func (m *Manager) SetBeforePublish(fn func(context.Context, *ProviderInstance)) {
+	m.beforePublish = fn
+}
+
+// connect returns a non-nil instance once the factory confirms the API version,
+// even if connectivity fails. Only a ready instance may enter the routing table.
+func (m *Manager) connect(ctx context.Context, cfg ProviderInstanceConfig, prepared Provider) (*ProviderInstance, error) {
+	inst, err := m.registry.buildInstance(ctx, cfg, prepared)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.checkAndPublish(ctx, cfg, inst); err != nil {
+		if closer, ok := inst.Provider.(Closer); ok {
+			if closeErr := closer.Close(); closeErr != nil {
+				m.logger.Warn("closing unavailable provider", "provider", cfg.Name, "error", closeErr.Error())
+			}
+		}
+		return inst, err
+	}
+	return inst, nil
+}
+
+func (m *Manager) checkAndPublish(ctx context.Context, cfg ProviderInstanceConfig, inst *ProviderInstance) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ProbeReadiness(ctx, inst.Provider); err != nil {
+		return fmt.Errorf("connectivity check failed: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.beforePublish != nil {
+		m.beforePublish(ctx, inst)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.registry.publish(cfg, inst)
+}
+
+// ProbeReadiness pings one provider with the daemon's ten-second readiness
+// budget, within any earlier caller deadline.
+func ProbeReadiness(ctx context.Context, backend Provider) error {
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return backend.Ping(pingCtx)
+}
+
 // InitializeProvider attempts to create a provider instance and verify connectivity.
-// If initialization or connectivity check fails, the provider is added to the pending list for retry.
-// Returns nil on success or if the provider is queued for retry.
-// Only returns an error if the configuration itself is invalid.
+// Invalid configuration and a confirmed unsupported API version are fatal.
+// Other initialization or connectivity failures are queued for retry.
 func (m *Manager) InitializeProvider(cfg ProviderInstanceConfig) error {
+	m.mu.RLock()
+	active := m.startup != nil || m.running || m.initializationError != nil
+	m.mu.RUnlock()
+	if active {
+		return errors.New("cannot initialize a single provider during batch startup, after failure or while running")
+	}
+	return m.initializeProvider(context.Background(), cfg, nil)
+}
+
+func (m *Manager) initializeProvider(ctx context.Context, cfg ProviderInstanceConfig, prepared Provider) error {
 	// Validate configuration first - invalid configs should fail immediately
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid provider config %q: %w", cfg.Name, err)
 	}
 
-	// Attempt to create the provider instance
-	err := m.registry.CreateInstance(cfg)
+	m.registry.expect(cfg)
+	inst, err := m.connect(ctx, cfg, prepared)
+	versionUnconfirmed := inst == nil && m.config.RequiresVersionConfirmation != nil && m.config.RequiresVersionConfirmation(cfg)
 	if err == nil {
-		// Provider created successfully - verify connectivity with Ping
-		if inst, ok := m.registry.Get(cfg.Name); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			pingErr := inst.Provider.Ping(ctx)
-			cancel()
-
-			if pingErr != nil {
-				// Created but not reachable - remove from registry and queue for retry
-				m.registry.Remove(cfg.Name)
-				err = fmt.Errorf("connectivity check failed: %w", pingErr)
-				m.logger.Warn("provider created but connectivity check failed",
-					slog.String("provider", cfg.Name),
-					slog.String("type", cfg.TypeName),
-					slog.String("error", pingErr.Error()),
-				)
-			} else {
-				// Fully initialized and reachable
-				m.logger.Info("provider initialized and connected",
-					slog.String("provider", cfg.Name),
-					slog.String("type", cfg.TypeName),
-				)
-
-				// Warn if provider cannot store ownership TXT records
-				caps := inst.Provider.Capabilities()
-				if !caps.SupportsOwnershipTXT {
-					m.logger.Warn(noOwnershipTXTWarning,
-						slog.String("provider", cfg.Name),
-						slog.String("type", cfg.TypeName),
-						slog.String("docs", noOwnershipTXTDocs),
-					)
-				}
-
-				// Record metrics
-				metrics.ProviderAvailable.WithLabelValues(cfg.Name, cfg.TypeName).Set(1)
-				m.updateCountMetrics()
-				return nil
-			}
+		m.logger.Info("provider initialized and connected", "provider", cfg.Name, "type", cfg.TypeName)
+		if inst.lacksTXTOwnership() {
+			m.logger.Warn(noOwnershipTXTWarning, "provider", cfg.Name, "type", cfg.TypeName, "docs", noOwnershipTXTDocs)
 		}
+		metrics.ProviderAvailable.WithLabelValues(cfg.Name, cfg.TypeName).Set(1)
+		m.updateCountMetrics()
+		return nil
+	}
+	if errors.Is(err, ErrUnsupportedAPIVersion) {
+		return m.failInitialization(cfg.Name, err)
 	}
 
 	// Provider failed to initialize - add to pending list
@@ -175,12 +222,13 @@ func (m *Manager) InitializeProvider(cfg ProviderInstanceConfig) error {
 	defer m.mu.Unlock()
 
 	m.pending[cfg.Name] = &PendingProvider{
-		Config:        cfg,
-		LastError:     err,
-		LastAttempt:   time.Now(),
-		AttemptCount:  1,
-		NextRetryAt:   time.Now().Add(m.config.InitialRetryInterval),
-		RetryInterval: m.config.InitialRetryInterval,
+		Config:             cfg,
+		LastError:          err,
+		LastAttempt:        time.Now(),
+		AttemptCount:       1,
+		NextRetryAt:        time.Now().Add(m.config.InitialRetryInterval),
+		RetryInterval:      m.config.InitialRetryInterval,
+		versionUnconfirmed: versionUnconfirmed,
 	}
 
 	// Record metrics
@@ -202,13 +250,18 @@ func (m *Manager) InitializeProvider(cfg ProviderInstanceConfig) error {
 // Call this after initializing all providers.
 func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
+	if err := m.initializationError; err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	if m.running {
 		m.mu.Unlock()
 		return fmt.Errorf("provider manager already running")
 	}
 	m.running = true
-	m.stopCh = make(chan struct{})
+	ctx, m.cancelRetry = context.WithCancel(ctx)
 	m.doneCh = make(chan struct{})
+	m.signalReconciliationReadyLocked()
 	m.mu.Unlock()
 
 	go m.retryLoop(ctx)
@@ -228,12 +281,17 @@ func (m *Manager) Stop() {
 		m.mu.Unlock()
 		return
 	}
-	m.running = false
-	close(m.stopCh)
+	m.cancelRetry()
+	done := m.doneCh
 	m.mu.Unlock()
 
 	// Wait for the retry loop to finish
-	<-m.doneCh
+	<-done
+	m.mu.Lock()
+	if m.doneCh == done {
+		m.running = false
+	}
+	m.mu.Unlock()
 	m.logger.Info("provider manager stopped")
 }
 
@@ -249,17 +307,23 @@ func (m *Manager) retryLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-m.stopCh:
+		case <-m.fatalInitialization:
 			return
 		case <-ticker.C:
-			m.retryPendingProviders(ctx)
+			if err := m.retryPendingProviders(ctx); err != nil {
+				return
+			}
 		}
 	}
 }
 
 // retryPendingProviders checks and retries providers that are due for retry.
-func (m *Manager) retryPendingProviders(ctx context.Context) {
+func (m *Manager) retryPendingProviders(ctx context.Context) error {
 	m.mu.Lock()
+	if batch := m.startup; batch != nil {
+		m.mu.Unlock()
+		return m.advanceStartup(ctx, batch, true)
+	}
 	// Get providers due for retry
 	var toRetry []*PendingProvider
 	now := time.Now()
@@ -271,12 +335,18 @@ func (m *Manager) retryPendingProviders(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, pending := range toRetry {
-		m.retryProvider(ctx, pending)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.retryProvider(ctx, pending); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // retryProvider attempts to initialize a single pending provider.
-func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
+func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) error {
 	cfg := pending.Config
 
 	m.logger.Debug("retrying provider initialization",
@@ -284,26 +354,10 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 		slog.Int("attempt", pending.AttemptCount+1),
 	)
 
-	// Attempt to create the provider instance
-	err := m.registry.CreateInstance(cfg)
-
-	if err == nil {
-		// Provider created - verify connectivity with Ping
-		if inst, ok := m.registry.Get(cfg.Name); ok {
-			pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			pingErr := inst.Provider.Ping(pingCtx)
-			cancel()
-
-			if pingErr != nil {
-				// Created but ping failed - remove from registry and continue retry
-				m.registry.Remove(cfg.Name)
-				err = fmt.Errorf("connectivity check failed: %w", pingErr)
-				m.logger.Debug("provider created but connectivity check failed during retry",
-					slog.String("provider", cfg.Name),
-					slog.String("error", pingErr.Error()),
-				)
-			}
-		}
+	candidate, err := m.connect(ctx, cfg, nil)
+	versionConfirmed := candidate != nil
+	if errors.Is(err, ErrUnsupportedAPIVersion) {
+		return m.failInitialization(cfg.Name, err)
 	}
 
 	m.mu.Lock()
@@ -311,6 +365,7 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 	if err == nil {
 		// Success! Remove from pending list
 		delete(m.pending, cfg.Name)
+		m.signalReconciliationReadyLocked()
 
 		// Record metrics
 		metrics.ProviderAvailable.WithLabelValues(cfg.Name, cfg.TypeName).Set(1)
@@ -326,8 +381,7 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 
 		// Warn if provider cannot store ownership TXT records
 		if inst, ok := m.registry.Get(cfg.Name); ok {
-			caps := inst.Provider.Capabilities()
-			if !caps.SupportsOwnershipTXT {
+			if inst.lacksTXTOwnership() {
 				m.logger.Warn(noOwnershipTXTWarning,
 					slog.String("provider", cfg.Name),
 					slog.String("type", cfg.TypeName),
@@ -342,7 +396,7 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 				m.config.OnProviderReady(cfg.Name, inst)
 			}
 		}
-		return
+		return nil
 	}
 	defer m.mu.Unlock()
 
@@ -350,6 +404,10 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 	pending.LastError = err
 	pending.LastAttempt = time.Now()
 	pending.AttemptCount++
+	if versionConfirmed {
+		pending.versionUnconfirmed = false
+		m.signalReconciliationReadyLocked()
+	}
 
 	// Calculate next retry interval with exponential backoff
 	newInterval := time.Duration(float64(pending.RetryInterval) * m.config.RetryBackoffMultiplier)
@@ -368,6 +426,68 @@ func (m *Manager) retryProvider(ctx context.Context, pending *PendingProvider) {
 		slog.Int("attempt", pending.AttemptCount),
 		slog.Duration("next_retry_in", newInterval),
 	)
+	return nil
+}
+
+// ReconciliationReady closes once the initial version confirmations complete.
+// Use ReconciliationAllowed before each pass to also account for fatal errors.
+func (m *Manager) ReconciliationReady() <-chan struct{} {
+	return m.reconciliationReady
+}
+
+// ReconciliationAllowed reports whether the provider version checks permit reconciliation.
+func (m *Manager) ReconciliationAllowed() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.reconciliationAllowedLocked()
+}
+
+func (m *Manager) reconciliationAllowedLocked() bool {
+	if m.initializationError != nil || m.startup != nil {
+		return false
+	}
+	for _, pending := range m.pending {
+		if pending.versionUnconfirmed {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) signalReconciliationReadyLocked() {
+	if !m.reconciliationAllowedLocked() {
+		return
+	}
+	select {
+	case <-m.reconciliationReady:
+	default:
+		close(m.reconciliationReady)
+	}
+}
+
+// FatalInitialization closes when a provider reports an unsupported version.
+// InitializationError returns the cause.
+func (m *Manager) FatalInitialization() <-chan struct{} {
+	return m.fatalInitialization
+}
+
+// InitializationError returns the first fatal provider API version error.
+func (m *Manager) InitializationError() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.initializationError
+}
+
+func (m *Manager) failInitialization(name string, cause error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.initializationError == nil {
+		m.initializationError = fmt.Errorf("initializing provider %q: %w", name, cause)
+		delete(m.pending, name)
+		m.updateCountMetricsLocked()
+		close(m.fatalInitialization)
+	}
+	return m.initializationError
 }
 
 // updateCountMetrics updates the providers_ready and providers_pending gauge metrics.

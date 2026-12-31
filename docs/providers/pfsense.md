@@ -49,14 +49,14 @@ environment:
 | `RECONFIGURE_MODE` | No | `per_write` | `per_write` (apply after every change) or `never` |
 | `TLS_CA_FILE` | No | – | Path to a PEM CA bundle (for a private CA on pfSense) |
 | `TLS_SKIP_VERIFY` | No | `false` | Bypass certificate verification (**insecure**) |
-| `RECORD_TYPE` | Yes | – | `A` or `AAAA` |
-| `TARGET` | Yes | – | IP address |
-| `DOMAINS` | Yes | – | Glob patterns to match |
+| `RECORD_TYPE` | No | `A` | `A` or `AAAA` |
+| `TARGET` | Yes, unless `TARGET_MODE` is set | – | IP address |
+| `DOMAINS` | Yes, or `DOMAINS_REGEX` | – | Glob patterns to match |
 | `EXCLUDE_DOMAINS` | No | – | Patterns to exclude |
 
-## Record Types (v1)
+## Record Types
 
-Both engines support **A** and **AAAA** host overrides. CNAME and other record types are not implemented in the first release.
+Both engines support **A** and **AAAA** host overrides. CNAME and other record types are not supported.
 
 ## Resolver Differences
 
@@ -73,27 +73,42 @@ If you point the `dnsmasq` engine at a name that already has an IP and try to ad
 
 pfSense host overrides expose no TXT records, so dnsweaver cannot write its usual `_dnsweaver.*` ownership record.
 
-Instead, every record dnsweaver creates carries a marker in the pfSense **description** field:
+Instead, every record dnsweaver creates carries a marker in the pfSense **description** field, written in the same API call that creates the row:
 
 ```
-dnsweaver:{provider-name}
+dnsweaver:v2|{DNSWEAVER_INSTANCE_ID}|{provider-name}
 ```
 
-DNSweaver 3.7.1 extends or deletes an existing override only when its description
-exactly matches this local provider's marker. Use a provider name without
-whitespace or pipes. DNSweaver refuses to create a managed override with an
-ambiguous name. The marker does not contain `DNSWEAVER_INSTANCE_ID`. Separate
-processes using the same provider name against one firewall can treat each
-other's rows as their own. Keep their scopes separate and use distinct provider
-names; the names alone do not make overlapping scopes safe.
+With no `DNSWEAVER_INSTANCE_ID` set, the instance part is `default`.
+
+**Single writer.** A row with the exact 3.x description `dnsweaver:{provider-name}` remains managed. If dnsweaver replaces the row to add or remove an address on Unbound, it writes the replacement with the new marker. Reading an override or adding another hostname does not rewrite its description.
+
+**Writers sharing a provider name.** Distinct, stable `DNSWEAVER_INSTANCE_ID` values separate rows carrying the 4.x marker. Every writer sharing the name can still manage and delete rows with the exact 3.x description. Before upgrading writers that share a name or adding a writer, pause all same-name writers
+and follow the [firewall upgrade steps](../upgrading/4.0.md#firewall-pi-hole-api-unifi-and-ovhcloud-rows-are-marked-with-the-instance).
+
+**First explicit ID.** Even a lone writer must pause and follow those steps to verify and relabel
+its exact `dnsweaver:v2|default|<provider name>` descriptions before restarting. Leave ambiguous
+and annotated rows untouched.
+
+Use a provider name without whitespace or pipes. dnsweaver refuses to create a managed override with an ambiguous name.
 
 Earlier builds accepted annotations after the provider name, such as ` | note`.
-3.7.1 leaves annotated rows in place because the same description could be
+dnsweaver leaves annotated rows in place because the same description could be
 another provider's full marker. If an override conflicts with a desired record,
 verify its owner in pfSense before changing its description. With a valid
 provider name, remove the annotation from a verified row to restore the exact
 marker. If the name itself contains whitespace or `|`, choose a valid new name
 and update the configuration and verified rows together before restarting.
+
+### How a delete finds its row
+
+dnsweaver 4 treats the marker as proof of ownership, as it does for [OPNsense](opnsense.md#ownership-marking). After a restart it lists the rows that carry its exact marker, and it removes one when its workload goes away, with no adoption step. It never treats a row without an accepted exact marker as its own, and never removes one. That covers hand-made rows, another instance's rows and rows whose marker someone edited.
+
+pfSense names a row by its position in a list sorted by host name, and that position can change when earlier rows are added or removed. dnsweaver sends the host name, domain and exact description to the REST API package's filtered delete. It reads the rows again before issuing that delete and stops if the row no longer matches. The delete filter checks the three supplied fields and does not check for address changes made after the last read. If the filtered delete finds no row, dnsweaver treats the record as already gone.
+
+No write sends a position. Taking one address off a row that holds several, or adding an address to one (a dual-stack name on the Unbound resolver), replaces the row: dnsweaver reads the rows, stops if the row no longer matches by name, marker and addresses, deletes the row by host, domain and marker, creates it again with the new addresses, and reloads once. The resolver picks up changes only on reload, so DNS clients never see the moment between the delete and the create. If the create fails after the delete, the row is gone, the error says so, and dnsweaver writes it again on its next cycle.
+
+Trials with dnsweaver on pfSense CE 2.7.2 and REST API package v2.4.3 exercised both the Unbound resolver and the Dnsmasq forwarder. A separate suite focused on filtered deletes covered Unbound only.
 
 ## Reconfigure Semantics
 
@@ -103,6 +118,11 @@ pfSense requires an explicit "apply" call to reload the resolver after a change.
 |------|----------|-------------|
 | `per_write` (default) | Apply after every Create/Delete | Small deployments; correctness over throughput |
 | `never` | Never auto-apply | Large deployments; you apply externally (cron, orchestration) |
+
+## Known Issues
+
+- **Concurrent writers can lose creates the API acknowledged.** The REST API package rewrites the firewall's configuration without a lock. In trials on pfSense CE 2.7.2 with package v2.4.3, all eight creates for distinct hostnames were acknowledged. Earlier runs kept three to six of those rows. A later row test kept two, and an apply burst kept one. Serialize writes to each firewall, even across instances that manage different hostnames. dnsweaver can try to recreate missing rows during reconciliation.
+- **The apply queue has a limit.** The package queues resolver reloads and refuses more than 10 with a 503 and "retry after 300 seconds". A burst of writes in `per_write` mode can reach it. The change is already saved, so dnsweaver reports it as made, with an error, and tries the reload again on each complete, writable reconciliation until the firewall accepts it. Every reconciliation that cannot reload counts as failed. A dnsweaver restart forgets the pending reload. The reload after the next change applies everything saved so far. If you need the saved changes before then, apply them in pfSense and check the DNS answers. Set `RECONFIGURE_MODE=never` if you apply the resolver yourself.
 
 ## TLS
 
@@ -117,16 +137,14 @@ For reference, dnsweaver uses these pfSense-pkg-RESTAPI v2 endpoints:
 
 **DNS Resolver (Unbound):**
 - `GET /api/v2/services/dns_resolver/host_overrides` — list rows
-- `POST /api/v2/services/dns_resolver/host_override` — create
-- `PATCH /api/v2/services/dns_resolver/host_override` — update (merge/remove an IP)
-- `DELETE /api/v2/services/dns_resolver/host_override?id={id}` — delete
+- `POST /api/v2/services/dns_resolver/host_override` — create (also used to write a row again with a changed address list)
+- `DELETE /api/v2/services/dns_resolver/host_overrides?host={host}&domain={domain}&descr={marker}` — delete the row that matches all three
 - `POST /api/v2/services/dns_resolver/apply` — apply changes
 
 **DNS Forwarder (Dnsmasq):**
 - `GET /api/v2/services/dns_forwarder/host_overrides`
 - `POST /api/v2/services/dns_forwarder/host_override`
-- `PATCH /api/v2/services/dns_forwarder/host_override`
-- `DELETE /api/v2/services/dns_forwarder/host_override?id={id}`
+- `DELETE /api/v2/services/dns_forwarder/host_overrides?host={host}&domain={domain}&descr={marker}`
 - `POST /api/v2/services/dns_forwarder/apply`
 
 ## Troubleshooting
@@ -141,7 +159,7 @@ For reference, dnsweaver uses these pfSense-pkg-RESTAPI v2 endpoints:
 : You tried to give one name both an A and an AAAA record on the DNS Forwarder, which pfSense doesn't allow. Switch that instance to `ENGINE=unbound`.
 
 **`refusing to modify pfSense host override … its description is not the exact ownership marker for DNSweaver instance`**
-: A host override for that `(host, domain)` exists, but its description does not prove this provider owns it. It may belong to an operator, another provider name, or an older annotated marker. Verify the row's owner in pfSense before changing anything. If the configured provider name has no whitespace or `|`, remove an annotation from a verified row to restore the exact `dnsweaver:{provider-name}` description. If the name itself contains either character, choose a valid new provider name, update the configuration and only verified rows to match, and check routing and scopes before restarting. Leave other rows in place and choose a different hostname.
+: A host override for that `(host, domain)` exists, but its description does not prove this provider owns it. It may belong to an operator, another provider name, or an older annotated marker. Verify the row's owner in pfSense before changing anything. If the configured provider name has no whitespace or `|`, remove an annotation from a verified row to restore the exact marker. If the name itself contains either character, choose a valid new provider name, update the configuration and only verified rows to match, and check routing and scopes before restarting. Leave other rows in place and choose a different hostname.
 
 **`pfsense provider requires an IP target`**
 : The A/AAAA record's `TARGET` is not a parseable IP. Host overrides on both engines resolve names to IPs, so the target must be `10.1.2.3` or `2001:db8::1`, not another hostname.

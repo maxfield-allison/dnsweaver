@@ -16,6 +16,7 @@ package caddyapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -111,7 +112,8 @@ func newSocketClient(path string) *http.Client {
 	}
 }
 
-// ParseURL validates a Caddy admin API endpoint.
+// ParseURL validates a Caddy admin API endpoint. Its errors never repeat the
+// value, which can hold a password.
 //
 // Two forms are accepted. An http or https URL needs a host; any path, query,
 // fragment, or userinfo is rejected because the source always requests
@@ -127,26 +129,26 @@ func ParseURL(raw string) (*url.URL, error) {
 	}
 	if strings.HasPrefix(trimmed, unixScheme+":") {
 		var err error
-		if trimmed, err = stripSocketMode(raw, trimmed); err != nil {
+		if trimmed, err = stripSocketMode(trimmed); err != nil {
 			return nil, err
 		}
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: %w", raw, err)
+		return nil, errors.New("invalid caddy admin URL: it is malformed")
 	}
 	switch u.Scheme {
 	case unixScheme:
-		return parseSocketURL(raw, u)
+		return parseSocketURL(u)
 	case "http", "https":
 	default:
-		return nil, fmt.Errorf("invalid caddy admin URL %q: scheme must be http, https or unix", raw)
+		return nil, errors.New("invalid caddy admin URL: scheme must be http, https or unix")
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: missing host", raw)
+		return nil, errors.New("invalid caddy admin URL: missing host")
 	}
 	if strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: must be a bare base URL such as http://localhost:2019", raw)
+		return nil, errors.New("invalid caddy admin URL: must be a bare base URL such as http://localhost:2019")
 	}
 	u.Path = ""
 	return u, nil
@@ -161,27 +163,27 @@ var socketModePattern = regexp.MustCompile(`^[0-7]{3,4}$`)
 // only matters to the process that creates the socket; dnsweaver connects to
 // an existing one. A suffix that is not a single octal mode is rejected rather
 // than read as part of the path.
-func stripSocketMode(raw, addr string) (string, error) {
+func stripSocketMode(addr string) (string, error) {
 	i := strings.LastIndex(addr, "|")
 	if i < 0 {
 		return addr, nil
 	}
 	if !socketModePattern.MatchString(addr[i+1:]) || strings.Contains(addr[:i], "|") {
-		return "", fmt.Errorf("invalid caddy admin URL %q: a socket mode suffix must be octal, as in unix//run/caddy/admin.sock|0660", raw)
+		return "", errors.New("invalid caddy admin URL: a socket mode suffix must be octal, as in unix//run/caddy/admin.sock|0660")
 	}
 	return addr[:i], nil
 }
 
 // parseSocketURL validates a unix:// admin endpoint already split by url.Parse.
-func parseSocketURL(raw string, u *url.URL) (*url.URL, error) {
+func parseSocketURL(u *url.URL) (*url.URL, error) {
 	if u.Host != "" {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: a socket path must be absolute, as in unix:///run/caddy/admin.sock", raw)
+		return nil, errors.New("invalid caddy admin URL: a socket path must be absolute, as in unix:///run/caddy/admin.sock")
 	}
 	if u.Path == "" || strings.HasSuffix(u.Path, "/") {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: missing socket path", raw)
+		return nil, errors.New("invalid caddy admin URL: missing socket path")
 	}
 	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return nil, fmt.Errorf("invalid caddy admin URL %q: a socket URL takes only a path such as unix:///run/caddy/admin.sock", raw)
+		return nil, errors.New("invalid caddy admin URL: a socket URL takes only a path such as unix:///run/caddy/admin.sock")
 	}
 	return u, nil
 }

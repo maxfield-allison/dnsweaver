@@ -39,7 +39,7 @@ Enable any combination with `DNSWEAVER_SOURCES`.
 | Technitium | A, AAAA, CNAME, SRV, TXT |
 | Cloudflare | A, AAAA, CNAME, SRV, TXT (optional proxy) |
 | OVHcloud | A, AAAA, CNAME, SRV, TXT |
-| RFC 2136 (BIND, Windows DNS, Knot) | A, AAAA, CNAME, SRV, TXT |
+| RFC 2136 (BIND, Knot) | A, AAAA, CNAME, SRV, TXT |
 | PowerDNS | A, AAAA, CNAME, SRV, TXT |
 | Pi-hole | A, CNAME |
 | AdGuard Home | A, AAAA, CNAME |
@@ -47,6 +47,8 @@ Enable any combination with `DNSWEAVER_SOURCES`.
 | pfSense | A, AAAA |
 | dnsmasq | A, CNAME |
 | Webhook | Any (custom integrations) |
+
+The RFC 2136 provider supports unsigned updates and shared-secret HMAC TSIG. Secure-only Active Directory DNS requires Kerberos-backed GSS-TSIG, which dnsweaver does not implement.
 
 ## Tags
 

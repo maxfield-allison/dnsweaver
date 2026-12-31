@@ -1,0 +1,1 @@
+Report an unknown outcome when a DNS UPDATE receives a truncated reply and avoid resending it over TCP. Report unusable replies to ordinary and conditional DNS changes, including ownership catalog updates, as unknown. Clarify how PowerDNS reports refusals and replies that cannot be verified.

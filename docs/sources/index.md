@@ -6,7 +6,7 @@ icon: material/source-branch
 
 # Sources
 
-dnsweaver reads hostnames from seven **sources**. All seven are peers: enable any combination with `DNSWEAVER_SOURCES`, and run as many at once as you need. Each one extracts hostnames differently, so dnsweaver works with the reverse proxy configuration you already have and with VMs and containers discovered straight from the Proxmox VE and Incus APIs.
+dnsweaver reads hostnames from eight **sources**. Enable the sources you need with `DNSWEAVER_SOURCES`. Docker and Swarm supply workloads to the label sources, and Traefik file discovery uses the `traefik` source. Each one extracts hostnames differently, so dnsweaver works with the reverse proxy configuration you already have and with VMs and containers discovered straight from the Proxmox VE and Incus APIs.
 
 ## Available Sources
 
@@ -96,19 +96,19 @@ dnsweaver reads hostnames from seven **sources**. All seven are peers: enable an
 
 ## Source Priority
 
-When multiple sources provide the same hostname, dnsweaver uses the following priority:
+Within a workload, dnsweaver evaluates enabled sources in their configured
+order. For a hostname with both a bare claim and a claim with record
+options, the claim with options takes precedence and can inherit routing
+metadata from the bare claim. Between repeated bare claims, the first is
+kept and later claims can fill in missing routing metadata. Distinct
+explicit record members can be kept for the same name.
 
-1. `dnsweaver` native labels (explicit configuration)
-2. `traefik` labels (reverse proxy configuration)
-3. `caddy` labels (caddy-docker-proxy configuration)
-4. `nginx-proxy` labels (`VIRTUAL_HOST`)
-5. `traefik` files (dynamic configuration)
-6. `kubernetes` (resource spec hostnames)
-7. `proxmox` (VM/LXC name + domain suffix)
-8. `incus` (instance name + domain suffix)
-
-Priority applies only when two sources claim the same hostname. It is a tiebreaker, not a ranking
-of the sources themselves.
+Across workloads, dnsweaver logs repeated hostnames and evaluates each
+workload's selected claims against the provider rules. It combines
+identical members routed to the same backend. Distinct compatible members
+can coexist, while conflicting CNAME declarations can prevent updates
+for that name. Standalone discovery results, such as Traefik files and
+the Caddy Admin API, also contribute claims to reconciliation.
 
 ## Capability matrix
 
@@ -129,8 +129,8 @@ The four label-reading sources also work on Incus, because the Incus adapter sur
 [incus-compose](https://github.com/lxc/incus-compose) `user.label.<key>` config keys under their
 stripped `<key>` form. No extra configuration needed.
 
-Traefik file discovery is part of the `traefik` source, not a separate entry: set
-`DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS` and it turns on.
+Enable the `traefik` source and set `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATHS` to
+include Traefik dynamic files in discovery.
 
 !!! info "Multiple hostnames"
     Containers and Kubernetes resources can expose multiple hostnames. All discovered hostnames are processed independently and matched against configured provider domains.

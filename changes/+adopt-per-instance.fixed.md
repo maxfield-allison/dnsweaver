@@ -1,0 +1,1 @@
+When two instances of one backend are routed records of the same name and type, `ADOPT_EXISTING` is now read from the instance that each record is routed to. Before, the first instance decided for both.

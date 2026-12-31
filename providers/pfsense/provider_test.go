@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -30,8 +31,26 @@ type fakePfrest struct {
 	nextID      int
 	createCount int
 	patchCount  int
-	deleteCount int
-	applyCount  int
+	// idDeleteCount counts deletes that name a row by id, which the provider
+	// never sends.
+	idDeleteCount int
+	deleteCount   int
+	applyCount    int
+	listCount     int
+	// positionalIDs makes a row's id its rank in the list sorted by host name,
+	// as the real REST API reports it, so an id moves when an earlier row goes.
+	// Off, an id stays with its row.
+	positionalIDs bool
+	// afterList, when set, runs after the n-th list reply has been sent. A
+	// test uses it to change a row between two reads.
+	afterList func(n int)
+	// deleteQueries records the query string of every filtered delete.
+	deleteQueries []url.Values
+	// applyStatus, when not zero, is the status the apply endpoint answers with.
+	applyStatus int
+	// createStatus, when not zero, is the status every create answers with
+	// without writing a row.
+	createStatus int
 }
 
 type fakeRow struct {
@@ -74,10 +93,17 @@ func (f *fakePfrest) handler() http.Handler {
 			f.handleUpdate(w, r)
 		case r.URL.Path == f.res.single && r.Method == http.MethodDelete:
 			f.handleDelete(w, r)
+		case r.URL.Path == f.res.plural && r.Method == http.MethodDelete:
+			f.handleFilteredDelete(w, r)
 		case r.URL.Path == f.res.apply && r.Method == http.MethodPost:
 			f.mu.Lock()
 			f.applyCount++
+			status := f.applyStatus
 			f.mu.Unlock()
+			if status != 0 {
+				f.writeEnvelope(w, status, "error", "maximum of 10 processes queued, retry after 300 seconds", nil)
+				return
+			}
 			f.writeEnvelope(w, http.StatusOK, "ok", "", map[string]any{"applied": true})
 		default:
 			f.writeEnvelope(w, http.StatusNotFound, "error", "endpoint not found", nil)
@@ -95,9 +121,34 @@ func (f *fakePfrest) renderIP(ips []string) any {
 	return ips[0]
 }
 
+// idOf is the id the API reports for a row. Caller holds f.mu.
+func (f *fakePfrest) idOf(row fakeRow) int {
+	if !f.positionalIDs {
+		return row.id
+	}
+	rank := 0
+	for _, other := range f.rows {
+		if other.id != row.id && (other.host < row.host || (other.host == row.host && other.domain < row.domain)) {
+			rank++
+		}
+	}
+	return rank
+}
+
+// rowForID finds the row an id names. Caller holds f.mu.
+func (f *fakePfrest) rowForID(id int) int {
+	for i := range f.rows {
+		if f.idOf(f.rows[i]) == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// rowJSON renders a row. Caller holds f.mu, or the row is not in f.rows.
 func (f *fakePfrest) rowJSON(row fakeRow) map[string]any {
 	return map[string]any{
-		"id":     row.id,
+		"id":     f.idOf(row),
 		"host":   row.host,
 		"domain": row.domain,
 		"ip":     f.renderIP(row.ips),
@@ -111,8 +162,15 @@ func (f *fakePfrest) handleList(w http.ResponseWriter) {
 	for _, row := range f.rows {
 		data = append(data, f.rowJSON(row))
 	}
+	f.listCount++
+	n, after := f.listCount, f.afterList
 	f.mu.Unlock()
 	f.writeEnvelope(w, http.StatusOK, "ok", "", data)
+	if after != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		after(n)
+	}
 }
 
 type reqOverride struct {
@@ -137,6 +195,10 @@ func (f *fakePfrest) handleCreate(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createCount++
+	if f.createStatus != 0 {
+		f.writeEnvelopeLocked(w, f.createStatus, "error", "write failed", nil)
+		return
+	}
 	for _, row := range f.rows {
 		if row.host == body.Host && row.domain == body.Domain {
 			f.writeEnvelopeLocked(w, http.StatusBadRequest, "error",
@@ -158,33 +220,61 @@ func (f *fakePfrest) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.patchCount++
-	for i := range f.rows {
-		if f.rows[i].id == id {
-			f.rows[i].host = body.Host
-			f.rows[i].domain = body.Domain
-			f.rows[i].ips = ips
-			f.rows[i].descr = body.Descr
-			f.writeEnvelopeLocked(w, http.StatusOK, "ok", "", f.rowJSON(f.rows[i]))
-			return
-		}
+	if i := f.rowForID(id); i >= 0 {
+		f.rows[i].host = body.Host
+		f.rows[i].domain = body.Domain
+		f.rows[i].ips = ips
+		f.rows[i].descr = body.Descr
+		f.writeEnvelopeLocked(w, http.StatusOK, "ok", "", f.rowJSON(f.rows[i]))
+		return
 	}
 	f.writeEnvelopeLocked(w, http.StatusNotFound, "error", "object not found", nil)
 }
 
+// handleDelete is the delete by id: the singular endpoint.
 func (f *fakePfrest) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.URL.Query().Get("id"))
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteCount++
-	for i := range f.rows {
-		if f.rows[i].id == id {
-			removed := f.rows[i]
-			f.rows = append(f.rows[:i], f.rows[i+1:]...)
-			f.writeEnvelopeLocked(w, http.StatusOK, "ok", "", f.rowJSON(removed))
-			return
-		}
+	f.idDeleteCount++
+	if i := f.rowForID(id); i >= 0 {
+		removed := f.rowJSON(f.rows[i])
+		f.rows = append(f.rows[:i], f.rows[i+1:]...)
+		f.writeEnvelopeLocked(w, http.StatusOK, "ok", "", removed)
+		return
 	}
 	f.writeEnvelopeLocked(w, http.StatusNotFound, "error", "object not found", nil)
+}
+
+// handleFilteredDelete is the plural endpoint's delete by query: it removes
+// every row whose host, domain and descr equal the query's values for those
+// fields, replies with the removed rows, and answers 200 with an empty array
+// when nothing matches. A query with none of the three fields removes every
+// row, as the real API does.
+func (f *fakePfrest) handleFilteredDelete(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteCount++
+	f.deleteQueries = append(f.deleteQueries, query)
+	removed := []map[string]any{}
+	kept := f.rows[:0:0]
+	for _, row := range f.rows {
+		matches := true
+		for field, value := range map[string]string{"host": row.host, "domain": row.domain, "descr": row.descr} {
+			if want, ok := query[field]; ok && want[0] != value {
+				matches = false
+			}
+		}
+		if matches {
+			removed = append(removed, f.rowJSON(row))
+			continue
+		}
+		kept = append(kept, row)
+	}
+	f.rows = kept
+	f.writeEnvelopeLocked(w, http.StatusOK, "ok", "", removed)
 }
 
 func (f *fakePfrest) writeEnvelope(w http.ResponseWriter, code int, status, message string, data any) {
@@ -195,12 +285,16 @@ func (f *fakePfrest) writeEnvelope(w http.ResponseWriter, code int, status, mess
 
 func (f *fakePfrest) writeEnvelopeLocked(w http.ResponseWriter, code int, status, message string, data any) {
 	rawData, _ := json.Marshal(data)
+	responseID := "TEST_ERROR"
+	if code == http.StatusOK {
+		responseID = "SUCCESS"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"code":        code,
 		"status":      status,
-		"response_id": "TEST",
+		"response_id": responseID,
 		"message":     message,
 		"data":        json.RawMessage(rawData),
 	})
@@ -348,15 +442,20 @@ func TestUnboundCreateRespectsOverrideOwnership(t *testing.T) {
 			}
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
-			if fake.patchCount != tt.wantWrites || fake.applyCount != tt.wantWrites {
-				t.Errorf("PATCH = %d, apply = %d, want %d each", fake.patchCount, fake.applyCount, tt.wantWrites)
+			if fake.deleteCount != tt.wantWrites || fake.createCount != tt.wantWrites || fake.applyCount != tt.wantWrites || fake.patchCount+fake.idDeleteCount != 0 {
+				t.Errorf("filtered DELETE = %d, POST = %d, apply = %d, by-id writes = %d, want %d each and no by-id write",
+					fake.deleteCount, fake.createCount, fake.applyCount, fake.patchCount+fake.idDeleteCount, tt.wantWrites)
 			}
 			if len(fake.rows) != 1 {
 				t.Fatalf("row count = %d, want 1", len(fake.rows))
 			}
 			row := fake.rows[0]
-			if row.descr != tt.descr || !slices.Equal(row.ips, tt.wantIPs) {
-				t.Errorf("override description/IPs = %q/%v, want %q/%v", row.descr, row.ips, tt.descr, tt.wantIPs)
+			wantDescr := tt.descr
+			if tt.wantWrites > 0 {
+				wantDescr = "dnsweaver:v2|default|edge-fw" // the row is rewritten, so it takes the current marker
+			}
+			if row.descr != wantDescr || !slices.Equal(row.ips, tt.wantIPs) {
+				t.Errorf("override description/IPs = %q/%v, want %q/%v", row.descr, row.ips, wantDescr, tt.wantIPs)
 			}
 		})
 	}

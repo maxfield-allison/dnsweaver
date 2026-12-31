@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
@@ -532,12 +533,6 @@ func TestReconcile_OrphanCleanup(t *testing.T) {
 		WithLogger(logger),
 	)
 
-	// Set known hostnames to include the orphan (simulate previous reconciliation)
-	r.mu.Lock()
-	r.knownHostnames["orphan.example.com"] = struct{}{}
-	r.knownHostnames["current.example.com"] = struct{}{}
-	r.mu.Unlock()
-
 	result, err := r.Reconcile(context.Background())
 
 	if err != nil {
@@ -987,16 +982,10 @@ func TestRecoverOwnership_LegacyFormatNoMetadata(t *testing.T) {
 	if known[0] != "legacy.example.com" {
 		t.Errorf("expected legacy.example.com, got %q", known[0])
 	}
-
-	// No metadata should be recovered for legacy format
-	meta := r.RecoveredMetadata()
-	if len(meta) > 0 {
-		t.Errorf("expected no recovered metadata for legacy format, got %v", meta)
-	}
 }
 
-func TestRecoverOwnership_WithMetadata(t *testing.T) {
-	// Metadata-enriched TXT records should recover correct metadata
+func TestRecoverOwnership_RecoversMetadataEnrichedClaims(t *testing.T) {
+	// A claim with metadata keys names its hostname like any other claim
 	dockerMock := newTestMockWorkloadLister(workload.PlatformDocker)
 	logger := quietLogger()
 	sources := source.NewRegistry(logger)
@@ -1049,91 +1038,10 @@ func TestRecoverOwnership_WithMetadata(t *testing.T) {
 	if len(known) != 2 {
 		t.Fatalf("expected 2 recovered hostnames, got %d", len(known))
 	}
-
-	// Check metadata
-	meta := r.RecoveredMetadata()
-	if meta == nil {
-		t.Fatal("expected recovered metadata, got nil")
-	}
-
-	// app.example.com should have proxied and custom metadata
-	appMeta, ok := meta["app.example.com"]
-	if !ok {
-		t.Fatal("expected metadata for app.example.com")
-	}
-	if appMeta["proxied"] != "true" {
-		t.Errorf("expected proxied=true, got %q", appMeta["proxied"])
-	}
-	if appMeta["custom"] != "value" {
-		t.Errorf("expected custom=value, got %q", appMeta["custom"])
-	}
-
-	// api.example.com should have no metadata (only heritage + instance)
-	if _, ok := meta["api.example.com"]; ok {
-		t.Error("expected no metadata for api.example.com (only reserved keys)")
-	}
-}
-
-func TestRecoverOwnership_MetadataConsumedOnce(t *testing.T) {
-	// Recovered metadata should be consumed (deleted) after getRecoveredMetadata
-	dockerMock := newTestMockWorkloadLister(workload.PlatformDocker)
-	logger := quietLogger()
-	sources := source.NewRegistry(logger)
-
-	mockProvider := newTestMockProvider("test-dns")
-	mockProvider.AddRecord(provider.Record{
-		Hostname: "_dnsweaver.app.example.com",
-		Type:     provider.RecordTypeTXT,
-		Target:   "heritage=dnsweaver,proxied=true",
-		TTL:      300,
-	})
-
-	providers := provider.NewRegistry(logger)
-	providers.RegisterFactory("mock", func(cfg provider.FactoryConfig) (provider.Provider, error) {
-		return mockProvider, nil
-	})
-	_ = providers.CreateInstance(provider.ProviderInstanceConfig{
-		Name:       "test-dns",
-		TypeName:   "mock",
-		RecordType: provider.RecordTypeA,
-		Target:     "10.0.0.1",
-		TTL:        300,
-		Domains:    []string{"*.example.com"},
-	})
-
-	cfg := DefaultConfig()
-	cfg.CleanupOrphans = true
-	cfg.OwnershipTracking = true
-
-	r := New([]workload.Lister{dockerMock}, sources, providers,
-		WithConfig(cfg),
-		WithLogger(logger),
-	)
-
-	err := r.RecoverOwnership(context.Background())
-	if err != nil {
-		t.Fatalf("RecoverOwnership returned error: %v", err)
-	}
-
-	// First call should return metadata
-	meta := r.getRecoveredMetadata("app.example.com")
-	if meta == nil {
-		t.Fatal("expected recovered metadata on first call")
-	}
-	if meta["proxied"] != "true" {
-		t.Errorf("expected proxied=true, got %q", meta["proxied"])
-	}
-
-	// Second call should return nil (consumed)
-	meta2 := r.getRecoveredMetadata("app.example.com")
-	if meta2 != nil {
-		t.Errorf("expected nil on second call (consumed), got %v", meta2)
-	}
-
-	// RecoveredMetadata() should now be empty
-	remaining := r.RecoveredMetadata()
-	if len(remaining) != 0 {
-		t.Errorf("expected empty recovered metadata after consumption, got %v", remaining)
+	for _, want := range []string{"app.example.com", "api.example.com"} {
+		if !slices.Contains(known, want) {
+			t.Errorf("known hostnames = %v, want %s recovered", known, want)
+		}
 	}
 }
 

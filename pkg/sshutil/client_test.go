@@ -264,7 +264,7 @@ func TestClient_buildHostKeyCallback(t *testing.T) {
 		}
 
 		client, _ := NewClient(config)
-		callback, err := client.buildHostKeyCallback()
+		callback, _, err := client.buildHostKeyCallback()
 		if err != nil {
 			t.Fatalf("buildHostKeyCallback() error = %v", err)
 		}
@@ -283,7 +283,7 @@ func TestClient_buildHostKeyCallback(t *testing.T) {
 		}
 
 		client, _ := NewClient(config)
-		callback, err := client.buildHostKeyCallback()
+		callback, _, err := client.buildHostKeyCallback()
 		if err != nil {
 			t.Fatalf("buildHostKeyCallback() error = %v", err)
 		}
@@ -301,7 +301,7 @@ func TestClient_buildHostKeyCallback(t *testing.T) {
 		}
 
 		client, _ := NewClient(config)
-		_, err := client.buildHostKeyCallback()
+		_, _, err := client.buildHostKeyCallback()
 		if err == nil {
 			t.Error("buildHostKeyCallback() expected error when strict checking enabled without known_hosts")
 		}

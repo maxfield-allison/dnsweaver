@@ -37,23 +37,17 @@ func getEnvWithFileFallback(prefix, key string) (string, bool, error) {
 	return readEnvOrFile(prefix+key, prefix+key+"_FILE")
 }
 
-// boolSetting resolves the boolean setting described by spec from the value of
-// the variable called variable. An empty value keeps current; the catalog says
-// how an unrecognized value is read, and a ConfigError is returned only for the
-// settings whose reading rejects it. Every boolean read goes through here or
-// through spec.Read directly, so the catalog stays the one place that knows
-// each setting's spellings.
-func boolSetting(spec *settings.Spec, variable, value string, current bool) (bool, *ConfigError) {
-	parsed, err := spec.Read(variable, value, current)
+// globalBoolSetting keeps current when the environment value is empty.
+func globalBoolSetting(spec *settings.Spec, value string, current bool) (bool, *ConfigError) {
+	parsed, err := spec.ReadStrict(spec.Name, value, current)
 	if err != nil {
-		return current, configErrFull(
-			variable,
-			"invalid boolean",
-			"Use one of: true, false, 1, 0, yes, no, on, off",
-			variable+"=false",
-		)
+		return current, invalidBoolean(spec.Name)
 	}
 	return parsed, nil
+}
+
+func invalidBoolean(field string) *ConfigError {
+	return configErrHelp(field, "invalid boolean", "Use one of: true, false, 1, 0, yes, no, on, off")
 }
 
 // splitCommaList splits a comma-separated string into a trimmed, non-empty

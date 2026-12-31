@@ -1,0 +1,1 @@
+**Breaking:** With Traefik file discovery on, a malformed glob in `DNSWEAVER_SOURCE_TRAEFIK_FILE_PATTERN` or `file_discovery.pattern` now stops startup and `--validate`. 3.x skipped it without a message and could miss routers. [Upgrade guide](docs/upgrading/4.0.md#malformed-traefik-file-patterns)

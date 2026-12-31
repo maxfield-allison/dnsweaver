@@ -1,0 +1,1 @@
+Companion HTTPS records on Technitium 15.6 are recognized again. That version lists the self target `.` of an HTTPS record as an empty value, so dnsweaver took its own companions for custom records and never repaired or removed them. Both forms now count.

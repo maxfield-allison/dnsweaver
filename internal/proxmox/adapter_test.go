@@ -119,7 +119,6 @@ func TestMatchesFilters(t *testing.T) {
 	adapter := &WorkloadListerAdapter{
 		cfg: AdapterConfig{
 			StateFilter: "running",
-			NodeFilter:  "pve-00",
 			TagFilter:   "dnsweaver",
 		},
 	}
@@ -131,22 +130,17 @@ func TestMatchesFilters(t *testing.T) {
 	}{
 		{
 			name: "all filters match",
-			r:    ClusterResource{Status: "running", Node: "pve-00", Tags: "dnsweaver;web"},
+			r:    ClusterResource{Status: "running", Tags: "dnsweaver;web"},
 			want: true,
 		},
 		{
 			name: "wrong state",
-			r:    ClusterResource{Status: "stopped", Node: "pve-00", Tags: "dnsweaver"},
-			want: false,
-		},
-		{
-			name: "wrong node",
-			r:    ClusterResource{Status: "running", Node: "pve-01", Tags: "dnsweaver"},
+			r:    ClusterResource{Status: "stopped", Tags: "dnsweaver"},
 			want: false,
 		},
 		{
 			name: "missing tag",
-			r:    ClusterResource{Status: "running", Node: "pve-00", Tags: "web"},
+			r:    ClusterResource{Status: "running", Tags: "web"},
 			want: false,
 		},
 	}

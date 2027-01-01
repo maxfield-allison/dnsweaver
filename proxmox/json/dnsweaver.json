@@ -1,0 +1,49 @@
+{
+  "name": "DNSweaver",
+  "slug": "dnsweaver",
+  "categories": [5],
+  "date_created": "2026-12-20",
+  "type": "ct",
+  "updateable": true,
+  "privileged": false,
+  "interface_port": null,
+  "documentation": "https://maxfield-allison.github.io/dnsweaver/deployment/proxmox-lxc/",
+  "website": "https://maxfield-allison.github.io/dnsweaver/",
+  "repository": "https://github.com/maxfield-allison/dnsweaver",
+  "architectures": ["amd64", "arm64"],
+  "platforms": ["pve"],
+  "logo": "https://raw.githubusercontent.com/maxfield-allison/dnsweaver/main/docs/assets/brand/favicon.svg",
+  "description": "DNSweaver watches Proxmox VE guests, Docker, Kubernetes and reverse proxy configuration and keeps matching DNS records in Technitium, Pi-hole, AdGuard Home, UniFi, Cloudflare and other DNS servers.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "ct/dnsweaver.sh",
+      "config_path": "/etc/dnsweaver/dnsweaver.env",
+      "resources": {
+        "cpu": 1,
+        "ram": 512,
+        "hdd": 2,
+        "os": "Debian",
+        "version": "13"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "DNSweaver has no web interface. Edit /etc/dnsweaver/dnsweaver.env, then run `systemctl enable --now dnsweaver` and follow `journalctl -fu dnsweaver`.",
+      "type": "info"
+    },
+    {
+      "text": "The service starts in dry run. Set DNSWEAVER_DRY_RUN=false once the journal shows the records you expect.",
+      "type": "warning"
+    },
+    {
+      "text": "Run `update` inside the container to install a new release. It validates your configuration with the new version first and keeps the old binary as /opt/dnsweaver/dnsweaver.previous. It moves to a new major version only when you choose it.",
+      "type": "info"
+    }
+  ]
+}
